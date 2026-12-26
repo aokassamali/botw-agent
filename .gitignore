@@ -1,0 +1,32 @@
+# Game files, keys and saves: never commit these
+*.wua
+*.wud
+*.wux
+*.rpx
+*.nsp
+*.xci
+*.keys
+keys.txt
+saves/
+game/
+
+# Recordings, runs and model weights (large, local only)
+runs/
+recordings/
+checkpoints/
+*.pt
+*.npz
+*.mp4
+*.png
+!docs/**/*.png
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.egg-info/
+
+# Secrets and local config
+.env
+config.local.toml
