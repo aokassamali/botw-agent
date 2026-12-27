@@ -1,7 +1,6 @@
 # BotW agent: teach a model to play, then let a language model decide
 
-Status: rewritten 2026-12-27 after the speed tests. Draft for Asad's approval.
-No code yet.
+Status: approved 2026-12-27. M1 done; see Milestones.
 
 ## Goal
 
@@ -38,6 +37,10 @@ given a goal, one given nothing, and an agent that maximises a reward?**
   unaided attempts, and those are measured. A scripted solution is allowed
   only afterwards, so Part 1 can go on, and is reported as help given
   (2026-12-27).
+- **Asad writes the core learning code himself**, as a learning experience:
+  the policy network, the learning algorithm and its loss, and the reward
+  design (M11 to M14). Codex builds the plumbing and the tests around those
+  parts and leaves them as marked gaps for him (2026-12-27).
 
 ## Out of scope
 
@@ -689,6 +692,26 @@ What a frame costs, and what $100 buys with the release build:
   Cheap cards are as good as expensive ones. Count 5 GB of memory a copy.
 - Not tested: a box with a fast processor and several cheap cards, which the
   rule says would be the best value (estimated up to 1.5 times better).
+
+Renting the development box for M1 (same day), three boxes tried:
+
+- Box A (RTX 5070, driver 620.73): weston started on the card, but Vulkan
+  could not present through it (`vkcube-wayland`: "Could not find both
+  graphics and present queues"). The host had the driver's display mode off
+  (`/sys/module/nvidia_drm/parameters/modeset` read `N`). That cannot be seen
+  in the listing or changed from inside a box. Destroyed before any upload.
+- Box B (RTX 4060 Ti, driver 620.73, modeset on): passed the display check,
+  but received at about 3 megabits a second from anywhere, against a listed
+  500. Destroyed.
+- Box C (RTX 5060 Ti, Ryzen 9 5900XT, driver 610.57, modeset on): passed. It
+  took 30 megabits a second from Asad's line; the 15 GB went up in about an
+  hour in two parallel streams. One copy on the Great Plateau at step 20: 227
+  frames a second, 37.6 seconds to reach the world.
+- Rule for a new box, in this order and before any upload: time a short
+  upload to it, then run `botw/cloud/check_box.sh`. About half the boxes
+  tried so far have failed one of the two; a failed try costs 2 to 5 cents.
+- The port's licence is MIT for its own code (read 2026-12-27). It does not
+  cover the code generated from the game or `third_party/`.
 
 The control socket offers more than the docs list (full list saved in
 `~/savagewind-linux/cloud-results/control-commands.txt`):

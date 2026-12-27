@@ -1,0 +1,169 @@
+{
+  "version": {
+    "ok": true,
+    "data": {
+      "version": "0.7.2-beta.1",
+      "os": "Linux",
+      "arch": "x86-64"
+    }
+  },
+  "state": {
+    "ok": true,
+    "data": {
+      "frame": 11549,
+      "uptime_s": 34.071365286,
+      "fps": 351.3327278033921,
+      "hour": 9.409116744995117,
+      "hour_held": false,
+      "game_menu": false,
+      "overlay_menu": false
+    }
+  },
+  "pos": {
+    "ok": true,
+    "data": {
+      "x": -1041.5999755859375,
+      "y": 250.1999969482422,
+      "z": 1812.0999755859375,
+      "stamina": 3000,
+      "place": "swr:1 x=-1041.60 y=250.20 z=1812.10 yaw=141.1 pitch=-0.0 hour=9.41"
+    }
+  },
+  "camera": {
+    "ok": true,
+    "data": {
+      "x": -1045.3656005859375,
+      "y": 251.8000030517578,
+      "z": 1816.771240234375,
+      "dx": 0.627598543963567,
+      "dy": 0,
+      "dz": -0.7785371330995143,
+      "yaw": 141.12683114070018,
+      "pitch": 0
+    }
+  },
+  "input": {
+    "ok": true,
+    "data": {
+      "frame": 11555,
+      "a": false,
+      "b": false,
+      "x": false,
+      "y": false,
+      "lstick": false,
+      "rstick": false,
+      "l": false,
+      "r": false,
+      "zl": false,
+      "zr": false,
+      "plus": false,
+      "minus": false,
+      "left": false,
+      "up": false,
+      "right": false,
+      "down": false,
+      "l.x": 0,
+      "l.y": 0,
+      "l.held": false,
+      "r.x": 0,
+      "r.y": 0,
+      "r.held": false
+    }
+  },
+  "input (stick held)": {
+    "ok": true,
+    "data": {
+      "frame": 11570,
+      "a": false,
+      "b": false,
+      "x": false,
+      "y": false,
+      "lstick": false,
+      "rstick": false,
+      "l": false,
+      "r": false,
+      "zl": false,
+      "zr": false,
+      "plus": false,
+      "minus": false,
+      "left": false,
+      "up": false,
+      "right": false,
+      "down": false,
+      "l.x": 0,
+      "l.y": 1,
+      "l.held": false,
+      "r.x": 0,
+      "r.y": 0,
+      "r.held": false
+    }
+  },
+  "memstats": {
+    "ok": true,
+    "data": {
+      "rss_mb": 4206.02734375,
+      "rss_peak_mb": 4206.02734375,
+      "gpu_local_mb": 1223.4375,
+      "gpu_host_mb": 3159.05859375
+    }
+  },
+  "collectibles": {
+    "ok": true,
+    "data": {
+      "state": "reading"
+    }
+  },
+  "time": {
+    "ok": true,
+    "data": {
+      "hour": 9.419947624206543,
+      "hour_held": false
+    }
+  },
+  "look status": {
+    "ok": true,
+    "data": {
+      "state": "idle",
+      "mode": "stick",
+      "yaw": 141.12683114070018,
+      "pitch": 0
+    }
+  },
+  "get": {
+    "ok": true,
+    "data": {
+      "fullscreen": false,
+      "window_w": 0,
+      "window_h": 0,
+      "upscaler": "off",
+      "upscale_quality": "quality",
+      "antialias": "off",
+      "game_fxaa": true,
+      "wet_fix": false,
+      "rt": false,
+      "rt_shadows": true,
+      "rt_reflections": true,
+      "rt_offscreen": true,
+      "rt_samples": 2,
+      "rt_distance": "far",
+      "rt_opaque": true,
+      "rt_indirect": true,
+      "rt_resolution": "half",
+      "stars": "brightest",
+      "render_scale": "100",
+      "anisotropy": "2x",
+      "tex_lod_bias": "default",
+      "sharpening": 0,
+      "frame_gen": "off",
+      "frame_gen_mult": 2,
+      "fg_base_fps": 0,
+      "reflex": "off",
+      "volume": 1,
+      "audio_output": "stereo",
+      "reverb": true,
+      "movie_audio": true,
+      "mute_unfocused": false,
+      "shrine_sensor_volume": 100
+    }
+  }
+}

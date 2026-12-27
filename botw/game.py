@@ -1,0 +1,473 @@
+"""One Savage Wind process and its line-oriented control connection."""
+
+import json
+import math
+import os
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import time
+import uuid
+from contextlib import suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+class GameError(Exception):
+    """A command or a game operation failed."""
+
+
+class GameGone(GameError):
+    """The process exited or its control connection closed."""
+
+
+class GameTimeout(GameError):
+    """The game did not respond or reach the requested state in time."""
+
+
+@dataclass
+class GameConfig:
+    root: Path = field(default_factory=lambda: Path(os.getenv("BOTW_GAME_ROOT", "/root/sw")))
+    app_command: list[str] | None = None
+    data_dir: Path | None = None
+    base_save_dir: Path | None = None
+    scratch_dir: Path | None = None
+    port: int = 7801
+    step: int = 20
+    warp: str | None = None
+    weather: int | None = None
+    time: float | None = None
+    gpu: int | None = None
+    cpus: str | list[int] | None = None
+    extra_env: dict[str, str] = field(default_factory=dict)
+    vk_driver_files: str = "/etc/vulkan/icd.d/nvidia_icd.json"
+    display: bool = True
+    wayland_display: str = "wl-botw"
+    runtime_dir: Path | None = None
+    io_timeout: float = 10
+    load_io_timeout: float = 60
+    stop_timeout: float = 20
+    press_interval: float = 1.5
+    poll_interval: float = 1
+    control_stdio: bool = False  # Test-only fallback for FakeGame without loopback TCP.
+
+    def __post_init__(self):
+        self.root = Path(self.root).resolve()
+        self.data_dir = Path(self.data_dir or self.root / "data").resolve()
+        self.scratch_dir = Path(self.scratch_dir or self.root / "scratch").resolve()
+        self.runtime_dir = Path(self.runtime_dir or self.scratch_dir / "xdg").resolve()
+        if self.app_command is None:
+            self.app_command = [str(self.root / "squashfs-root/AppRun"), "run"]
+        if self.step <= 0:
+            raise ValueError("step must be positive")
+
+    def environment(self, save_dir: Path) -> dict[str, str]:
+        env = dict(os.environ)
+        env.pop("DISPLAY", None)
+        env.update(
+            VK_DRIVER_FILES=self.vk_driver_files,
+            SDL_VIDEO_DRIVER="wayland",
+            WAYLAND_DISPLAY=self.wayland_display,
+            XDG_RUNTIME_DIR=str(self.runtime_dir),
+            SAVAGEWIND_DATA_ROOT=str(self.data_dir),
+            SAVAGEWIND_CONTROL=str(self.port),
+            SAVAGEWIND_SAVE_DIR=str(save_dir),
+            SAVAGEWIND_NO_LAUNCHER="1",
+            SAVAGEWIND_HIDDEN="1",
+            SAVAGEWIND_NO_AUDIO="1",
+            SAVAGEWIND_DEBUG_FIXED_STEP=str(self.step),
+        )
+        for name, value in {
+            "SAVAGEWIND_TEST_WARP": self.warp,
+            "SAVAGEWIND_TEST_WEATHER": self.weather,
+            "SAVAGEWIND_TEST_TIME": self.time,
+            "SAVAGEWIND_GPU": self.gpu,
+        }.items():
+            if value is not None:
+                env[name] = str(value)
+        env.update({k: str(v) for k, v in self.extra_env.items()})
+        return env
+
+
+def group_alive(pgid: int) -> bool:
+    group = str(pgid).encode()
+    with suppress(OSError):
+        readable = False
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat = (entry / "stat").read_bytes()
+            except OSError:
+                continue  # The process may have exited during the scan.
+            readable = True
+            # The command itself can contain spaces and closing parentheses.
+            fields = stat.rpartition(b")")[2].split()
+            if len(fields) >= 3 and fields[2] == group and fields[0] != b"Z":
+                return True
+        if readable:
+            return False
+    # /proc is missing, unmounted or unreadable.
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _kill_group(proc):
+    # The launcher can exit before its children do. Always check the group.
+    if proc.poll() is not None and not group_alive(proc.pid):
+        return
+    with suppress(OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    with suppress(OSError, subprocess.TimeoutExpired):
+        proc.wait(timeout=2)
+    deadline = time.monotonic() + 1
+    while group_alive(proc.pid) and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
+class Compositor:
+    """Shared Weston display. Only the instance that started it will stop it."""
+
+    def __init__(self, config: GameConfig):
+        self.config = config
+        self.proc = None
+
+    @staticmethod
+    def _listening(path):
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.25)
+                probe.connect(str(path))
+            return True
+        except OSError:
+            return False
+
+    def start(self, timeout=20):
+        c = self.config
+        path = c.runtime_dir / c.wayland_display
+        if not c.display:
+            return
+        if path.is_socket():
+            if self._listening(path):
+                return
+            path.unlink(missing_ok=True)
+            Path(f"{path}.lock").unlink(missing_ok=True)
+        c.runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if c.runtime_dir.stat().st_mode & 0o777 != 0o700:
+            raise GameError(f"XDG_RUNTIME_DIR must have mode 0700: {c.runtime_dir}")
+        c.scratch_dir.mkdir(parents=True, exist_ok=True)
+        log = c.scratch_dir / "weston.log"
+        cmd = ["weston", "--backend=headless", "--renderer=gl",
+               f"--socket={c.wayland_display}", "--width=1280", "--height=720",
+               "--idle-time=0"]
+        with log.open("wb") as out:
+            self.proc = subprocess.Popen(
+                cmd, env=dict(os.environ, XDG_RUNTIME_DIR=str(c.runtime_dir)),
+                stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        deadline = time.monotonic() + timeout
+        try:
+            while self.proc.poll() is None:
+                if path.is_socket() and self._listening(path):
+                    return
+                if time.monotonic() >= deadline:
+                    raise GameTimeout(f"Weston timed out\n{self._tail(log)}")
+                time.sleep(0.05)
+            raise GameGone(f"Weston exited ({self.proc.returncode})\n{self._tail(log)}")
+        except BaseException:
+            self.stop()
+            raise
+
+    @staticmethod
+    def _tail(log):
+        with log.open("rb") as f:
+            f.seek(max(0, log.stat().st_size - 4096))
+            return f.read().decode(errors="replace")
+
+    def stop(self):
+        if self.proc is not None:
+            with suppress(OSError, subprocess.TimeoutExpired):
+                self.proc.terminate()
+                self.proc.wait(timeout=2)
+            _kill_group(self.proc)
+            self.proc = None
+
+
+def _remaining(deadline, operation):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise GameTimeout(f"Timed out waiting for {operation}")
+    return seconds
+
+
+class Game:
+    def __init__(self, config: GameConfig):
+        self.config = config
+        self.proc = None
+        self.pid = None  # Retain the last group ID so cleanup can be checked after stop().
+        self._socket = None
+        self._reader = None
+        self.save_dir = None
+        self.log_path = None
+        self.time_to_world = None
+        self._started = None
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self):
+        if self.proc is not None or self._reader is not None:
+            raise GameError("Stop this copy before starting it again")
+        c = self.config
+        self.time_to_world = None
+        self._started = time.monotonic()
+        work = c.scratch_dir / f"copy-{c.port:d}"
+        if work.exists():
+            shutil.rmtree(work)
+        work.mkdir(mode=0o700, parents=True)
+        self.log_path = work / "game.log"
+        self.save_dir = work / "save"
+        if c.base_save_dir is None:
+            self.save_dir.mkdir()
+        else:
+            shutil.copytree(c.base_save_dir, self.save_dir)
+        cmd = c.app_command
+        if c.cpus:
+            ids = c.cpus if isinstance(c.cpus, str) else ",".join(map(str, c.cpus))
+            cmd = ["taskset", "-c", ids, *cmd]
+        with self.log_path.open("wb") as log:
+            self.proc = subprocess.Popen(
+                cmd, cwd=c.root, env=c.environment(self.save_dir), start_new_session=True,
+                stdin=subprocess.PIPE if c.control_stdio else subprocess.DEVNULL,
+                stdout=subprocess.PIPE if c.control_stdio else log, stderr=log, bufsize=0,
+            )
+        self.pid = self.proc.pid
+
+    def _check_process(self):
+        if self.proc is not None and not self.alive():
+            raise GameGone(f"Game exited ({self.proc.returncode}), see {self.log_path}")
+
+    def connect(self, timeout=180):
+        if self._reader is not None:
+            raise GameError("Already connected")
+        deadline = time.monotonic() + timeout
+        if self.config.control_stdio:
+            self._reader = self.proc.stdout
+            if self._receive(deadline) != b"ready\n":
+                raise GameError("Unexpected control handshake")
+            return
+        while True:
+            self._check_process()
+            remaining = _remaining(deadline, "control port")
+            try:
+                self._socket = socket.create_connection(
+                    ("127.0.0.1", self.config.port), timeout=min(remaining, 0.5)
+                )
+                self._reader = self._socket
+                return
+            except OSError:
+                self._check_process()
+                time.sleep(min(0.05, _remaining(deadline, "control port")))
+
+    def _receive(self, deadline):
+        # One outstanding request. Bound the whole line, even if bytes trickle in.
+        line = bytearray()
+        while not line.endswith(b"\n"):
+            self._check_process()
+            wait = _remaining(deadline, "control reply")
+            if not select.select([self._reader], [], [], wait)[0]:
+                self._check_process()
+                raise GameTimeout("Timed out waiting for control reply")
+            chunk = os.read(self._reader.fileno(), 65536)
+            if not chunk:
+                raise GameGone("Control connection closed")
+            line.extend(chunk)
+        return bytes(line)
+
+    def _send(self, line, timeout):
+        encoded = (line + "\n").encode()
+        if self._socket is not None:
+            self._socket.settimeout(timeout)
+            self._socket.sendall(encoded)
+        else:
+            self.proc.stdin.write(encoded)
+
+    def ask(self, line: str, *, timeout=None) -> dict:
+        if "\n" in line or "\r" in line:
+            raise ValueError("Expected one command")
+        self._check_process()
+        if self._reader is None:
+            raise GameGone("Control connection is closed")
+        wait = self.config.io_timeout if timeout is None else timeout
+        deadline = time.monotonic() + wait
+        try:
+            self._send(line, wait)
+            reply = json.loads(self._receive(deadline))
+        except (TimeoutError, GameTimeout) as exc:
+            # A delayed response must never be mistaken for the next reply.
+            self._disconnect()
+            raise GameTimeout(f"No reply to {line!r}") from exc
+        except GameGone:
+            self._disconnect()
+            raise
+        except OSError as exc:
+            self._disconnect()
+            raise GameGone("Control connection lost") from exc
+        except ValueError as exc:
+            raise GameError(f"Invalid JSON reply to {line!r}") from exc
+        if not isinstance(reply, dict):
+            raise GameError(f"Expected an object in reply to {line!r}")
+        return reply
+
+    def data(self, line: str, *, timeout=None) -> dict:
+        reply = self.ask(line, timeout=timeout)
+        if not reply.get("ok"):
+            raise GameError(f"{line!r} failed: {reply.get('error', reply)}")
+        data = reply.get("data", {})
+        if not isinstance(data, dict):
+            raise GameError(f"Expected an object in data for {line!r}")
+        return data
+
+    def enter_world(self, timeout=300):
+        start = self._started or time.monotonic()
+        deadline = time.monotonic() + timeout
+
+        def remaining():
+            return _remaining(deadline, "the world")
+
+        def command_timeout():
+            return min(remaining(), self.config.load_io_timeout)
+
+        self.data("set vsync off", timeout=command_timeout())
+        self.data("set fps 360", timeout=command_timeout())
+        while True:
+            for _ in range(3):
+                self.data("press a 8", timeout=command_timeout())
+                time.sleep(min(self.config.press_interval, remaining()))
+            for _ in range(20):
+                time.sleep(min(self.config.poll_interval, remaining()))
+                pos = self.pos(timeout=command_timeout())
+                if "x" in pos:
+                    self.time_to_world = time.monotonic() - start
+                    return pos
+
+    def launch(self, timeout=300, connect_timeout=180):
+        try:
+            self.start()
+            self.connect(connect_timeout)
+            self.enter_world(timeout)
+            return self
+        except BaseException:
+            self.stop()
+            raise
+
+    def state(self):
+        return self.data("state")
+
+    def pos(self, *, timeout=None):
+        reply = self.ask("pos", timeout=timeout)
+        if not reply.get("ok"):
+            return {}
+        return reply.get("data") or {}
+
+    def camera(self):
+        return self.data("camera")
+
+    def read(self):
+        state = self.state()
+        pos = self.pos()
+        return dict(frame=state["frame"], pos=pos, stamina=pos.get("stamina"),
+                    camera=self.camera(), in_world="x" in pos)
+
+    @staticmethod
+    def _button(button):
+        if not isinstance(button, str) or not button or any(c.isspace() for c in button):
+            raise ValueError("Expected one button name")
+        return button
+
+    @staticmethod
+    def _frames(frames):
+        if type(frames) is not int or frames <= 0:
+            raise ValueError("frames must be a positive integer")
+        return frames
+
+    def press(self, button, frames=3):
+        return self.data(f"press {self._button(button)} {self._frames(frames)}")
+
+    def hold(self, button):
+        return self.data(f"hold {self._button(button)}")
+
+    def release(self, button="all"):
+        return self.data(f"release {self._button(button)}")
+
+    def stick(self, side, x, y, frames=None):
+        if side not in ("l", "r") or not (-1 <= x <= 1 and -1 <= y <= 1):
+            raise ValueError("Expected stick l or r and axes in [-1, 1]")
+        duration = "" if frames is None else f" {self._frames(frames)}"
+        return self.data(f"stick {side} {x} {y}{duration}")
+
+    def look(self, yaw, pitch):
+        if not (math.isfinite(yaw) and math.isfinite(pitch)):
+            raise ValueError("Camera angles must be finite")
+        return self.data(f"look {yaw} {pitch}")
+
+    def screenshot(self, path, timeout=10) -> Path:
+        dest = Path(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        src = self.config.data_dir / f"shot_{uuid.uuid4().hex}.png"
+        deadline = time.monotonic() + timeout
+        self.data(f"shot {src.name}", timeout=timeout)
+        try:
+            while True:
+                if src.exists():
+                    # The writer may still be filling the file. Wait for IEND.
+                    with src.open("rb") as f:
+                        if f.read(16) == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR":
+                            f.seek(-12, os.SEEK_END)
+                            if f.read() == b"\0\0\0\0IEND\xaeB\x60\x82":
+                                shutil.move(src, dest)
+                                return dest
+                self._check_process()
+                if time.monotonic() >= deadline:
+                    if src.exists():
+                        raise GameError("Screenshot is not a complete PNG")
+                    raise GameTimeout("Screenshot never appeared")
+                time.sleep(0.02)
+        finally:
+            src.unlink(missing_ok=True)
+
+    def _disconnect(self):
+        if self._socket is not None:
+            self._socket.close()
+            self._socket = None
+        if self.config.control_stdio and self.proc is not None:
+            self.proc.stdin.close()
+            self.proc.stdout.close()
+        self._reader = None
+
+    def stop(self):
+        try:
+            if self._reader is not None:
+                with suppress(OSError, ValueError, subprocess.TimeoutExpired):
+                    self._send("exit", min(1, self.config.stop_timeout))
+                    if self.proc is not None:
+                        self.proc.wait(timeout=self.config.stop_timeout)
+        finally:
+            with suppress(OSError):
+                self._disconnect()
+            if self.proc is not None:
+                _kill_group(self.proc)
+                self.proc = None
+
+    def __enter__(self):
+        return self.launch()
+
+    def __exit__(self, *exc):
+        self.stop()
