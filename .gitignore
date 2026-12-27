@@ -7,8 +7,15 @@
 *.xci
 *.keys
 keys.txt
+*.nca
+*.sav
 saves/
 game/
+exefs/
+romfs/
+extracted/
+squashfs-root/
+*.AppImage
 
 # Recordings, runs and model weights (large, local only)
 runs/

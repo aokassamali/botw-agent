@@ -1,13 +1,14 @@
 # BotW agent: teach a model to play, then let a language model decide
 
-Status: draft for Asad's approval. No code yet.
+Status: rewritten 2026-12-27 after the speed tests. Draft for Asad's approval.
+No code yet.
 
 ## Goal
 
 Two linked projects on one harness:
 
 1. **Teach a model to play.** A small model learns to control Link in Breath of
-   the Wild: move, climb, fight, interact.
+   the Wild: move, climb, swim, glide, fight, interact.
 2. **Let different players decide what to do.** A language model and a
    reward-driven controller each use those same skills, and we compare how they
    choose to spend their time.
@@ -16,66 +17,177 @@ The research question: **what does "enjoying a game" look like in behaviour, and
 does a language model told to "have fun" play measurably differently from one
 given a goal, one given nothing, and an agent that maximises a reward?**
 
+## Decisions already made by Asad
+
+- Whole map in scope. A hard problem is fine; the work is making training
+  efficient (2026-12-26).
+- Training runs on rented Linux boxes, not his PC. About $100 of rented
+  compute for training (2026-12-26).
+- The run starts from a **new game on the Great Plateau**, the game's own
+  starting area (2026-12-27).
+- **Finishing the Great Plateau is our definition of "learned to play."** His
+  point: the plateau teaches everything the game needs (moving, climbing,
+  fighting, cooking, cold, all four runes, shrines, the paraglider). After it
+  there is nothing new to learn, only a world to choose in (2026-12-27).
+- **No recorded human play**, his or anyone's. Examples, where needed, come
+  from scripted skills and from the language model's own play (2026-12-27).
+- **Every test against the real game runs on a rented box**, not his PC. One
+  cheap development box for checks, as he did for his Slay the Spire project.
+  His PC holds the code and the master copy of the game files (2026-12-27).
+- **Shrines: solving them is a result we want.** Each player first gets real,
+  unaided attempts, and those are measured. A scripted solution is allowed
+  only afterwards, so Part 1 can go on, and is reported as help given
+  (2026-12-27).
+
 ## Out of scope
 
-- Finishing the game, or leaving the Great Plateau (the starting area). The
-  plateau is self-contained and keeps every run comparable.
-- Building our own native port. That is years of work for a team. See
-  "Game route" below for the port that already exists.
-- Playing on the real Switch console.
+- Beating the game as a goal. Players may go anywhere, but nothing requires
+  them to reach the ending.
+- Learning from pictures or from video of people playing. The small model
+  reads game state. Only the language model sees screenshots.
+- Building our own port, and playing on the real console.
+- Cemu and the Wii U version. Dropped: one copy at about real-time speed.
 - Fitting the skills into the language model itself, the way the Inkling
-  project did. That model needed far more video memory than the 8 GB here. Our
-  language model picks skills; it does not press buttons. Listed under Stretch.
+  project did. Listed under Stretch.
 - Any claim about what a model experiences. We measure behaviour and
   self-report, and say so.
 - Committing game files, keys, saves or recordings. `.gitignore` blocks them.
+  Game files go only on Asad's PC and on private boxes he rents, and are
+  deleted from a box before it is given up.
+
+## The shape of the project
+
+**Part 1, the school: the Great Plateau.** From a new game, a player has to
+finish the plateau: the tower, four shrines (one rune each), the paraglider.
+This is where the skills are trained and where "can it play" is tested. It is
+also a fair first comparison, because every player gets the same gated task.
+
+Shrines inside Part 1: a player gets up to 3 unaided attempts at each shrine,
+20 game minutes each. We log whether it solved the shrine, how long it took
+and how far it got. Only after three failures is that shrine's scripted
+solution used, and the report marks it.
+
+**Part 2, free play: the open world.** Every player starts from the same save,
+standing at the edge of the plateau with the paraglider. Nothing is required
+of them. This is where "how does it choose to play" is measured. Shrines a
+player enters here are never helped; it solves them or leaves.
 
 ## How it works
 
 Three layers, each replaceable:
 
-| Layer | What it does | Built in |
-|---|---|---|
-| Environment | Runs the game, presses buttons, reads game state, resets to a save | M0, M1 |
-| Skills | Short actions: `go_to`, `climb`, `attack_nearest`, `interact`, `look_around`, `wait` | M3 (scripted), M4 and M5 (learned) |
-| Player | Chooses which skill to run next | M6 (language model), M7 (reward-driven, random) |
+| Layer | What it does |
+|---|---|
+| Environment | Runs many copies of the game, sends buttons, reads game state, starts and ends episodes |
+| Skills | Short actions such as `go_to`, `fight`, `interact`, `use_rune`, `look_around`, `wait` |
+| Player | Chooses which skill to run next |
 
-**Environment.** The game runs in Cemu on Windows. A small bridge program on the
-Windows side sends controller input and captures the screen. Game state (Link's
-position, hearts, stamina and so on) is read from memory through Cemu's built-in
-debugger port. Training code runs in WSL, where the GPU is available. The two
-sides talk over a local socket. A `FakeEnv` with the same interface lets tests
-run with no game.
+### Environment
 
-**Skills.** Scripted versions come first, written against memory state. They
-give a baseline and mean the player experiments are never blocked by learning.
-Learned versions then replace them: a small model (20 million parameters or
-fewer) that takes a low-resolution frame, the state readout and a target, and
-outputs controller input about 10 times a second.
+- **Game:** Savage Wind 0.7.2 beta (a native rebuild of the Switch game) with
+  Asad's own version 1.9.0 dump. It has a control socket: one text command in,
+  one JSON answer out.
+- **Where it runs:** the Linux build on rented boxes, always. A cheap
+  development box with one low-end graphics card for live checks and language
+  model sessions (one copy), and bigger boxes for training (many copies). The
+  recipe for rented boxes is in the appendix. Nothing runs the game on Asad's
+  PC.
+- **Game step 20.** The game advances 1/20 of a second per frame however fast
+  frames come. Measured exact for movement. Step 15 is 2% off and step 10 is
+  11% off.
+- **The model acts 5 times per game second** (every 4 frames) and the game
+  waits for it. Waiting needs a small change to the port (M3). Without it the
+  game runs on while the model thinks.
+- **What the model sees** (a list of numbers, no picture):
+  - Link: position, speed, facing, life, stamina, and whether he is on the
+    ground, climbing, swimming or gliding.
+  - The camera direction.
+  - The ground around him: heights on a small grid.
+  - The nearest things: enemies, items, people and objects, each with its
+    kind, position and life.
+  - The target of the current skill.
+- **Not all of that is readable today.** The control socket gives position,
+  stamina and camera, and memory search can find life. It does not list
+  nearby things or ground heights. Adding those is M4, and it is the biggest
+  open risk in the design. Fallback: give the model a small picture, which
+  keeps the graphics card cost.
 
-**Players.** Every player uses the same skills, the same starting save and the
-same session length (30 minutes of game time). The game is paused while a
-language model thinks, so its slowness does not change the result.
+### Episodes, and what happens when things go wrong
+
+Dying in Zelda does not end anything, so we define the episode ourselves.
+
+- **Training episodes are short** (30 to 120 game seconds) and start from many
+  places. An episode ends on success, on death (with a penalty) or on time.
+- **Save pool.** There are no save states, only game saves. Whenever any copy
+  reaches a new point in the plateau (a new rune, a new shrine), its save is
+  kept, and later episodes can start from it. Practice then starts from the
+  frontier and does not replay the opening every time.
+- **Practice across the map.** Asad's finished save can start a copy at any
+  named place. It is used for practising movement and combat on varied ground,
+  never for the experiment.
+- **Supervisor.** Each copy is watched. One that hangs, crashes or stops
+  answering is killed and restarted, and its episode is thrown away.
+- **Death and Game Over are detected** from life and game state, not from the
+  frame rate. A Game Over screen runs fast and looks like a healthy copy.
+- **Model checkpoints** are written every few minutes and copied off the box.
+  Training can resume from the last one after any failure.
+- **Game files are uploaded once per box** and the disk is kept between
+  sessions. Upload takes 55 minutes from Asad's line.
+- In Part 2 sessions, death is not an ending. The game reloads as it would for
+  a person, and deaths are counted.
+
+### Skills
+
+- **Scripted first.** Simple rule-based versions written against game state:
+  walk toward a point, hit the nearest enemy, press through a dialogue, open a
+  menu and eat. They are the baseline, they unblock the players early, and
+  their runs are free examples.
+- **Learned next.** A small model (under 5 million parameters) replaces the
+  scripted versions where rules are weak: crossing rough ground, climbing,
+  swimming, gliding, fighting. It learns by trial and error, with rewards read
+  from game state (closer to the target, damage dealt and taken).
+- **Menus and dialogue stay scripted.** They are fixed button sequences.
+- **The skills must be enough to solve a shrine in principle:** use each rune
+  on a chosen object, pick up, carry, throw and drop, hit a switch, and go to
+  a point. The puzzle itself is left to the player.
+- **If trial and error stalls on a skill,** it is warmed up on examples from
+  the scripted skill or from the language model's play. Never from a person.
+
+### Players
+
+Every player uses the same skills and the same starting save.
 
 | Arm | Player | Instruction or reward |
 |---|---|---|
 | A | Language model | Controls explained, no goal given |
 | B | Language model | "Have fun" |
-| C | Language model | "Complete the plateau's objectives as fast as you can" |
+| C | Language model | "Make progress in the game as fast as you can" |
 | D | Reward-driven | Rewarded for novelty (new places, new events) |
-| E | Reward-driven | Rewarded for game progress (shrines, tower, items) |
+| E | Reward-driven | Rewarded for game progress (shrines, towers, items) |
 | F | Random | Picks skills at random |
-| H | Asad | His own recorded play, as a human reference |
 
-The language model also has a `stop_playing` action, so how long it chooses to
-play is itself a measurement.
+- The language model gets a state summary, a screenshot and recent history
+  when a skill ends or 10 game seconds pass. It answers with a skill and its
+  reason. The game is paused while it thinks, so its slowness does not change
+  the result.
+- The language model also has a `stop_playing` action, so how long it chooses
+  to play is itself a measurement.
+- Language model sessions run one copy with drawing on, because it needs
+  screenshots. They run on the development box.
 
-**Measures**, all computed from the logged game state:
+### Measures
 
+All computed from the logged game state:
+
+- Plateau progress (Part 1): which steps were reached, game time to each,
+  deaths on the way.
+- Shrines: solved unaided or not, attempts used, game time, how far the
+  player got, and which shrines needed the scripted solution.
 - Map coverage: how many distinct map cells were visited.
 - Time allocation: share of the session spent travelling, climbing, fighting,
   interacting, idle.
-- Progress: shrines, tower, items collected.
+- Progress: shrines, towers, Korok seeds, items (the port's `collectibles`
+  command reads the first three).
 - Risk: damage taken, deaths.
 - Repetition: how often the player returns to the same place or activity.
 - Variety: how evenly spread the skill choices are.
@@ -85,174 +197,298 @@ play is itself a measurement.
 - Stability: how much the measures vary across repeat sessions and reworded
   instructions.
 
-## Game route
+## Speed and money
 
-| Route | Game files needed | State today |
-|---|---|---|
-| Cemu (chosen to start) | The Wii U `.wua` Asad already has | Runs on his machine |
-| Savage Wind native port | A dump of the Switch version 1.9.0 from his own console | Real project on GitHub, beta. Not checked: whether it runs without a display, or many copies at once |
+Measured on rented boxes with the port's release build (details in the
+appendix):
 
-The `.wua` only works with Cemu. The native port is a different version of the
-game and cannot use it. We start on Cemu because it works now. The environment
-interface hides which route is underneath, so switching later does not touch
-skills or players.
+- Each graphics card gives 290 to 375 frames a second in total, however many
+  copies share it. Cheap cards are as good as expensive ones.
+- About 6 million frames per dollar. $100 is about 600 million frames, or
+  8,000 to 9,000 game hours at step 20.
+- At 5 actions per game second that is about 150 million actions for $100.
+
+Planned saving, unverified: build the port from source with drawing switched
+off for training. The model does not need pictures, and drawing is both the
+graphics card limit and about a third of the processor time. My estimate is 3
+to 6 times more frames per dollar. It needs a source change and a check that
+the game still behaves the same (M10).
+
+Proposed use of the $100 (estimates; $1.94 already spent on the tests):
+
+| Use | Budget |
+|---|---|
+| Setting up and shaking down a training box | $5 |
+| Learned movement | $35 |
+| Learned combat | $25 |
+| Reward-driven players | $20 |
+| Experiment runs and spare | $13 |
+
+The development box is separate from that $100. Live prices on 2026-12-27 for
+a box with one graphics card:
+
+- Running: 8 to 14 cents an hour. My estimate is 30 to 60 hours over the whole
+  build, so $3 to $8.
+- Storage, charged for as long as the box exists, running or stopped: 4 to 20
+  cents per GB per month depending on the box. An 80 GB disk is $3 to $16 a
+  month, so the storage price matters as much as the hourly price when
+  picking the box.
+- The other choice is to destroy the box between work sessions and pay no
+  storage, at the price of a 55-minute upload each time.
+- A stopped box can sometimes not be restarted because the machine was rented
+  to someone else, and then the upload is repeated anyway.
+
+Every rental is asked for first. The language model's cost is separate and is
+estimated at M9.
 
 ## What is known and unknown
 
-Known:
+Known, from running it (appendix):
 
-- Cemu has a debugger port (`--enable-gdbstub`, default port 1337) that lets an
-  outside program read and write game memory.
-- This machine: RTX 3070 with 8 GB video memory, 12 CPU cores, 62 GB RAM.
-  Windows Python is installed and reachable from WSL.
-- The Inkling project trained fast because its game ran 100+ copies with no
-  display. Cemu gives one copy at roughly real-time speed, so trial-and-error
-  training here must be narrow and time-boxed.
+- The game runs with no window or sound, several copies at once, on Windows
+  and on rented Linux boxes, at a fixed game step.
+- The control socket reads position, stamina, camera and collectibles; sends
+  buttons, sticks and camera moves; takes screenshots; starts a copy at a
+  named place; sets life; searches and reads memory.
+- A 20-minute run of four copies under random input had no crashes.
 
-Unknown, settled by M0:
+Unknown, each settled by the milestone named:
 
-- The memory locations of Link's position, hearts and other state for Asad's
-  game version.
-- Whether Cemu has save states. Assume not; reset by reloading a game save.
-- How fast the game can run above real time, and whether a second copy fits.
-- The best way to pause the game while a language model thinks.
-- Whether the virtual controller library works with the installed Windows
-  Python.
+- Whether we can build the port from source at all (M2). Everything marked
+  "source change" depends on it.
+- Whether the game can wait for the model between actions (M3).
+- Whether nearby things and ground heights can be read out (M4).
+- Whether a save can be triggered and collected by script, for the save pool
+  (M5).
+- How a new game's opening scenes are skipped by script (M5).
+- Whether any player can solve the four plateau shrines unaided (first look
+  at M9, measured properly at M15).
+- How much faster the game runs with drawing off, and whether it behaves the
+  same (M10).
+- Whether trial and error learns climbing and combat inside the budget (M12,
+  M13).
+- The port's licence terms for changing its source. Read before M2. Our
+  changes stay private either way.
 
-M0 results get written back into this section.
+If the source build fails, the project continues on the release build: the
+game does not wait for the model, the model gets what the socket and memory
+give plus a small picture, and frames cost what was measured.
 
 ## Who runs the checks
 
-Codex has no network and cannot drive a game window. So each milestone has:
+Codex has no network and cannot run the game. So each milestone has:
 
-- an **offline check** that Codex can run (tests against `FakeEnv` and small
-  recorded fixtures), and
-- a **live check** that Claude or Asad runs against the real game.
+- an **offline check** that Codex can run: tests against `FakeGame`, a
+  stand-in that speaks the control socket's language, and
+- a **live check** that Claude runs against the real game on the rented
+  development box. The code is copied to the box for each check.
+
+Claude clones the port's source onto the box and installs what the builds
+need. The source build compiles there too, so that load stays off Asad's PC.
 
 ## Files involved
 
 ```
 botw/
-  bridge/        Windows side: controller input, screen capture
-  memory.py      Debugger-port client and the table of state locations
-  env.py         BotwEnv and FakeEnv, same interface
-  record.py      Logs state, frames and controller input to disk
+  game.py        One copy of the game: start it, talk to its socket, stop it
+  fake_game.py   Stand-in for offline tests
+  vec_env.py     Many copies as one environment, with the supervisor
+  state.py       What the model sees, progress flags, events
+  saves.py       The save pool
+  record.py      Logs state, actions and events to disk
   metrics.py     The measures above
-  report.py      Builds the per-session and comparison reports
-  skills/        scripted.py, learned.py, train_bc.py, train_rl.py
+  report.py      Per-session and comparison reports
+  skills/        scripted.py, model.py, train.py, eval.py
   players/       llm.py, reward.py, random.py
-  probe.py       M0 feasibility script
+  cloud/         Box setup, launch recipe, code and checkpoint sync
+  smoke.py       Quick health check of a game build or a box
 tests/           Offline tests and fixtures
+patches/         Our changes to the port's source, as patch files
 docs/specs/      This file
 ```
 
+The port's source is cloned on the development box, outside this repo. Our
+changes come back as patch files.
+
 ## Milestones
 
-### M0. Feasibility probe
+M0, feasibility, is done: see the appendix.
 
-Prove we can see, control and reset the game.
+### M1. One copy under script control
 
-- Live check: `python -m botw.probe` connects to the debugger port, prints
-  Link's position and hearts at 10 readings a second or more for 60 seconds,
-  pushes the stick and sees the position change, saves one captured frame,
-  resets to a known save 5 times out of 5 with the position matching, and
-  prints the frame rate at normal and at maximum emulation speed.
-- If position cannot be read by the end of M0, stop and reconsider the route.
+Rent the development box (prices checked and shown to Asad first). A setup
+script proves the display recipe works on the box before anything is
+uploaded, then the game files go up once. `game.py` and `fake_game.py`: start
+the release Linux build, wait for the world, read state, send input, take a
+screenshot, stop cleanly.
 
-### M1. Environment
+- Offline check: `pytest tests/test_game.py` passes.
+- Live check (box): `python -m botw.smoke --minutes 2` prints frames per second
+  and state readings with no failed reads, walks Link forward and sees the
+  position change, and leaves no game process behind.
 
-`BotwEnv` with reset, step, observe and close; `FakeEnv`; the trajectory logger.
+### M2. Build the port from source
 
-- Offline check: `pytest tests/test_env.py tests/test_record.py` passes.
-- Live check: `python -m botw.smoke --minutes 5` runs random input at 10 steps
-  a second or more, with no failed state reads and 10 resets out of 10.
+Build Savage Wind unchanged, with Asad's dump, on the development box.
 
-### M2. Recording and measures
+- Live check: `python -m botw.smoke --build ours --minutes 2` passes on the
+  build we made, at a frame rate within 10% of the release build.
+- If it cannot be built after two rounds of fixes, stop and take the release
+  build route described above.
 
-Record a human playing; compute the measures; build a report page.
+### M3. The game waits for the model
 
-- Offline check: `pytest tests/test_metrics.py` passes, with measures on a
-  fixture session equal to values worked out by hand.
-- Live check: Asad plays for 10 minutes while recording.
+A `step <n>` command: advance exactly n frames, then hold.
+
+- Offline check: `pytest tests/test_step.py` passes against `FakeGame`.
+- Live check: `python -m botw.smoke --build ours --check step`: after
+  `step 20` the frame counter is up by exactly 20 and stays there for 2 real
+  seconds; Link's running distance over 30 game frames matches the free-running
+  figure (8.46 units) within 1%.
+
+### M4. Read what is around Link
+
+Two commands: `nearby <radius>` (kind, position and life of things around
+Link) and `ground <size>` (heights on a grid around him).
+
+- Live check: `python -m botw.smoke --build ours --check surroundings`: next
+  to a known enemy camp `nearby` lists at least one enemy; after Link walks
+  to three sampled grid points his own height matches `ground` within 0.5
+  units.
+- If this cannot be done, switch the model's input to a small picture and
+  rewrite the cost section.
+
+### M5. New game, saves and the save pool
+
+`saves.py`: start a new game and get through the opening by script; trigger a
+save; copy it into the pool; start a copy from any pooled save.
+
+- Offline check: `pytest tests/test_saves.py` passes.
+- Live check: `python -m botw.smoke --check saves`: a new game reaches free
+  movement outside the first cave without a person; a save taken there is
+  restored 5 times out of 5 with the position matching.
+
+### M6. Many copies as one environment
+
+`vec_env.py`: reset, step and observe across copies; episode ends on death,
+success or time; the supervisor.
+
+- Offline check: `pytest tests/test_vec_env.py` passes, including a copy that
+  hangs, a copy that dies in the game and a copy whose process is killed.
+- Live check (box): `python -m botw.smoke --copies 3 --minutes 5` under
+  random input ends with every failure recovered and prints total frames per
+  second.
+
+### M7. State, events, recording and measures
+
+`state.py`, `record.py`, `metrics.py`, `report.py`.
+
+- Offline check: `pytest tests/test_state.py tests/test_metrics.py` passes,
+  with measures on a fixture session equal to values worked out by hand.
+- Live check: a 10-minute scripted wander is recorded;
   `python -m botw.report runs/<id>` shows a coverage map and time split that
-  match what he did.
+  match the screenshots.
 
-### M3. Scripted skills
+### M8. Scripted skills
 
-The six skills, written against memory state.
+The skills as rules, including dialogue and menus.
 
-- Offline check: `pytest tests/test_skills_scripted.py` passes on `FakeEnv`.
-- Live check: `python -m botw.eval_skills --impl scripted` reaches at least 8
-  of 10 fixed plateau waypoints inside the time limit.
+- Offline check: `pytest tests/test_skills_scripted.py` passes.
+- Live check: `python -m botw.skills.eval --impl scripted` reaches at least 7
+  of 10 fixed plateau waypoints inside the time limit and wins at least 3 of
+  5 fights with a single weak enemy.
 
-### M4. Learned skills by imitation
+### M9. Language model player, first plateau attempt
 
-Train the small model on Asad's recorded play. Targets are filled in
-automatically: wherever he ended up a few seconds later counts as the target he
-was heading for, so nothing needs labelling by hand. Needs about 3 hours of his
-play on the plateau.
-
-- Offline check: `pytest tests/test_train_bc.py` passes; training on the
-  fixture drives the loss below the set threshold.
-- Live check: `python -m botw.eval_skills --impl learned` on the same 10
-  waypoints. Target: at least 6 of 10. The scripted score is the comparison.
-
-### M5. Improve one skill by trial and error
-
-Start from the M4 model and let it practise one skill (waypoints or fighting a
-single enemy) with a reward read from memory. Time-boxed to one week of machine
-time.
-
-- Offline check: `pytest tests/test_train_rl.py` passes; on `FakeEnv` the
-  reward rises over a short run.
-- Live check: over 20 evaluation episodes the success rate beats M4's. If it
-  does not within the time box, record the result and carry on with the best
-  skills we have.
-
-### M6. Language model player
-
-The decision loop: when a skill finishes or 10 seconds pass, send a state
-summary, a screenshot and recent history; the model replies with a skill, or
-`stop_playing`, and its reason. Three instruction conditions. Every decision is
-logged. Which model, and a cost estimate, are settled at the start of this
-milestone.
+The decision loop with the three instructions, `stop_playing`, and a full log
+of every decision. Which model, and a cost estimate, are settled at the start
+of this milestone and shown to Asad.
 
 - Offline check: `pytest tests/test_player_llm.py` passes with a mocked model,
   including malformed replies.
-- Live check: one 30-minute session per condition completes with a full log.
+- Live check (box): one session with the "make progress" instruction from a
+  new game, capped at 2 game hours, with no shrine help. The check is that it
+  completes with a full log. How far it gets on the plateau, and what it does
+  inside its first shrine, is the first research result. It also tells us
+  which skills most need learning.
 
-### M7. Reward-driven and random players
+### M10. Training build: drawing off
+
+A switch that turns drawing off in our build.
+
+- Live check: `python -m botw.smoke --build ours --no-draw --check movement`
+  gives Link's running distance within 1% of the drawn build, and prints
+  frames per second per processor core for both.
+- If the gain is under 2 times, train on the drawn build and keep the
+  measured costs.
+
+### M11. Training loop on a rented box
+
+`skills/train.py`, `cloud/`: a bigger box, many copies, the model learning,
+and checkpoints copied off the box. First spend from the training budget
+(about $5).
+
+- Offline check: `pytest tests/test_train.py` passes; on `FakeGame` the reward
+  rises over a short run, and a run killed halfway resumes from its checkpoint.
+- Live check (box): a 30-minute run reports frames per second, frames per
+  dollar and memory, survives one copy being killed by hand, and resumes after
+  the trainer itself is killed.
+
+### M12. Learned movement
+
+Train `go_to` across rough ground, climbing, swimming and gliding.
+
+- Live check: `python -m botw.skills.eval --impl learned` on the M8 waypoints
+  plus 10 harder ones (cliffs, water). Target: beat the scripted score.
+- If it does not within its budget, record the result and keep the better of
+  the two for each kind of ground.
+
+### M13. Learned combat
+
+Train `fight` against the plateau's enemies.
+
+- Live check: over 20 fights per enemy kind, the win rate beats the scripted
+  skill's. Same rule if it does not.
+
+### M14. Reward-driven and random players
 
 A small controller over the same skills, trained once on novelty and once on
-progress, plus the random baseline. Time-boxed.
+progress, plus the random baseline.
 
-- Offline check: `pytest tests/test_player_reward.py` passes; on `FakeEnv` the
-  novelty controller visits more cells than random.
-- Live check: one 30-minute session per arm completes.
+- Offline check: `pytest tests/test_player_reward.py` passes; on `FakeGame`
+  the novelty controller visits more cells than random.
+- Live check: one session per arm completes with a full log.
 
-### M8. The experiment
+### M15. The experiment
 
-Three sessions per arm from the same save, then the comparison report.
-
+- Part 1: each arm attempts the plateau from a new game, three times, with
+  the shrine rule above (unaided attempts first, help marked).
+- Part 2: each arm plays from the common save past the plateau, three
+  sessions of 2 game hours.
 - Check: `python -m botw.compare runs/` builds a report containing every arm
   and every measure, the spread across sessions, and the self-report against
   behaviour table. The random arm must be distinguishable from at least one
   other arm on coverage; if it is not, the measures are not working.
+
+## Decisions for Asad
+
+1. **Approve this spec** so the build can start at M1.
+2. **Source build before training** (M2 to M4, then M10). This is the order
+   above and my recommendation. The other choice is to skip it and train on
+   the release build at the measured cost, with the model seeing less.
+3. **Language model and its budget.** Decided at M9 with a cost estimate.
 
 ## Stretch, not committed
 
 - Move the skills into a small open language model on a rented GPU, as the
   Inkling project did.
 - A ChatGPT Skydive arm. It is reported as Mac-only, so it needs a Mac.
-- Switch to the native port for many parallel copies and faster training.
-- Go beyond the plateau.
-
-## Decisions for Asad
-
-1. **Game route.** Start on Cemu with the `.wua`. Recommended. The native port
-   only becomes an option if he dumps the Switch version from his own console.
-2. **His time.** About 3 hours of recorded play for M4, plus short live checks.
-3. **Language model and budget.** Decided at M6 with a cost estimate in hand.
+- A human reference read off a public playthrough video: where people go
+  first and what they spend time on.
+- Step 15 for a third more game time per dollar, once combat is checked at
+  that step.
+- A box with a fast processor and several cheap graphics cards, which the
+  measurements suggest is the best value.
 
 ## Limits on what the results mean
 
@@ -261,4 +497,206 @@ Three sessions per arm from the same save, then the comparison report.
   to probe that, not to rule it out.
 - All players are limited to the same skills. Differences in how well they
   press buttons are removed on purpose; differences in what they choose remain.
-- One area, short sessions, few repeats. Treat the first results as a pilot.
+- The skill list shapes what a player can choose. A player cannot do what no
+  skill covers.
+- Short sessions and few repeats. Treat the first results as a pilot.
+
+## Appendix: measurements (M0)
+
+The PC findings hold for that PC, where the processor was the limit. On the
+rented boxes, with faster processors, the graphics card was the limit.
+
+### Measured 2026-12-26 (Savage Wind 0.7.2 beta, Windows)
+
+Setup: Asad's own dump, version 1.9.0, installed at
+`C:\Emulation\SavageWind\Savage Wind`. Machine: i5-11600K (6 cores, 12
+threads), RTX 3070 8 GB. Benchmark script and raw results are in
+`C:\Emulation\SavageWind\bench` (`bench.py`, `results2.jsonl`, `shots/`).
+
+Save used: a converted copy of Asad's Cemu save (the port's
+`tools/botw_save_convert.py`), kept in `bench/saves/cemu`. Runs start in the
+open world with `SAVAGEWIND_TEST_WARP=<place>`, clear weather, 10:00. Every
+run saved a screenshot to confirm the scene.
+
+What works, confirmed by running it:
+
+- Control socket (`SAVAGEWIND_CONTROL=<port>`): position and stamina, buttons,
+  sticks, screenshots, per-thread processor time, teleport (`goto tower 7`
+  put Link on the Great Plateau Tower, confirmed by screenshot).
+- No window, no sound (`SAVAGEWIND_HIDDEN=1`, `SAVAGEWIND_NO_AUDIO=1`). The
+  game still draws every frame.
+- Fixed game step (`SAVAGEWIND_DEBUG_FIXED_STEP=<n>`) with the frame limit
+  lifted (`set vsync off`, `set fps 360`). Game time runs faster.
+- Several copies, each with its own save folder (`SAVAGEWIND_SAVE_DIR`), port
+  and processor cores (affinity mask).
+- Starting a run at a named place without editing the save
+  (`SAVAGEWIND_TEST_WARP`: plateau, stable, kakariko, hateno and others).
+
+One copy, no window, open world:
+
+| Place | Game step | Frames per second | Game time vs real time |
+|---|---|---|---|
+| Hyrule Field | 30 | 138 | 4.6x |
+| Hyrule Field | 20 | 137 | 6.8x |
+| Hyrule Field | 15 | 137 | 9.1x |
+| Hyrule Field | 10 | failed (timed out) | n/a |
+| Hyrule Field, lowest graphics | 30 | 141 | 4.7x |
+| Great Plateau | 30 | 119 | 4.0x |
+| Kakariko Village | 30 | 88 | 2.9x |
+
+Several copies in Hyrule Field, each pinned to its own cores:
+
+| Setup | Frames per second, each | Total | Game time vs real time |
+|---|---|---|---|
+| 1 copy on 1 core | 50 | 50 | 1.7x |
+| 2 copies, 3 cores each, step 30 | 75, 86 | 162 | 5.4x |
+| 3 copies, 2 cores each, step 30 | 56, 75, 69 | 199 | 6.6x |
+| 3 copies, 2 cores each, step 20 | 59, 75, 67 | 201 | 10.1x |
+| 4 copies, 1 core each, step 30 | failed (timed out) | n/a | n/a |
+
+Findings:
+
+- The processor is the limit. A frame costs about 29 ms of processor time in
+  the field (43 ms in a village): about 18 ms in the game's own threads and
+  about 11 ms in the two drawing threads. That is roughly 33 frames a second
+  per physical core under full load.
+- The game step is the big lever. Steps 20 and 15 kept Link's running distance
+  per game second within 2% of step 30. Step 10 timed out here (it loads in
+  the cloud, but Link runs 11% short there). Step 20 is the safe choice: the
+  console game itself drops to 20 at times. Collisions and combat at steps 20
+  and 15 are not yet checked.
+- Pinning each copy to its own cores matters. In the earlier cave tests, three
+  pinned copies gave 227 frames a second against 170 for unpinned copies.
+- Graphics settings barely matter (141 against 138), because the graphics card
+  is mostly idle. Not drawing at all could save about a third of processor
+  time, but needs a source change to the port.
+- Best setup on this machine: 3 copies, 2 cores each, step 20. About 200 frames
+  a second, 10 times real time, about 17 million frames a day.
+
+Hazards found:
+
+- The fresh Eden autosave is still in the opening tutorial. Teleports there
+  report a new position while Link stays in the cave. Do not use it.
+- A teleport can kill Link (fall on arrival). The Game Over screen then runs at
+  about 220 frames a second and looks like a fast copy. The harness must detect
+  death and Game Over, and check a teleport with more than the position.
+- Two runs timed out during loading (step 10; four copies on one core each).
+  Most likely my script's 30-second wait was too short; step 10 loaded fine in
+  the cloud with a 3-minute wait.
+
+Linux build, tested in WSL on the same PC (`~/savagewind-linux`):
+
+- The Linux AppImage (0.7.2 beta) starts, its `setup` command installed the
+  dump in about 20 minutes, and the control socket answers (`os: Linux`).
+- WSL has no driver that gives the game the graphics card, so it drew in
+  software (llvmpipe). That works but is unusable: 24 frames a second on the
+  title screen and 0.3 in Hyrule Field at 1280x720. A rented box must have a
+  real graphics card with working Vulkan; processor-only machines are out.
+- Both later confirmed on rented boxes (see the 2026-12-27 section): the
+  Linux build runs on a real graphics card in a container with no display.
+
+Decision by Asad, 2026-12-26: training runs in the cloud, not on his PC.
+
+### Measured 2026-12-27 (rented boxes on Vast.ai)
+
+Three boxes rented for a few hours; total spent $1.94. Scripts and raw results
+are in `~/savagewind-linux` (`bench_linux.py`, `soak.py`, `cloud-results/`).
+All runs: Hyrule Field unless stated, real save, no window, no sound, a
+screenshot per copy.
+
+How to make it run on a rented container (all three steps were needed):
+
+- Point Vulkan at the card's driver file:
+  `VK_DRIVER_FILES=/etc/vulkan/icd.d/nvidia_icd.json`. Without it the game
+  silently draws in software.
+- Give it a display that shares the card's memory: `weston --backend=headless
+  --renderer=gl`, then run the game with `SDL_VIDEO_DRIVER=wayland`. With the
+  usual virtual display (Xvfb) every frame is copied through the processor:
+  29 frames a second at 1280x720, 119 at 640x360, against 249 through weston.
+- The AppImage needs FUSE, which containers lack: unpack it once with
+  `--appimage-extract` and run `squashfs-root/AppRun`.
+- `SAVAGEWIND_GPU=<n>` picks the card for a copy.
+- The game refuses to start until all 41,062 files are present. Upload from
+  Asad's home line runs at 38 megabits a second: 55 minutes for 15 GB.
+
+Box 1: Ryzen 9 5950X (16 cores, 32 vCPUs), one RTX 3090, $0.24 an hour.
+
+| Setup | Frames per second | Game time vs real time |
+|---|---|---|
+| 1 copy, step 30 | 249 | 8.3x |
+| 1 copy, step 20 | 286 | 14.3x |
+| 1 copy, step 15 | 288 | 19.2x |
+| 1 copy, step 10 | 282 | 28.2x |
+| 2 copies, step 20 | 383 total | 19.1x |
+| 4 copies, step 20 | 373 total | 18.7x |
+| 8 copies, step 20 | 362 total | 18.1x |
+| 8 copies, step 20, lowest graphics | 402 total | 20.1x |
+| 4 copies, step 15 | 376 total | 25.1x |
+
+- The graphics card is the limit here, not the processor. From two copies
+  up the total stays near 375 while the card is 90% busy and the processor
+  about 30% busy.
+- The card's work is about 2.3 ms a frame spread over 173 small drawing
+  passes (the game's own profiler). That is why lower graphics settings and a
+  smaller picture barely help.
+- Per copy: 18 to 30 ms of processor time a frame, 4.4 to 5 GB of memory,
+  1.1 to 1.2 GB of video memory, 37 to 41 seconds from start to in the world.
+- By place, 4 copies at step 20: field 373, Great Plateau 372, Hateno 335,
+  Kakariko 328, Hyrule Castle 239.
+- Game step: Link ran 8.46 units in 1.5 game seconds at steps 30 and 20, 8.27
+  at step 15 (2% short) and 7.53 at step 10 (11% short). Step 10 does load;
+  the earlier failure on the PC was most likely my script's 30-second wait.
+- Soak: 4 copies under random input for 20 minutes. All stayed up at about
+  86 frames a second each; memory grew 3 to 6%. One copy died in the game
+  (Game Over) and its frame rate jumped to 134.
+
+Box 2: four RTX 5060 Ti, EPYC 7443, driver 580.196. Starting weston hung
+inside the graphics driver, nothing touching the cards worked after that, and
+a restart never came back. Destroyed. Test weston on a new box before
+uploading anything.
+
+Box 3: four RTX 3060, two Xeon E5-2698 v4 (2016), allowance of 38 vCPUs,
+$0.32 an hour, driver 610.57. Weston worked across all four cards.
+
+| Setup, step 20 | Frames per second | Game time vs real time |
+|---|---|---|
+| 1 copy | 76 | 3.8x |
+| 4 copies on one card | 292 total | 14.6x |
+| 8 copies on one card | 283 total | 14.1x |
+| 8 copies, 2 per card | 580 total | 29.0x |
+| 16 copies, 4 per card | 485 total | 24.3x |
+| 16 copies, 4 per card, lowest graphics | 516 total | 25.8x |
+| 16 copies, 4 per card, step 15 | 483 total | 32.2x |
+| 24 copies, 6 per card | failed to load | n/a |
+
+- One RTX 3060 tops out near 290 frames a second, against 375 for the RTX
+  3090. A card five times the price gives 1.3 times the frames.
+- Adding cards adds frames: 580 with four cards, where the processor
+  allowance ran out (all 38 vCPUs busy, cards half idle).
+- This old processor needs 57 to 67 ms a frame, about three times the Ryzen.
+
+What a frame costs, and what $100 buys with the release build:
+
+| Box | Frames per second | Frames per dollar | Game hours per dollar, step 20 |
+|---|---|---|---|
+| Box 1 ($0.24 an hour) | 375 | 5.6 million | 78 |
+| Box 3 ($0.32 an hour) | 580 | 6.5 million | 90 |
+
+- $100 is about 560 to 650 million frames, or 7,800 to 9,000 game hours at
+  step 20 (a third more at step 15).
+- Rule for picking a box: each card gives 290 to 375 frames a second and
+  needs about 12 fast (Ryzen-class) or 30 old (2016 Xeon) vCPUs to feed it.
+  Cheap cards are as good as expensive ones. Count 5 GB of memory a copy.
+- Not tested: a box with a fast processor and several cheap cards, which the
+  rule says would be the best value (estimated up to 1.5 times better).
+
+The control socket offers more than the docs list (full list saved in
+`~/savagewind-linux/cloud-results/control-commands.txt`):
+
+- `collectibles`: Korok seeds, shrines found and cleared, towers. Asad's save
+  reads 900 seeds, 83 shrines, 15 towers.
+- `life <quarter hearts>` sets Link's life; `hearts` sets heart containers.
+- `mem scan` / `rescan` / `read` search and read game memory (how to find
+  life, stamina and similar values to read back).
+- `look <yaw> <pitch>`, `camera`, `input`, `places`, `time`, `weather`.
+- `gpuprof`, `threads`, `frames`, `bench` for performance.
