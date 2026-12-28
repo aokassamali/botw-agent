@@ -118,7 +118,9 @@ def test_same_pool_entry_reloads_newest_in_place(tmp_path, enabled):
             assert end.obs["pos"]["z"] > midway.obs["pos"]["z"] > first["pos"]["z"]
             new, = env.wait_ready()
             assert env.games[0] is game and game.alive()
-            assert new["pos"] == (midway.obs["pos"] if enabled else first["pos"])
+            saved = midway.obs["pos"] if enabled else first["pos"]
+            # An autosave taken mid-stride restores Link standing still.
+            assert new["pos"] == dict(saved, flags=first["pos"]["flags"], dash=0)
             assert new["state"]["save_writes"] == (episode + 1 if enabled else 0)
             assert autosave(game) is enabled and not game.data("input")["b"]
             assert not game.data("input")["l.held"] and game.step_status()["held"]
@@ -146,7 +148,7 @@ def test_death_continues_in_same_process(tmp_path, event_only):
             assert death.obs["state"]["life"] == (12 if event_only else 0)
             assert death.obs["state"]["event"] == "Demo006_0"
             new, = env.wait_ready()
-            assert new["state"]["life"] == 12 and new["pos"] == initial["pos"]
+            assert new["state"]["life"] == 12 and new["pos"] == dict(initial["pos"], air=256)
             assert env.games[0] is game and autosave(game) is False
         assert env.stats()["resets"] == {"continue": 3} and not env.stats()["restart_times"]
         assert env.stats()["frames"] == 12

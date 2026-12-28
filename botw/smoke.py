@@ -18,9 +18,12 @@ from pathlib import Path
 
 from .fake_game import fake_config
 from .game import Compositor, Game, GameConfig, GameError, GameGone, GameTimeout, group_alive
-from .saves import SavePool, new_game, play_opening, save_now
+from .record import Recorder, load_run
+from .report import comparison, write_report
+from .saves import DEATH_EVENT, SavePool, autosave, continue_after_death, new_game, play_opening, save_now
+from .state import Layout, LinkState, Progress, Snapshot, StateObserver
 from .vec_env import Action, Start, VecEnv
-from .walk import ARRIVAL, walk_to
+from .walk import ARRIVAL, MAX_FRAMES, STALL_FRAMES, stride_toward, walk_to
 
 
 report = partial(print, flush=True)
@@ -697,6 +700,241 @@ def _run_copies(env, args, result):
     _report_copies(result["copies"], injections, time.monotonic() - start)
 
 
+def _wander_target(grid, rng):
+    """Reject missing or steep stretches and rays more than four units above or below Link."""
+    target = _find_wander_target(grid, rng, relax=False)
+    if target is None:
+        raise GameError(f"No safe wander target near {(grid.x, grid.y, grid.z)}")
+    return target
+
+
+def _find_wander_target(grid, rng, *, relax):
+    """Try the safest band first. On a wall, return None so the caller can climb instead."""
+    mid = grid.n // 2
+    points = [(i, j) for j in range(grid.n) for i in range(grid.n)
+              if 15 <= math.hypot(i - mid, j - mid) * grid.spacing <= 40]
+    rng.shuffle(points)
+    points = [(i, j) for i, j in points if grid.heights[j][i] is not None]
+    limits = (4, 8, 16, math.inf) if relax else (4,)
+    for limit in limits:
+        safe = grid
+        if limit != math.inf:
+            safe = replace(grid, heights=[[h if h is not None and abs(h - grid.y) <= limit else None
+                                           for h in row] for row in grid.heights])
+        for i, j in points:
+            if _gentle_line(safe, (mid, mid), (i, j)):
+                x, z = grid.point(i, j)
+                return x, grid.heights[j][i], z
+    if not relax:
+        return None
+    if points:
+        # Even if the approach has holes or ledges, aim for a known patch of ground.
+        i, j = points[0]
+        x, z = grid.point(i, j)
+        return x, grid.heights[j][i], z
+    # Only the horizontal bearing is known. Use Link's height for the recorded target.
+    angle = rng.random() * math.tau
+    return grid.x + 15 * math.cos(angle), grid.y, grid.z + 15 * math.sin(angle)
+
+
+def _transition_snapshot(game, state, previous):
+    # Link and the physics world may not exist during Continue. Do not cast rays there.
+    pos = game.pos() if not state.get("loading") else {}
+    if not pos:
+        state = dict(state, loading=True)
+        pos = dict(zip("xyz", previous.link.position))
+    link = LinkState.from_replies(pos, state, step=game.config.step)
+    return Snapshot(link, previous.camera)
+
+
+def _wander(game, recorder, duration, seed):
+    rng = random.Random(seed)
+    observer = StateObserver()
+    rate = game.config.step
+    snapshot = observer.read(game, reset=True)
+    progress = snapshot.progress = Progress.read(game, position=snapshot.link.position)
+    recorder.begin(snapshot)
+    recorder.screenshot(game)
+    started = time.monotonic()
+    next_shot = started + 30
+    held = frozenset()
+    target = None
+    idle = 0
+    reached = 0
+    dead_since = None
+
+    def capture(arrived=False):
+        nonlocal next_shot
+        now = time.monotonic()
+        if arrived or now >= next_shot:
+            recorder.screenshot(game)
+            if now >= next_shot:
+                next_shot += 30
+
+    def record_continue(frames, *, pressed, ready):
+        nonlocal snapshot
+        if ready:
+            snapshot = observer.read(game, reset=True)
+        else:
+            snapshot = _transition_snapshot(game, game.state(), snapshot)
+        recorder.step(snapshot, skill="continue", args={"press_a": pressed, "ready": ready}, frames=frames)
+        capture()
+
+    while True:
+        link = snapshot.link
+        if link.event == DEATH_EVENT:
+            continue_after_death(game, on_step=record_continue)
+            autosave(game, False)
+            held, target, idle = frozenset(), None, 0
+            continue
+        if link.dead:
+            if dead_since is None:
+                dead_since = link.game_frame
+            elif link.game_frame - dead_since >= 60:
+                raise GameError(f"Life reached zero without {DEATH_EVENT}, saw {link.event!r}")
+        else:
+            dead_since = None
+        if not link.dead and time.monotonic() - started >= duration:
+            break
+        action, skill = Action(), "idle"
+        frames, args = 4, None
+        if link.event and not link.dead:
+            # Release the walking inputs and tap A for just the first three frames of each stride.
+            target = None
+            skill, frames = "dialogue", 12
+            args = {"button": "a", "frames": 3}
+        elif link.dead or link.loading or link.movie or link.menu:
+            skill = "wait"
+        elif idle > 0:
+            idle -= frames
+        else:
+            if target is None:
+                grid = game.ground(33, 2.5)
+                target = _find_wander_target(grid, rng, relax=link.mode != "climb")
+                sprint = rng.random() < 0.5
+                best = math.inf
+                began = improved = link.game_frame
+            if target is None:
+                # On a wall the left stick follows the wall, independent of camera yaw.
+                action, skill, frames = Action(left=(0, 1)), "climb", 3 * rate
+            else:
+                x, _, z = link.position
+                distance = math.hypot(target[0] - x, target[2] - z)
+                if distance < best - 0.05:
+                    improved, best = link.game_frame, distance
+                if link.game_frame - improved >= STALL_FRAMES or link.game_frame - began >= MAX_FRAMES:
+                    target = None
+                    continue
+                axes = stride_toward((x, z), snapshot.camera[::2], target[0], target[2])
+                buttons = {"b"} if sprint and distance > 5 else set()
+                if distance > 6 and link.mode == "ground" and "x" not in held and rng.random() < 0.035:
+                    buttons.add("x")
+                action = Action(left=axes, buttons=buttons)
+                skill = "jump" if "x" in buttons else "sprint" if buttons else "walk"
+
+        # Read state first. A step can enter Game Over, making nearby and ground unavailable.
+        commands = action.commands(held)
+        if skill == "dialogue":
+            commands.append(f"press {args['button']} {args['frames']}")
+        *_, reply, state = game.ask_many([*commands, f"step {frames}", "state"])
+        _step_frame(reply, frames, {}, recorder.frame)
+        held = action.buttons
+        if state.get("life", 1) <= 0 or state["event"] == DEATH_EVENT or state.get("loading"):
+            snapshot = _transition_snapshot(game, state, snapshot)
+        else:
+            snapshot = observer.read(game, reset=link.loading)
+            progress = snapshot.progress = Progress.read(game, progress, position=snapshot.link.position)
+        snapshot.target = target
+        recorder.step(snapshot, action, skill=skill, args=args, frames=frames)
+        x, _, z = snapshot.link.position
+        arrived = (target is not None and not snapshot.link.loading and not snapshot.link.dead
+                   and math.hypot(x - target[0], z - target[2]) <= ARRIVAL)
+        capture(arrived)
+        if arrived:
+            reached += 1
+            target = None
+            if rng.random() < 0.35:
+                idle = rng.randint(2, 4) * rate
+
+    game.release()
+    return time.monotonic() - started, reached
+
+
+def _check_record(config, args, result):
+    entry = args.start or "plateau-start"
+    result["start"] = entry
+    duration = args.minutes * 60
+    with ExitStack() as stack:
+        pool = _check_pool(config, args, stack, entry)
+        game = pool.start(entry, config)
+        stack.callback(stop_game, game, result)
+        result["time_to_world"] = game.time_to_world
+        _step(game, 0, {})
+        autosave(game, False)
+        meta = dict(label="wander", build=args.build, seed=args.seed, start=entry, layout=Layout(), step=config.step)
+        recorder = Recorder(config.root / "runs", meta)
+        # Close the logs before reporting, even when the game or a command fails mid-run.
+        stack.callback(_report_recording, recorder, result)
+        stack.enter_context(recorder)
+        result["run_dir"] = str(recorder.run_dir)
+        report(f"Run folder {recorder.run_dir}")
+        started = time.monotonic()
+        try:
+            seconds, reached = _wander(game, recorder, duration, args.seed)
+        except (Exception, KeyboardInterrupt):
+            result["record_seconds"] = time.monotonic() - started
+            raise
+        result.update(record_seconds=seconds, targets=reached)
+        _step(game, 0, {}, recorder.frame)
+        if seconds < duration or recorder.frame == recorder.meta["start_frame"]:
+            raise GameError(f"Recording ended early after {seconds:.2f} seconds at frame {recorder.frame}")
+
+
+def _report_recording(recorder, result):
+    path = recorder.run_dir
+    result["measures"] = write_report(path)
+    report(comparison([path.name], [result["measures"]])[0])
+    if not (path / "report.html").is_file():
+        raise GameError("Missing report.html")
+    run = load_run(path)
+    result["screenshot_ok"] = bool(run["shots"])
+    if not run["steps"]:
+        return
+    expected = run["meta"]["start_frame"]
+    moving = 0
+    for row in run["steps"]:
+        expected += row["frames"]
+        if expected != row["game_frame"] or row["frames"] <= 0:
+            raise GameError(f"Recording gap at frame {expected}")
+        # A stick pressed against a wall makes no progress. Count observed motion, including
+        # in the air and water where the ground movement bit is clear.
+        if (row["skill"] not in ("dialogue", "continue", "wait") and not row["dead"]
+                and (row["moving"] or any(row["velocity"]))):
+            moving += row["frames"]
+    if expected != recorder.frame:
+        raise GameError(f"Recording ended at frame {expected}, expected {recorder.frame}")
+    total = expected - run["meta"]["start_frame"]
+    result.update(moving_frames=moving, game_frames=total)
+    report(f"Moving for {moving}/{total} game frames ({moving / total:.1%})")
+    if 2 * moving < total:
+        result["errors"].append("Link moved for less than 50% of the recorded game frames")
+
+
+def _check_pool(config, args, stack, entry):
+    pool = SavePool(config.root / "pool")
+    if args.fake and entry == "plateau-start" and entry not in pool.names():
+        # Give a standalone fake check its own temporary practice save.
+        pool = SavePool(stack.enter_context(tempfile.TemporaryDirectory()))
+        seed = Game(replace(config, base_save_dir=None, warp="plateau"))
+        seed.launch(timeout=3, connect_timeout=3)
+        try:
+            save_now(seed)
+            pool.add(seed, entry)
+        finally:
+            seed.stop()
+    return pool
+
+
 def _check_copies(config, args, result):
     base = any(v is not None for v in (args.warp, args.time, args.weather, args.save))
     entry = None if base else (args.start or "plateau-start")
@@ -706,16 +944,7 @@ def _check_copies(config, args, result):
                  launch_timeout=3 if args.fake else 300)
     try:
         with ExitStack() as stack:
-            if args.fake and entry == "plateau-start" and entry not in env.pool.names():
-                # Give a standalone fake check its own temporary practice save.
-                env.pool = SavePool(stack.enter_context(tempfile.TemporaryDirectory()))
-                seed = Game(replace(config, base_save_dir=None, warp="plateau"))
-                seed.launch(timeout=3, connect_timeout=3)
-                try:
-                    save_now(seed)
-                    env.pool.add(seed, entry)
-                finally:
-                    seed.stop()
+            env.pool = _check_pool(config, args, stack, entry)
             stack.enter_context(env)
             _run_copies(env, args, result)
     finally:
@@ -753,6 +982,9 @@ def run_checks(config, args):
     display = Compositor(config)
     try:
         display.start()
+        if check == "record":
+            _check_record(config, args, result)
+            return result
         if check == "saves":
             _check_saves(config, args, result)
             return result
@@ -831,14 +1063,14 @@ def compare_baseline(result, path, tolerance):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", choices=("smoke", "step", "surroundings", "saves"), default="smoke")
+    parser.add_argument("--check", choices=("smoke", "step", "surroundings", "saves", "record"), default="smoke")
     parser.add_argument("--build", choices=("release", "ours"), default="release")
-    parser.add_argument("--minutes", type=float, help="Duration in minutes (default 5 with --copies, else 2)")
+    parser.add_argument("--minutes", type=float, help="Duration in minutes (default 10 for record, 5 with --copies, else 2)")
     parser.add_argument("--copies", type=int, help="Run a supervised group of N games")
     parser.add_argument("--episode-frames", type=int, help="Game frames per episode in --copies (default 1200)")
     parser.add_argument("--cpus-per-copy", type=int, help="Assign this many CPUs per game in --copies")
-    parser.add_argument("--start", help="Pool entry for --copies (default plateau-start)")
-    parser.add_argument("--seed", type=int, default=0, help="Random action seed for --copies")
+    parser.add_argument("--start", help="Pool entry for --copies or --check record (default plateau-start)")
+    parser.add_argument("--seed", type=int, default=0, help="Random action seed for --copies or --check record")
     parser.add_argument("--no-inject", action="store_true", help="Skip failure injection in --copies")
     parser.add_argument("--warmup", type=float, metavar="SECONDS",
                         help="Wait after world load before sampling (default 10, 0 with --fake)")
@@ -865,7 +1097,7 @@ def main(argv=None):
     parser.add_argument("--fake", action="store_true")
     args = parser.parse_args(argv)
     if args.minutes is None:
-        args.minutes = 5 if args.copies is not None else 2
+        args.minutes = 5 if args.copies is not None else (10 if args.check == "record" else 2)
     if args.copies is not None:
         if args.copies < 1 or args.check != "smoke":
             parser.error("--copies requires a positive number and cannot be combined with --check")
@@ -873,14 +1105,17 @@ def main(argv=None):
             args.episode_frames = 1200
         if args.episode_frames < 1:
             parser.error("--episode-frames must be positive")
-        if args.start is not None and any(v is not None for v in (args.warp, args.time, args.weather, args.save)):
-            parser.error("Choose --start or a base-save scene")
         args.check = "copies"
-    elif args.start is not None or args.no_inject or args.cpus_per_copy is not None or args.episode_frames is not None:
-        parser.error("--start, --no-inject, --episode-frames and --cpus-per-copy require --copies")
+    elif args.no_inject or args.cpus_per_copy is not None or args.episode_frames is not None:
+        parser.error("--no-inject, --episode-frames and --cpus-per-copy require --copies")
+    if args.start is not None:
+        if args.check not in ("copies", "record"):
+            parser.error("--start requires --copies or --check record")
+        if any(v is not None for v in (args.warp, args.time, args.weather, args.save)):
+            parser.error("Choose --start or a base-save scene")
     if args.keep_pool_entry is not None and args.check != "saves":
         parser.error("--keep-pool-entry requires --check saves")
-    if args.check == "saves":
+    if args.check in ("saves", "record"):
         args.warp = args.time = args.weather = args.save = None
     if not math.isfinite(args.minutes) or args.minutes < 0 or args.step <= 0:
         parser.error("minutes must be nonnegative and step must be positive")
@@ -899,7 +1134,7 @@ def main(argv=None):
     options = dict(warp=args.warp, time=args.time, weather=args.weather, step=args.step,
                    cpus=args.cpus, gpu=args.gpu)
     if args.fake:
-        if args.check != "saves" and args.save is None and args.warp is None:
+        if args.check not in ("saves", "record") and args.save is None and args.warp is None:
             options["warp"] = "plateau"
         with tempfile.TemporaryDirectory() as tmp:
             config = fake_config(args.root or tmp, port=args.port, base_save_dir=args.save, **options)
@@ -929,6 +1164,8 @@ def main(argv=None):
         report(f"Summary: {args.copies} copies, leftover processes {leftover}")
     elif args.check == "step":
         report(f"Summary: launches {len(result['step']['launches'])}, leftover processes {leftover}")
+    elif args.check == "record":
+        report(f"Recorded {result.get('record_seconds', 0):.2f} real seconds, leftover processes {leftover}")
     elif args.check == "saves":
         metrics = result.get("saves", {})
         report(f"Restored {metrics.get('matches', 0)} of 5 matching positions, leftover processes {leftover}")

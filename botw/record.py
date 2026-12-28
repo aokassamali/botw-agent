@@ -1,0 +1,123 @@
+"""A run is a directory of independent, flushed JSON lines and optional frame-named PNGs."""
+
+import json
+import re
+from dataclasses import asdict, is_dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .metrics import compute
+from .state import EventTracker, Layout, Snapshot
+
+
+def _plain(value):
+    if is_dataclass(value):
+        return asdict(value)
+    if isinstance(value, (set, frozenset)):
+        return sorted(value)
+    raise TypeError(f"Cannot record {type(value).__name__}")
+
+
+def _write(path, value):
+    path.write_text(json.dumps(value, default=_plain, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def _append(file, row):
+    file.write(json.dumps(row, default=_plain, separators=(",", ":"), allow_nan=False) + "\n")
+    file.flush()
+
+
+class Recorder:
+    """Create a unique child of run_dir. Each step describes the action and its resulting state.
+
+    Supply start_frame in meta or call begin() at the initial hold. Passing frames on each
+    step checks the game's counter against the requested duration, including during loads.
+    """
+
+    def __init__(self, run_dir, meta):
+        now = datetime.now(timezone.utc)
+        self.meta = dict(label="run", build=None, seed=None, start=None, layout=Layout(), step=20)
+        self.meta.update(meta, started=now.isoformat())
+        label = re.sub(r"[^A-Za-z0-9_-]+", "-", self.meta["label"]).strip("-")[:40] or "run"
+        self.run_dir = Path(run_dir) / f"{now:%Y%m%dT%H%M%S.%fZ}-{label}"
+        self.run_dir.mkdir(parents=True)
+        (self.run_dir / "shots").mkdir()
+        _write(self.run_dir / "meta.json", self.meta)
+        self._steps = (self.run_dir / "steps.jsonl").open("x", encoding="utf-8")
+        self._events = (self.run_dir / "events.jsonl").open("x", encoding="utf-8")
+        self._tracker = EventTracker()
+        self._progress = None
+        self.frame = self.meta.get("start_frame")
+
+    def begin(self, snapshot: Snapshot):
+        """Remember the starting point and already-reached milestones without counting a decision."""
+        if self._tracker.previous:
+            raise ValueError("Run already started")
+        self.frame = snapshot.link.game_frame
+        self._progress = snapshot.progress
+        self.meta.update(start_frame=self.frame, start_position=snapshot.link.position, progress=self._progress)
+        _write(self.run_dir / "meta.json", self.meta)
+        for event in self._tracker.update(snapshot):
+            _append(self._events, event)
+
+    def step(self, snapshot: Snapshot, action=None, *, skill=None, args=None, frames=None):
+        link = snapshot.link
+        if frames is None:
+            frames = link.game_frame - self.frame if self.frame is not None else 0
+        if frames < 0 or (self.frame is not None and (not frames or self.frame + frames != link.game_frame)):
+            raise ValueError(f"Game frame gap from {self.frame} to {link.game_frame} for {frames} frames")
+        events = self._tracker.update(snapshot)
+        nearest = min((t.distance for t in snapshot.things if t.kind == "enemy"), default=None)
+        # The world can disappear during Continue. Never log a stale position as a visit.
+        row = dict(game_frame=link.game_frame, frames=frames, hour=link.hour,
+                   position=None if link.loading else link.position,
+                   mode=link.mode, moving=link.moving, sprinting=link.sprinting, velocity=link.velocity,
+                   life=link.life, max_life=link.max_life, stamina=link.stamina, event=link.event,
+                   movie=link.movie, menu=link.menu, loading=link.loading, dead=link.dead,
+                   facing_a=link.facing_a, facing_b=link.facing_b, camera=None if link.loading else snapshot.camera,
+                   enemy_distance=nearest, target=snapshot.target, action=action, skill=skill,
+                   args=args or {}, events=events)
+        if snapshot.progress is not None and snapshot.progress != self._progress:
+            self._progress = row["progress"] = snapshot.progress
+        _append(self._steps, row)
+        for event in events:
+            _append(self._events, event)
+        self.frame = link.game_frame
+        return events
+
+    def screenshot(self, game):
+        if self.frame is None:
+            raise ValueError("Record the current frame before taking a screenshot")
+        return game.screenshot(self.run_dir / "shots" / f"{self.frame}.png")
+
+    def close(self):
+        if not self._steps.closed:
+            self._steps.close()
+            self._events.close()
+            _write(self.run_dir / "summary.json", compute(load_run(self.run_dir)))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def load_run(run_dir):
+    """Read a closed or still-running session into JSON-compatible dictionaries and lists."""
+    root = Path(run_dir)
+
+    def lines(name):
+        with (root / name).open(encoding="utf-8") as stream:
+            return [json.loads(line) for line in stream if line.endswith("\n")]
+
+    meta = json.loads((root / "meta.json").read_text(encoding="utf-8"))
+    rows = lines("steps.jsonl")
+    positions = {meta.get("start_frame"): meta.get("start_position")}
+    positions.update((row["game_frame"], row["position"]) for row in rows)
+    shots = [dict(game_frame=int(p.stem), position=positions.get(int(p.stem)), path=f"shots/{p.name}")
+             for p in (root / "shots").glob("*.png") if p.stem.isdigit()]
+    summary = root / "summary.json"
+    return dict(meta=meta, steps=rows, events=lines("events.jsonl"),
+                shots=sorted(shots, key=lambda s: s["game_frame"]),
+                summary=json.loads(summary.read_text(encoding="utf-8")) if summary.exists() else None)

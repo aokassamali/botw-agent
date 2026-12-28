@@ -14,6 +14,14 @@ def game(tmp_path):
         yield game
 
 
+def stopped_position(pos):
+    """The only change after releasing the stick here is the ground movement bit."""
+    flags = bytearray.fromhex(pos["flags"])
+    assert flags[5] & 4
+    flags[5] &= ~4
+    return dict(pos, flags=flags.hex())
+
+
 def test_exact_count_and_hold(game, tmp_path):
     assert game.step_status()["held"] is False
     running = game.state()["game_frame"]
@@ -37,7 +45,7 @@ def test_exact_count_and_hold(game, tmp_path):
     game.release()
     assert game.step(1)["game_frame"] == frame + 21
     assert not game.data("input")["x"]
-    assert game.pos() == before["pos"]
+    assert game.pos() == stopped_position(before["pos"])
 
 
 def test_free_run(game):
@@ -137,7 +145,7 @@ def test_skipped_presents_and_input(tmp_path, skip):
         pos = game.pos()
         assert pos["z"] == pytest.approx(4 * 8.46 / 30)
         game.step(8)
-        assert game.pos() == pos
+        assert game.pos() == stopped_position(pos)
         released = game.free_run()
         assert released["game_frame"] == start["game_frame"] + 12
         time.sleep(0.05)

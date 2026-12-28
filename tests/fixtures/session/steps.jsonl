@@ -1,0 +1,10 @@
+{"game_frame":20,"frames":20,"position":[1,2,3],"mode":"ground","moving":true,"skill":"walk"}
+{"game_frame":40,"frames":20,"position":[8,4,3],"mode":"air","velocity":[7,2,0],"skill":"walk"}
+{"game_frame":80,"frames":40,"position":[21,3,3],"mode":"glide","velocity":[6.5,-0.5,0]}
+{"game_frame":120,"frames":40,"position":[25,0,3],"mode":"swim","velocity":[2,-1.5,0]}
+{"game_frame":180,"frames":60,"position":[25,3,3],"mode":"climb","moving":false}
+{"game_frame":200,"frames":20,"position":[24,3,3],"mode":"ground","enemy_distance":15}
+{"game_frame":300,"frames":100,"position":[19,3,3],"mode":"ground","moving":true,"enemy_distance":9}
+{"game_frame":320,"frames":20,"position":[-1,3,3],"mode":"ground","skill":"fight"}
+{"game_frame":340,"frames":20,"position":[-1,3,3],"mode":"ground","skill":"fight","event":"Demo006_0"}
+{"game_frame":1240,"frames":900,"position":[1,2,3],"mode":"ground","enemy_distance":1,"progress":{"collectibles":{"state":"ready","koroks":3,"shrines_found":2,"shrines_cleared":1,"towers":"East, West"}}}

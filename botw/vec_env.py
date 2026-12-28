@@ -66,7 +66,9 @@ class Observer:
     """
 
     commands: tuple[str, ...]
-    decode: Callable[[list[dict]], object]
+    decode: Callable[..., object]
+    # Stateful observers opt in to index, step (frames/second) and reset keyword arguments.
+    contextual: bool = False
 
 
 @dataclass
@@ -301,6 +303,12 @@ class VecEnv:
                 errors.append(str(exc))
         return _Reset(cause, "restart", time.monotonic() - begin, None, errors, fallback)
 
+    def _decode(self, slot, data, *, reset):
+        replies = data[:self._obs_count]
+        if getattr(self.observe, "contextual", False):
+            return self.observe.decode(replies, index=slot.index, step=slot.config.step, reset=reset)
+        return self.observe.decode(replies)
+
     def _collect(self, wait=False, *, raise_errors=True):
         failure = None
         for s in self._slots:
@@ -321,7 +329,7 @@ class VecEnv:
                     s.failed = reset.errors[-1] if reset.errors else "Launch cancelled"
                 else:
                     s.game_frame = data[self._state_index]["game_frame"]
-                    s.obs = self.observe.decode(data[:self._obs_count])
+                    s.obs = self._decode(s, data, reset=True)
             if s.failed and (wait or not s.reported) and failure is None:
                 failure = s
         if failure and raise_errors:
@@ -401,7 +409,7 @@ class VecEnv:
             s.game_frame += n
             state = data[self._state_index]
             life = state.get("life")
-            s.obs = self.observe.decode(data[:self._obs_count])
+            s.obs = self._decode(s, data, reset=False)
             reason = None
             if (life is not None and life <= 0) or state.get("event") == DEATH_EVENT:
                 reason = "death"

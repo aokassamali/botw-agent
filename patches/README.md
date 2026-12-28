@@ -37,6 +37,14 @@ hearts once the game thread has read them this boot.
 uses. Turning it off after each load keeps the starting save newest for
 in-place resets. Turn it on for direct `save` requests.
 
+`0008-link-state.patch` applies after 0007. It adds Link's raw movement
+flags, two rotation axes and health to `pos`. `facing_b` is Link's forward
+direction. The raw `air` field is unreliable for airborne detection. It can
+read 0 during a fall and stay at 256 after Continue. Use the flag bytes to
+determine ground contact as in `botw/state.py`. The developer
+command `flag` reads up to 32 named boolean or signed integer game data
+flags and reports which names were found.
+
 The port is https://github.com/Revivedx/SavageWindRecomp, copyright (c) 2026
 Revivedx and the Savage Wind Recomp contributors and (c) 2026 Peiikai, under
 the MIT licence in its `LICENSE` file. The patch and the lines of the port it

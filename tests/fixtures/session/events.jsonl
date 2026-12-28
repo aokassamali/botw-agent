@@ -1,0 +1,5 @@
+{"kind":"progress","game_frame":20,"hour":8,"payload":{"step":"Left the cave"}}
+{"kind":"damage","game_frame":200,"hour":8.1,"payload":{"amount":3}}
+{"kind":"progress","game_frame":300,"hour":8.2,"payload":{"step":"Sheikah Slate"}}
+{"kind":"damage","game_frame":340,"hour":8.3,"payload":{"amount":9}}
+{"kind":"died","game_frame":340,"hour":8.3,"payload":{}}

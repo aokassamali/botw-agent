@@ -281,7 +281,7 @@ def _close_menu(game):
         raise GameError("Save menu still open after eight B presses")
 
 
-def _wait_for_load(game, before, *, death=False):
+def _wait_for_load(game, before, *, death=False, on_step=None):
     """Step through the transition in strides, then check every frame before returning control."""
     seen = False
     budget = 6000 if death else 3600
@@ -293,18 +293,24 @@ def _wait_for_load(game, before, *, death=False):
         if not (loading or event or state["movie"] or state["game_menu"]) and state.get("life", 1) > 0:
             pos = game.pos()
             if pos and (seen or (before is not None and math.dist(_xyz(pos), before) > 0.25)):
-                wait_ready(game, initial_quiet=120)
+                wait = wait_ready(game, initial_quiet=120)
                 state = _state(game)
                 if state.get("life", 1) <= 0 or not game.pos():
                     raise GameError(f"Load ended without a playable Link ({state})")
+                if on_step:
+                    on_step(wait.frames, pressed=False, ready=True)
                 return True
+        pressed = False
         if not seen and not loading:
             if death and event in (DEATH_EVENT, ""):
                 # The screen may outlast the death event. Keep tapping through its animation.
                 game.press("a", 4)
+                pressed = True
             elif not death and state["game_menu"] and elapsed >= 2 * MENU_FRAMES:
                 break  # Still in the dialog two transitions after confirming.
         _step(game, 60)
+        if on_step:
+            on_step(60, pressed=pressed, ready=False)
     if seen:
         raise GameTimeout(f"Load did not finish in {budget} game frames ({state})")
     return False
@@ -328,15 +334,19 @@ def reload(game: Game):
     raise GameError("Reload failed after two attempts — no load event or position change")
 
 
-def continue_after_death(game: Game):
-    """Accept Continue when the Game Over animation finishes. Leave the new world held."""
+def continue_after_death(game: Game, *, on_step=None):
+    """Accept Continue and leave the new world held.
+
+    Optional on_step(frames, pressed=..., ready=...) records each tap or wait, including
+    the final wait for input. The callback runs at the resulting hold.
+    """
     _step(game, 0)
     event = _state(game)["event"]
     if event != DEATH_EVENT:
         raise GameError(f"Continue requires {DEATH_EVENT}, saw {event!r}")
     game.release()
     pos = game.pos()
-    if not _wait_for_load(game, _xyz(pos) if pos else None, death=True):
+    if not _wait_for_load(game, _xyz(pos) if pos else None, death=True, on_step=on_step):
         raise GameTimeout("Continue failed — no load after 6000 game frames")
 
 

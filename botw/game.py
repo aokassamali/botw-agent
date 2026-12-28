@@ -34,6 +34,11 @@ _KINDS = {
 }
 
 
+def actor_kind(name: str) -> str:
+    prefix, sep, _ = name.partition("_")
+    return _KINDS.get(prefix, "other") if sep else "other"
+
+
 @dataclass
 class Ground:
     """A square of world heights centred on Link. Rows increase along z, columns along x."""
@@ -47,6 +52,16 @@ class Ground:
     up: float = 20.0
     down: float = 40.0
     micros: int = 0
+
+    @classmethod
+    def from_reply(cls, data):
+        n = data["n"]
+        flat = data.get("heights")
+        if not isinstance(flat, list) or len(flat) != n * n:
+            raise GameError(f"Expected {n} by {n} ground heights")
+        return cls(x=data["x"], y=data["y"], z=data["z"], n=n, spacing=data["spacing"],
+                   heights=[flat[k:k + n] for k in range(0, len(flat), n)],
+                   up=data["up"], down=data["down"], micros=data["micros"])
 
     def point(self, i: int, j: int) -> tuple[float, float]:
         if not (0 <= i < self.n and 0 <= j < self.n):
@@ -569,8 +584,7 @@ class Game:
         suffix = "" if limit is None else f" {limit}"
         data = self.data(f"nearby {radius}{suffix}", timeout=timeout)
         for actor in data["actors"]:
-            prefix, sep, _ = actor["name"].partition("_")
-            actor["kind"] = _KINDS.get(prefix, "other") if sep else "other"
+            actor["kind"] = actor_kind(actor["name"])
         return data
 
     def ground(self, n=9, spacing=1.0, up=20.0, down=40.0, *, timeout=None) -> Ground:
@@ -582,12 +596,9 @@ class Game:
             if type(value) not in (int, float) or not low <= value <= high:
                 raise ValueError(f"{name} must be between {low} and {high}")
         data = self.data(f"ground {n} {spacing} {up} {down}", timeout=timeout)
-        flat = data.get("heights")
-        if data.get("n") != n or not isinstance(flat, list) or len(flat) != n * n:
+        if data.get("n") != n:
             raise GameError(f"Expected {n} by {n} ground heights")
-        rows = [flat[k:k + n] for k in range(0, len(flat), n)]
-        return Ground(x=data["x"], y=data["y"], z=data["z"], n=n, spacing=data["spacing"],
-                      heights=rows, up=data["up"], down=data["down"], micros=data["micros"])
+        return Ground.from_reply(data)
 
     def enter_world(self, timeout=300):
         start = self._started or time.monotonic()
@@ -659,6 +670,11 @@ class Game:
         return self.data("state")
 
     def pos(self, *, timeout=None):
+        """Position and stamina, or an empty dict outside the world.
+
+        Patch 0008 also reports raw flags, air, dash, facing_a, facing_b and known
+        health fields when Link is readable. LinkState decodes these values.
+        """
         reply = self.ask("pos", timeout=timeout)
         if not reply.get("ok"):
             return {}

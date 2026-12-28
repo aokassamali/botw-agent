@@ -147,6 +147,7 @@ class _Story:
         g.hour, self.phase = record["hour"], record["phase"]
         g.yaw = g.pitch = 0
         g.life = g.max_life
+        g.facing, g.jump_start = (0, 1), None
         g.autosave = True  # Loading restores the option, even if switched off in memory.
         g.play_frames = 0
         g._restoring = True
@@ -164,6 +165,8 @@ class _Story:
         self.menu = ""
         self.event = "" if death else "Demo025_2"
         self.loading = 900 if death else 1200
+        if death:
+            self.game.continued = True
 
     def fail(self, stage):
         if stage in self.misses:
@@ -241,7 +244,7 @@ class _Story:
             g.yaw = 138
         elif event == "SDemo_D-6" and self.broken != "second_event":
             self.gap = 8
-        elif event in ("SDemo_D-6", "Demo318_0"):
+        elif event in ("SDemo_D-6", "Demo318_0") and self.phase != "practice":
             self.phase = "outside"
             g.x, g.y, g.z = -1024.44, 252.64, 1799.84
             if g.autosave:
@@ -378,6 +381,7 @@ class FakeGame:
     BOTW_FAKE_HANG_AFTER_FRAMES and BOTW_FAKE_DIE_AFTER_FRAMES count stepped play
     after loading. BOTW_FAKE_FAIL_RESTART_ONCE exits on the first attempt at episode 1.
     BOTW_FAKE_AUTOSAVE_AFTER_FRAMES writes a slot during play when the switch is on.
+    BOTW_FAKE_DIALOGUE_AFTER_FRAMES starts a four-press Demo318_0 in the practice scene.
     Use BOTW_FAKE_MISS_ONCE=reload or BOTW_FAKE_BREAK_STAGE=reload to drop loads.
     """
 
@@ -389,7 +393,7 @@ class FakeGame:
         no_enemy=False, ground_offset=0.0, corridor=False, broken="", miss_once="",
         no_save_command=False, no_save_sites=False, ignore_save_request=False, load_event_delay=0,
         legacy_state=False, hang_after_frames=0, die_after_frames=0, death_event_only=False,
-        autosave_after_frames=0, no_autosave_command=False,
+        autosave_after_frames=0, no_autosave_command=False, dialogue_after_frames=0,
     ):
         self.port = port
         self.step = step
@@ -405,12 +409,14 @@ class FakeGame:
         self.legacy_state = legacy_state
         self.hang_after_frames = hang_after_frames
         self.die_after_frames = die_after_frames
+        self.dialogue_after_frames = dialogue_after_frames
         self.death_event_only = death_event_only
         self.autosave = True
         self.autosave_after_frames = autosave_after_frames
         self.no_autosave_command = no_autosave_command
         self.play_frames = 0
         self.life = self.max_life = 12
+        self.continued = False
         self.next_life = None
         self.ignore_exit = ignore_exit
         self.exit_after = exit_after
@@ -434,6 +440,9 @@ class FakeGame:
         self.held = False
         self._base_game_frame = 0
         self.x = self.y = self.z = 0.0
+        self.facing = (0, 1)
+        self.jump_start = None
+        self.moving = self.sprinting = False
         self.yaw = self.pitch = 0.0
         self.buttons = {}
         self.sticks = {}
@@ -475,6 +484,7 @@ class FakeGame:
             legacy_state=env.get("BOTW_FAKE_LEGACY_STATE") == "1",
             hang_after_frames=int(env.get("BOTW_FAKE_HANG_AFTER_FRAMES", 0)),
             die_after_frames=int(env.get("BOTW_FAKE_DIE_AFTER_FRAMES", 0)),
+            dialogue_after_frames=int(env.get("BOTW_FAKE_DIALOGUE_AFTER_FRAMES", 0)),
             death_event_only=env.get("BOTW_FAKE_DEATH_EVENT_ONLY") == "1",
             autosave_after_frames=int(env.get("BOTW_FAKE_AUTOSAVE_AFTER_FRAMES",
                                               120 if "BOTW_COPY_INDEX" in env else 0)),
@@ -521,6 +531,7 @@ class FakeGame:
             path.write_bytes(_png())
 
     def _advance(self, count, now):
+        start = self.x, self.z
         playing = False
         if count and now >= self._world_at:
             if self.next_life is not None:
@@ -562,11 +573,22 @@ class FakeGame:
             self.play_frames += count
             if self.story and self.autosave and previous_play < self.autosave_after_frames <= self.play_frames:
                 self.story._write()
+            if (self.story and self.story.phase == "practice"
+                    and previous_play < self.dialogue_after_frames <= self.play_frames):
+                self.story.event, self.story.wait, self.story.taps = "Demo318_0", 0, 4
             if previous_play < self.die_after_frames <= self.play_frames:
                 if not self.death_event_only:
                     self.life = 0
                 if self.story and self.story.broken != "death_event":
                     self.story.event, self.story.wait = "Demo006_0", 1950
+        if count:
+            dx, dz = self.x - start[0], self.z - start[1]
+            distance = math.hypot(dx, dz)
+            stick_end = self.sticks.get("l", (0, 0, 0))[2]
+            self.moving = distance > 0 and stick_end >= self.game_frame
+            self.sprinting = self.moving and self.buttons.get("b", 0) >= self.game_frame
+            if distance and stick_end > previous:
+                self.facing = dx / distance, dz / distance
         self.sticks = {k: s for k, s in self.sticks.items() if s[2] > self.game_frame}
         self.buttons = {k: end for k, end in self.buttons.items() if end > self.game_frame}
 
@@ -670,6 +692,43 @@ class FakeGame:
         micros = (time.perf_counter_ns() - start) // 1000
         return dict(centre, n=n, spacing=spacing, up=up, down=down, heights=heights, micros=micros)
 
+    def _link_fields(self):
+        # Practice scene: water to the north, a ten-frame jump, hold X to glide.
+        jumping = self.jump_start is not None and 0 < self.game_frame - self.jump_start <= 10
+        climbing = self.story and self.story.phase == "stairs" and self.story.climbing
+        dead = self.life <= 0 or (self.story and self.story.event == "Demo006_0")
+        flags = bytearray(16)
+        if dead:
+            flags[5] = 1
+        elif not self.in_story and self.z < -20:
+            flags[1] = 4
+        elif jumping and "x" in self.buttons and self.game_frame - self.jump_start >= 5:
+            flags[1] = 0x80
+        elif climbing:
+            flags[5] = 2
+        else:
+            flags[4] = 4
+            if not jumping:
+                flags[5] = 6 if self.moving else 2
+        # Reproduce the stale raw value even when walking after Game Over.
+        air = 256 if dead or self.continued else int(jumping or bool(climbing) or bool(flags[1]))
+        dx, dz = self.facing
+        return dict(flags=flags.hex(), air=air, dash=2 if self.sprinting and flags[5] & 4 else 0,
+                    facing_a=[dz, -dx], facing_b=[dx, dz], life=self.life, max_life=self.max_life)
+
+    def _flags(self, names):
+        from .state import PLATEAU_STEPS
+
+        if not 1 <= len(names) <= 32:
+            raise ValueError("Expected 1 to 32 flag names")
+        values = {s.flag: False for s in PLATEAU_STEPS if s.flag}
+        values["IsGet_Obj_DRStone_Get"] = bool(self.story and self.story.phase not in ("opening", "stand"))
+        values["MaxHartValue"] = self.max_life
+        values["AutoSaveOnOff"] = self.autosave
+        ready = time.monotonic() >= self._world_at and not (self.story and self.story.loading)
+        return {key: (dict(found=True, type="bool" if type(values[key]) is bool else "s32", value=values[key])
+                      if ready and key in values else dict(found=False)) for key in names}
+
     def _command(self, name, *args):
         if self.held and name in ("stick", "hold", "press") and self.story and not (self.story.event or self.story.loading):
             # An in-place load stays held. Start fault injection again with the next action.
@@ -703,6 +762,10 @@ class FakeGame:
             return self._nearby(args)
         if name == "ground":
             return self._ground(args)
+        if name == "flag":
+            return self._flags(args)
+        if name == "collectibles":
+            return dict(state="ready", koroks=0, shrines_found=0, shrines_cleared=0, towers="")
         if name == "state":
             now = time.monotonic()
             k = self.skip_present_every
@@ -728,7 +791,7 @@ class FakeGame:
             x, y, z = self._late_position if now < self._late_until else (self.x, self.y, self.z)
             place = (f"swr:1 x={x:.2f} y={y:.2f} z={z:.2f} "
                      f"yaw={self.yaw:.1f} pitch={self.pitch:.1f} hour={self.hour:.2f}")
-            return dict(x=x, y=y, z=z, stamina=3000, place=place)
+            return dict(x=x, y=y, z=z, stamina=3000, place=place, **self._link_fields())
         if name == "camera":
             yaw, pitch = math.radians(self.yaw), math.radians(self.pitch)
             dx = math.sin(yaw) * math.cos(pitch)
@@ -753,6 +816,8 @@ class FakeGame:
         if name == "threads":
             return {"main": 1000 * (time.monotonic() - self._start)}
 
+        if name in ("press", "hold") and args[0] == "x" and "x" not in self.buttons:
+            self.jump_start = self.game_frame
         if name == "set":
             key, value = args
             self.settings[key] = value

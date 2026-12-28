@@ -19,18 +19,25 @@ def _position(pos):
 
 def _view(game):
     pos, camera = game.ask_many(["pos", "camera"])
-    dx, dz = camera.get("dx", math.nan), camera.get("dz", math.nan)
+    return _position(pos), (camera.get("dx", math.nan), camera.get("dz", math.nan))
+
+
+def _axes(position, view, x, z, strength):
+    dx, dz = view
     horizontal = math.hypot(dx, dz)
     if not math.isfinite(horizontal) or horizontal < 1e-6:
         raise GameError(f"Missing or invalid horizontal camera direction ({dx}, {dz})")
     # Stick up is the camera's forward direction. Stick right is a quarter turn from it.
-    return _position(pos), math.atan2(dz, dx) + math.pi / 2
-
-
-def _axes(pos, rotation, x, z, strength):
-    bearing = math.atan2(z - pos["z"], x - pos["x"])
+    rotation = math.atan2(dz, dx) + math.pi / 2
+    bearing = math.atan2(z - position[1], x - position[0])
     angle = rotation - bearing
     return strength * math.cos(angle), strength * math.sin(angle)
+
+
+def stride_toward(position, view, x, z):
+    """Left stick for one stride, given horizontal (x,z) position and camera direction."""
+    remaining = math.hypot(x - position[0], z - position[1])
+    return _axes(position, view, x, z, min(1.0, max(0.45, remaining / 2.5)))
 
 
 def _advance(game, frames):
@@ -65,8 +72,8 @@ def settle(game) -> dict:
 
 def steer_toward(game, x, z, *, frames=None, reverse=False):
     """Set the stick on a world bearing from the current position and camera."""
-    pos, rotation = _view(game)
-    game.stick("l", *_axes(pos, rotation, x, z, -1 if reverse else 1), frames)
+    pos, view = _view(game)
+    game.stick("l", *_axes((pos["x"], pos["z"]), view, x, z, -1 if reverse else 1), frames)
 
 
 def push_toward(game, x, z, frames, *, reverse=False) -> dict:
@@ -86,7 +93,7 @@ def walk_to(game, x: float, z: float, *, arrival=ARRIVAL) -> dict | None:
     frames = last_progress = 0
     try:
         while frames < MAX_FRAMES:
-            pos, rotation = _view(game)
+            pos, view = _view(game)
             remaining = math.hypot(x - pos["x"], z - pos["z"])
             if remaining < best - 0.05:
                 best, last_progress = remaining, frames
@@ -103,8 +110,7 @@ def walk_to(game, x: float, z: float, *, arrival=ARRIVAL) -> dict | None:
 
             # Shorten the stride and ease off near the target, staying above the stick dead zone.
             stride = 8 if remaining > 4 and MAX_FRAMES - frames >= 8 else 4
-            strength = min(1.0, max(0.45, remaining / 2.5))
-            game.stick("l", *_axes(pos, rotation, x, z, strength))
+            game.stick("l", *stride_toward((pos["x"], pos["z"]), view, x, z))
             _advance(game, stride)
             frames += stride
     finally:

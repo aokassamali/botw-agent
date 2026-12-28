@@ -1,6 +1,6 @@
 # BotW agent: teach a model to play, then let a language model decide
 
-Status: approved 2026-12-27. M1 to M6 done; see Milestones.
+Status: approved 2026-12-27. M1 to M7 done; see Milestones.
 
 ## Goal
 
@@ -394,7 +394,8 @@ in place, with a process restart as the fallback.
 
 - Offline check: `pytest tests/test_state.py tests/test_metrics.py` passes,
   with measures on a fixture session equal to values worked out by hand.
-- Live check: a 10-minute scripted wander is recorded;
+- Live check (box): `python -m botw.smoke --build ours --check record
+  --minutes 10 --start plateau-open` records a 10-minute scripted wander;
   `python -m botw.report runs/<id>` shows a coverage map and time split that
   match the screenshots.
 
@@ -924,6 +925,54 @@ patches: `0006-link-life.patch` and `0007-autosave-switch.patch`.
   opening script then found an empty room. The script now waits for it.
 - The box has 32 processor threads and 94 GB of memory visible; three copies
   did not need pinning.
+
+State, recording and measures for M7 (2026-12-28, on box C). One more patch:
+`0008-link-state.patch`.
+
+- What Link is doing is read from 16 flag bytes in his actor (at +0xcec, game
+  version 1.9.0), found by dumping the actor in each state and comparing:
+  gliding and swimming each have a bit in the second byte; climbing clears a
+  bit in the fifth; on the ground a bit in the sixth is set; anything else is
+  in the air. Another byte says whether he is sprinting. His facing direction
+  is the third column of his rotation matrix (checked by walking: the two
+  agreed to three decimals).
+- A field that looked like "in the air" (1 during a jump) turned out to read
+  0 during a long fall and to stick at 256 after a death, so it is not used.
+  The lesson: check a field in every state before trusting it.
+- Plateau progress is read from the game's own save flags by name with the
+  new `flag` command: `IsGet_Obj_DRStone_Get` (Sheikah Slate), `MapTower_07`
+  (tower), `Enter_Dungeon` and `Clear_Dungeon` 009, 038, 041, 065 (the four
+  shrines), `IsGet_Obj_Magnetglove`, `IsGet_Obj_RemoteBomb`,
+  `IsGet_Obj_StopTimer`, `IsGet_Obj_IceMaker` (the runes) and
+  `IsGet_PlayerStole2` (paraglider). All read false on the new game, apart
+  from the Slate, and all true on Asad's finished save.
+- The observation is 307 numbers: Link (position, speed, facing, life,
+  stamina, movement mode), the camera direction, up to 16 nearby things in
+  fixed slots by kind (enemy, item, npc and so on, each with relative
+  position, distance, life), a 9 by 9 grid of ground heights turned to the
+  camera, the time of day and the current target. The layout is a setting.
+- A run folder holds one row per decision (state, action, skill), an event
+  list (new map cell, damage, death, mode change, event start and end,
+  progress) and screenshots named by game frame. `python -m botw.report`
+  turns it into one page: the path on a map of 20-unit cells, the same on a
+  plateau map with the shrines marked, the screenshots, the time split and
+  the progress table.
+- Check result: 10 minutes, 85,808 game frames, 18,392 decisions, 132 map
+  cells, 4 deaths and 47 quarter hearts lost, 74% of frames spent moving.
+  Time split: ground 58%, idle 13%, interact 12% (cutscenes, mostly the four
+  Game Over screens), climb 8%, air 6%, fight 2%, swim 0.1%. Compared by eye
+  with the run's 564 screenshots: positions, the map, life and stamina, a
+  climb and the water all agree.
+- Two things the first tries taught: a wander that only waits during a
+  cutscene sits in the first one for ever (it now presses A through them),
+  and one that stops when it sees no safe ground stops on the first wall (it
+  now keeps climbing or relaxes its limits).
+- A 46-unit fall kills Link from full health with three hearts. The straight
+  line from the cave exit to the Old Man goes over such a drop.
+- About 2,000 game frames after the cave, near the Old Man, the game runs a
+  long event (`Demo318_0`, "Follow the Sheikah Slate", up to 3,400 frames).
+  The pool entry `plateau-open` is a save made just after it, and is the
+  better starting point for practice and checks.
 
 The control socket offers more than the docs list (full list saved in
 `~/savagewind-linux/cloud-results/control-commands.txt`):
