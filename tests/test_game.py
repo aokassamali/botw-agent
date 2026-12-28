@@ -378,9 +378,27 @@ def test_closes_while_waiting_for_reply(game):
 
 def test_connect_retries_os_error(game):
     game.config.control_stdio = False
-    with patch.object(socket, "create_connection", side_effect=[OSError(), Mock()]) as connect:
+    client = Mock(spec=socket.socket)
+    with patch.object(socket, "create_connection", side_effect=[OSError(), client]) as connect:
         game.connect(timeout=1)
         assert connect.call_count == 2
+    client.setsockopt.assert_called_once_with(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
+def test_fake_server_tcp_nodelay(tmp_path):
+    # Exercise the TCP accept path even when this runner forbids loopback sockets.
+    fake = FakeGame(data_dir=tmp_path)
+
+    def serve_client(client, send):
+        client.setsockopt.assert_called_once_with(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        fake.stop()
+
+    with (
+        patch.object(socket, "create_server"),
+        patch("botw.fake_game.select.select", return_value=([True], [], [])),
+        patch.object(fake, "_serve_client", serve_client),
+    ):
+        fake.start(background=False)
 
 
 def test_control_never_listens(game):

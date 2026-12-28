@@ -57,6 +57,7 @@ class FakeGame:
         self, *, port=0, step=20, data_dir=".", save_dir=None, warp=None, hour=10.0,
         fps=120, load_time=0.04, shot_delay=0.03, never_world=False,
         hang_after=None, ignore_exit=False, exit_after=None, no_shot=False, no_listen=False,
+        no_step=False, step_speed_scale=1.0, late_settle=False,
     ):
         self.port = port
         self.step = step
@@ -73,8 +74,14 @@ class FakeGame:
         self.exit_after = exit_after
         self.no_shot = no_shot
         self.no_listen = no_listen
+        self.no_step = no_step
+        self.step_speed_scale = step_speed_scale
+        self.late_settle = late_settle
+        self._late_until = 0.0
         self.commands = 0
         self.frame = 0
+        self.held = False
+        self._base_frame = 0
         self.x = self.y = self.z = 0.0
         self.yaw = self.pitch = 0.0
         self.buttons = {}
@@ -105,6 +112,9 @@ class FakeGame:
             exit_after=float(exit_after) if exit_after else None,
             no_shot=env.get("BOTW_FAKE_NO_SHOT") == "1",
             no_listen=env.get("BOTW_FAKE_NO_LISTEN") == "1",
+            no_step=env.get("BOTW_FAKE_NO_STEP") == "1",
+            step_speed_scale=float(env.get("BOTW_FAKE_STEP_SPEED_SCALE", 1)),
+            late_settle=env.get("BOTW_FAKE_LATE_SETTLE") == "1",
         )
 
     @property
@@ -117,25 +127,72 @@ class FakeGame:
             self._done.set()
         if self.hung:
             return
-        previous = self.frame
-        self.frame = int((now - self._start) * self.fps)
-        if now >= self._world_at and "l" in self.sticks:
-            x, y, end = self.sticks["l"]
-            frames = min(self.frame, end) - previous
-            distance = frames * 8.46 / (1.5 * self.step)
-            self.x += x * distance
-            self.z += y * distance
-        self.sticks = {k: s for k, s in self.sticks.items() if s[2] > self.frame}
-        self.buttons = {k: end for k, end in self.buttons.items() if end > self.frame}
+        if not self.held:
+            target = self._base_frame + int((now - self._base_time) * self.fps)
+            self._advance(target - self.frame, now)
+        # Screenshot writes take real time even while the frame clock is stopped.
         while self._shots and self._shots[0][0] <= now:
             _, path = self._shots.pop(0)
             path.write_bytes(_png())
+
+    def _advance(self, count, now):
+        previous = self.frame
+        self.frame += count
+        if now >= self._world_at and "l" in self.sticks:
+            x, y, end = self.sticks["l"]
+            frames = min(self.frame, end) - previous
+            # Compute from the stick's starting point so the result is identical
+            # whether the clock advances one frame or many frames per tick.
+            if self.held:
+                self._stepped_frames += frames
+            else:
+                self._free_frames += frames
+            moved = self._free_frames + self._stepped_frames * self.step_speed_scale
+            distance = moved * 8.46 / (1.5 * self.step)
+            self.x = self._stick_origin[0] + x * distance
+            self.z = self._stick_origin[1] + y * distance
+        self.sticks = {k: s for k, s in self.sticks.items() if s[2] > self.frame}
+        self.buttons = {k: end for k, end in self.buttons.items() if end > self.frame}
+
+    def _step(self, args):
+        if self.no_step:
+            raise ValueError("Unknown command: step")
+        if not args:
+            return dict(frame=self.frame, held=self.held)
+        if args == ("off",):
+            self._late_until = 0.0
+            if self.held:
+                # Resume at this frame without catching up on time spent held.
+                self._base_frame = self.frame
+                self._base_time = time.monotonic()
+                self.held = False
+            return dict(frame=self.frame, held=False)
+        usage = "Usage: step [<frames 0-100000> | off]"
+        if len(args) != 1 or not args[0].isascii() or not args[0].isdigit():
+            raise ValueError(usage)
+        count = int(args[0])
+        if count > 100000:
+            raise ValueError(usage)
+        self.held = True
+        now = time.monotonic()
+        self._late_until = 0.0
+        if self.late_settle and count:
+            # Reproduce a presenter replying while the last simulation frame is still in flight.
+            self._advance(count - 1, now)
+            self._late_position = self.x, self.z
+            self._late_until = now + 0.025
+            self._advance(1, now)
+        else:
+            self._advance(count, now)
+        return dict(frame=self.frame, frames=count, held=True, parked=True)
 
     def _command(self, name, *args):
         if name == "ping":
             return {"pong": True}
         if name == "version":
             return {"version": "fake", "os": "Linux", "arch": "x86-64"}
+        if name == "step":
+            return self._step(args)
         if name == "state":
             now = time.monotonic()
             return dict(frame=self.frame, uptime_s=now - self._start, fps=self.fps,
@@ -144,11 +201,13 @@ class FakeGame:
         if name == "time":
             return dict(hour=self.hour, hour_held=False)
         if name == "pos":
-            if time.monotonic() < self._world_at:
+            now = time.monotonic()
+            if now < self._world_at:
                 return {}
-            place = (f"swr:1 x={self.x:.2f} y={self.y:.2f} z={self.z:.2f} "
+            x, z = self._late_position if now < self._late_until else (self.x, self.z)
+            place = (f"swr:1 x={x:.2f} y={self.y:.2f} z={z:.2f} "
                      f"yaw={self.yaw:.1f} pitch={self.pitch:.1f} hour={self.hour:.2f}")
-            return dict(x=self.x, y=self.y, z=self.z, stamina=3000, place=place)
+            return dict(x=x, y=self.y, z=z, stamina=3000, place=place)
         if name == "camera":
             yaw, pitch = math.radians(self.yaw), math.radians(self.pitch)
             dx = math.sin(yaw) * math.cos(pitch)
@@ -191,7 +250,14 @@ class FakeGame:
         elif name == "stick":
             side, x, y, *duration = args
             end = self.frame + int(duration[0]) if duration else math.inf
-            self.sticks[side] = (float(x), float(y), end)
+            x, y = float(x), float(y)
+            if not duration and x == y == 0:
+                self.sticks.pop(side, None)
+            else:
+                if side == "l":
+                    self._stick_origin = self.x, self.z
+                    self._stepped_frames = self._free_frames = 0
+                self.sticks[side] = (x, y, end)
         elif name == "look":
             if args == ("status",):
                 return dict(state="idle", mode="stick", yaw=self.yaw, pitch=self.pitch)
@@ -233,7 +299,7 @@ class FakeGame:
                 send((json.dumps(reply) + "\n").encode())
 
     def _serve(self, listener, stdio):
-        self._start = time.monotonic()
+        self._start = self._base_time = time.monotonic()
         if self.no_listen:
             while not self._done.wait(0.02):
                 self._tick()
@@ -247,6 +313,7 @@ class FakeGame:
                     if select.select([listener], [], [], 0.05)[0]:
                         with listener.accept()[0] as client:
                             try:
+                                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                                 self._serve_client(client, client.sendall)
                             except ConnectionError:
                                 pass

@@ -1,6 +1,6 @@
 # BotW agent: teach a model to play, then let a language model decide
 
-Status: approved 2026-12-27. M1 and M2 done; see Milestones.
+Status: approved 2026-12-27. M1 to M3 done; see Milestones.
 
 ## Goal
 
@@ -729,6 +729,36 @@ Building the port from source for M2 (same day, on box C):
   look at the load before trusting a frame rate.
 - A stopped box is not held for us: its card was rented to someone else within
   25 minutes and the restart was queued, then went through a few minutes later.
+
+Making the game wait for M3 (2026-12-28, on box C). Our change to the port is
+`patches/0001-step-command.patch`; `build_port.sh --patches patches` applies it.
+
+- `step <n>` lets exactly n frames through and answers when the game is at
+  rest again; `step 0` holds, `step off` lets it run. Commands sent after a
+  step in the same write wait for it, so `step 4`, `pos`, `camera` is one
+  round trip.
+- The game computes on one thread and presents on another, a frame apart.
+  Holding only the presenting side left the main thread working for about 9
+  milliseconds after the answer: a position read at once was one frame stale,
+  and an action could land a frame late or not. The patch now also stops the
+  main thread at its own frame boundary (the port's `rt_vfr_update` hook) and
+  counts its frames separately. The answer waits for both.
+- Measured after that: stepped and free-running distances over the same
+  ground are equal to six decimal places; 12 single steps, one step of 12 and
+  5 + 7 move Link the same distance; two launches give the same trace.
+- The port's socket answered every command 10 milliseconds late (it polled),
+  and 51 milliseconds when several answers went out together. The patch wakes
+  it when an answer is ready and turns off the network's small-packet delay.
+  A one-frame step now takes about 5 milliseconds; reads while held take under
+  0.1.
+- Speed with the model acting every 4 frames (`step 4` + `pos` + `camera`): 42
+  actions a second, 169 frames a second, with the same game free running at
+  196. That is about 8 game seconds per real second for one copy.
+- Do not test movement by running Link forward from the plateau warp point for
+  long: about 110 frames on he runs off a cliff, falls 44 units and lies still
+  for 35 frames. The step check keeps its runs under 105 frames.
+- In free running the frame counter and the game's own frame can be one apart
+  in either direction. Only stepped play is exact.
 
 The control socket offers more than the docs list (full list saved in
 `~/savagewind-linux/cloud-results/control-commands.txt`):

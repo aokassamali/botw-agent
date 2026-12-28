@@ -1,0 +1,626 @@
+diff --git a/docs/CONTROL.md b/docs/CONTROL.md
+index 6822fd7..8c25fca 100644
+--- a/docs/CONTROL.md
++++ b/docs/CONTROL.md
+@@ -53,9 +53,9 @@ The game gets no input while the console is open. The same key or Esc closes it.
+ Tab completes a command, Ctrl+V pastes from the system clipboard, `clear` empties the screen. The console is in English,
+ like the command names and replies it shows.
+ 
+-It runs the same commands as the socket, with the same rights: a normal start offers only the player safe commands
+-below, with no socket. Text a command asks to copy (`pos`, `report`) goes to the system clipboard. `exit` closes the
+-game the way the window's close button does.
++Except for `step` (socket only), it runs the same commands as the socket with the same rights. A normal start offers
++only the player safe commands below, with no socket. Text a command asks to copy (`pos`, `report`) goes to the system
++clipboard. `exit` closes the game the way the window's close button does.
+ 
+ ## Player safe commands
+ 
+@@ -78,6 +78,7 @@ Most of them rely on addresses found in game version 1.9.0 and are untested on o
+ | command | what it does |
+ |---|---|
+ | `ping` | Check that the game answers (data: `pong` = true) |
++| `step [<frames 0-100000> \| off]` | Developer socket only. Hold the game, advance this many frames and hold again. `step 0` just holds, `step off` lets it run again. With no argument show the present count (`frame`) and whether the game is held (`held`) |
+ | `time [freeze \| unfreeze \| set <0-24> \| <0-24>]` | Show the hour of the day. `set <hour>` or just `<hour>` sets it and keeps the clock running or frozen as it was. `freeze` holds the current hour, `unfreeze` continues from it at the normal speed. It writes both `WM_Time` buffers and lifts the early game 11:00 clock cap, without touching the paraglider quest flag. `SAVAGEWIND_TEST_TIME` still holds its configured hour |
+ | `bloodmoon` | The game's own blood moon (runtime/blood_moon.c, Cheats > Blood moon now): the request waits until play resumes (console and menus closed, no loading screen or cutscene), then the game plays its cutscene and brings back the monsters and materials. An error outside the open world |
+ | `collectibles` | Cheat. The Korok seeds and shrines found, in all of Hyrule and by region, and the towers activated: the counts Collectible hints on the map uses (data: `state`, `koroks`, `shrines_found`, `shrines_cleared`, `towers`). The first call after a load may say `reading` while the game's files and memory are read (`runtime/collectibles.c`) |
+@@ -200,9 +201,21 @@ Reply: one JSON object.
+ {"ok":false,"error":"Unknown setting: x"}
+ ```
+ 
+-A command that gives no data answers `{"ok":true,"data":{}}`. Commands run once per presented frame, on the thread
+-that presents, so they never run in the middle of a frame; a reply can take up to one frame. Unknown commands answer
+-an error that says so.
++A command that gives no data answers `{"ok":true,"data":{}}`. Commands run between frames on the thread that presents.
++Normally a reply can take up to one frame. Unknown commands answer an error that says so.
++
++From free running, entering a hold lets one or two more frames through while the game's main thread and the presenter
++reach their frame boundaries. Use the `frame` in the `step 0` reply as the starting count. From a hold, `step 4`
++lets both threads advance four frames and answers only once the presenter is held again. Later commands wait too,
++so `step 4`, `pos` and `camera` can go in one write. Only `exit` can interrupt a step.
++
++A reply might be `{"ok":true,"data":{"frame":125,"frames":4,"held":true,"parked":true}}`. `parked` means the main
++thread has finished its simulation and stopped at the next VFR update. If it takes over half a second to stop, or
++the main thread misses the request to enter a hold for a second, `parked` is false and the position may still change.
++
++While held the socket keeps answering commands, including `shot`. Set the buttons and sticks before the next step.
++Closing the connection leaves the game held. Reconnect to step again, resume with `step off` (answers with `frame`
++and `held` false) or end the game with `exit`.
+ 
+ Always there: `help` (data: `commands`, a list of `{"name","args","help"}`) and `exit` (ends the game; no data).
+ 
+diff --git a/runtime/control.c b/runtime/control.c
+index c2ed78f..9da5fcc 100644
+--- a/runtime/control.c
++++ b/runtime/control.c
+@@ -5,8 +5,10 @@
+ #else
+ #include <arpa/inet.h>
+ #include <fcntl.h>
++#include <netinet/tcp.h>
+ #include <sys/select.h>
+ #include <sys/socket.h>
++#include <sys/uio.h>
+ #include <unistd.h>
+ #endif
+ #include <errno.h>
+@@ -17,10 +19,12 @@
+ #include <stdatomic.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <time.h>
+ 
+ #include "rt.h"
+ #include "achievements.h"
+ #include "control.h"
++#include "kernel.h"
+ 
+ enum { MAX_COMMANDS = 128, MAX_CLIENTS = 4, MAX_LINE = 4096, MAX_PENDING = 64, MAX_JSON = 1024 * 1024 };
+ #ifdef _WIN32
+@@ -38,10 +42,27 @@ static bool nonblocking(ControlSocket s) {
+     int flags = fcntl(s, F_GETFL, 0);
+     return s < FD_SETSIZE && flags >= 0 && fcntl(s, F_SETFL, flags | O_NONBLOCK) == 0;
+ }
++
++// A reply can be ready well before serve's 10 ms select timeout. A pipe wakes it even if the presenter finishes
++// between the check of the finished list and select. Winsock can only select sockets, so it keeps the timeout.
++static int reply_pipe[2] = {-1, -1};
++static void close_reply_pipe(void) {
++    if (reply_pipe[0] < 0) return;
++    close(reply_pipe[0]); close(reply_pipe[1]);
++    reply_pipe[0] = reply_pipe[1] = -1;
++}
++static void open_reply_pipe(void) {
++    if (!pipe(reply_pipe)) {
++        if (nonblocking(reply_pipe[0]) && nonblocking(reply_pipe[1]) &&
++            !fcntl(reply_pipe[0], F_SETFD, FD_CLOEXEC) && !fcntl(reply_pipe[1], F_SETFD, FD_CLOEXEC)) return;
++        close_reply_pipe();
++    }
++    LOG("[control] cannot open the reply pipe, polling instead\n");
++}
+ #endif
+ 
+ typedef struct { char *s; size_t len, cap; bool bad; } Json;
+-struct ControlReply { Json data; Json lines; char *copy; char *error; bool failed, exit_after; };
++struct ControlReply { Json data; Json lines; char *copy; char *error; bool failed, exit_after; struct Request *request; };
+ typedef struct Request {
+     struct Request *next;
+     int client, argc;
+@@ -66,6 +87,9 @@ static ControlCmd commands[MAX_COMMANDS];
+ static int command_count;
+ static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t queue_ready = PTHREAD_COND_INITIALIZER;
++static pthread_cond_t gate_changed = PTHREAD_COND_INITIALIZER;
++static bool exit_queued;
+ static Request *requests, *requests_tail, *finished, *finished_tail;
+ static _Atomic bool enabled, queued;  // enabled: developer mode (see control_enabled); the socket is up when listener is set
+ static bool dev_mode, initialized;
+@@ -222,8 +246,10 @@ static void ping(int argc, char **argv, ControlReply *r) {
+     (void)argc; (void)argv;
+     control_field_bool(r, "pong", true);
+ }
++static void step_off(void);
+ static void quit(int argc, char **argv, ControlReply *r) {
+     (void)argc; (void)argv;
++    step_off();
+     LOG("[control] exit command: the game ends once its reply is sent\n");  // (stop() leaves no other trace)
+     r->exit_after = true;
+ }
+@@ -283,6 +309,11 @@ static bool enqueue(int slot, const char *error) {
+     pthread_mutex_lock(&queue_lock);
+     push(&requests, &requests_tail, q);
+     queued = true;
++    if (!companion && !q->error && !strcmp(q->argv[0], "exit")) {
++        exit_queued = true;
++        pthread_cond_broadcast(&gate_changed);  // (interrupt a long step or the wait for the main thread)
++    }
++    pthread_cond_signal(&queue_ready);
+     pthread_mutex_unlock(&queue_lock);
+     return true;
+ }
+@@ -555,6 +586,170 @@ static void assists_frame(void) {
+     control_cell_set(&control_cell_player_fall_top2, &y);
+ }
+ 
++// ---- step. Only the presenter touches step, including the rest of the deferred request's batch (it must still run
++// before newer requests). The main thread's gate and the socket's exit_queued share queue_lock.
++static struct { Request *request; uint64_t enter_by, until, frames; bool held; } step;
++static struct { uint64_t left; bool entering, parked; } gate;
++static _Atomic bool gate_on;
++extern uint64_t renderer_present_count(void);
++
++// The main thread records a frame, hands it to the game's render thread, then simulates the next one with the workers.
++// Only at VFR, before waiting for the present to return, is that work done. The render thread can be waiting much earlier.
++void control_step_gate(void) {
++    if (!atomic_load_explicit(&gate_on, memory_order_relaxed)) return;
++    pthread_mutex_lock(&queue_lock);
++    bool wait = gate_on && !gate.entering && !gate.left;
++    if (wait) {
++        pthread_mutex_unlock(&queue_lock);
++        kernel_host_work_begin();  // give up the guest core before reporting parked, take it back outside the lock
++        pthread_mutex_lock(&queue_lock);
++        while (gate_on && !gate.entering && !gate.left) {
++            gate.parked = true;
++            pthread_cond_broadcast(&gate_changed);
++            pthread_cond_wait(&gate_changed, &queue_lock);
++        }
++    }
++    if (gate_on) {
++        // On entry let this call through: the main thread may need a present to return before it can record another
++        // frame. Now the presenter can hold on its next frame and we will stop at the next VFR.
++        if (gate.entering) gate.entering = false;
++        else gate.left--;
++    }
++    pthread_mutex_unlock(&queue_lock);
++    if (wait) kernel_host_work_end();
++}
++
++static struct timespec deadline_ms(int ms) {
++    struct timespec ts;
++    clock_gettime(CLOCK_REALTIME, &ts);
++    ts.tv_nsec += ms * 1000000L;
++    if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
++    return ts;
++}
++
++// With queue_lock held. Publish both budgets together after the input changes made during the hold. The guest can
++// read them as soon as we wake it, before the next present publishes input. Zero here means free running.
++static void step_release(uint64_t frame, uint64_t n) {
++    control_input_publish(frame + 1);
++    step.held = false;
++    step.until = frame + n;
++    gate.parked = gate.entering = false;  // the next hold needs a fresh arrival, even if it beats the guest to the lock
++    gate.left = n;
++    gate_on = n != 0;
++    pthread_cond_broadcast(&gate_changed);
++}
++
++static void step_off(void) {
++    if (!gate_on) return;
++    pthread_mutex_lock(&queue_lock);
++    step_release(renderer_present_count(), 0);
++    pthread_mutex_unlock(&queue_lock);
++}
++
++static void step_reply(ControlReply *r, uint64_t frame, uint64_t frames, bool parked) {
++    control_field_int(r, "frame", (int64_t)frame);
++    control_field_int(r, "frames", (int64_t)frames);
++    control_field_bool(r, "held", true);
++    control_field_bool(r, "parked", parked);
++}
++
++// At the present where we want to hold. A missing VFR (e.g. during a load) must not tie up the command socket.
++static bool step_settle(void) {
++    if (!gate.parked) {
++        struct timespec deadline = deadline_ms(500);
++        while (!gate.parked && !exit_queued)
++            if (pthread_cond_timedwait(&gate_changed, &queue_lock, &deadline)) break;
++    }
++    gate.left = 0;
++    return gate.parked;
++}
++
++// From free running we first need a common starting point for the two counts. Until the main thread has seen the
++// request at VFR the presenter keeps going, even for step 0. A positive step then runs from that first hold.
++static bool step_done(uint64_t frame, ControlReply *r) {
++    pthread_mutex_lock(&queue_lock);
++    bool entering = step.enter_by != 0;
++    bool running = entering ? gate.entering && plat_now_ns() < step.enter_by : frame < step.until;
++    if (running && !exit_queued) {
++        pthread_mutex_unlock(&queue_lock);
++        return false;
++    }
++    step.held = true;
++    bool timed_out = gate.entering;
++    gate.entering = false;
++    bool parked = !timed_out && step_settle();
++    bool exiting = exit_queued;
++    if (entering && !timed_out && !exiting && step.frames) {
++        step.enter_by = 0;
++        step_release(frame, step.frames);
++        pthread_mutex_unlock(&queue_lock);
++        return false;
++    }
++    pthread_mutex_unlock(&queue_lock);
++    if (exiting) control_fail(r, "step: interrupted by exit");
++    else step_reply(r, frame, step.frames, parked);
++    return true;
++}
++
++void control_step(int argc, char **argv, ControlReply *r) {
++    if (!r->request) { control_fail(r, "step: socket only"); return; }
++    if (step.request) { control_fail(r, "step: already in progress"); return; }
++    static const char *usage = "Usage: step [<frames 0-100000> | off]";
++    if (argc > 2) { control_fail(r, "%s", usage); return; }
++    uint64_t frame = renderer_present_count();
++    if (argc == 1 || !strcmp(argv[1], "off")) {
++        if (argc == 2) step_off();
++        control_field_int(r, "frame", (int64_t)frame);
++        control_field_bool(r, "held", step.held);
++        return;
++    }
++    char *end;
++    unsigned long n = strtoul(argv[1], &end, 10);
++    if (*argv[1] < '0' || *argv[1] > '9' || *end || n > 100000) { control_fail(r, "%s", usage); return; }
++    pthread_mutex_lock(&queue_lock);
++    if (exit_queued) control_fail(r, "step: interrupted by exit");
++    else if (step.held && !n) step_reply(r, frame, 0, step_settle());
++    else {
++        step.request = r->request;
++        step.frames = n;
++        step.enter_by = 0;
++        if (step.held) step_release(frame, n);
++        else {
++            step.enter_by = plat_now_ns() + 1000000000;
++            gate.entering = true;
++            gate_on = true;
++        }
++    }
++    pthread_mutex_unlock(&queue_lock);
++}
++
++static void finish(Request *q, ControlReply *r) {
++    q->reply = reply_json(r, &q->len);
++    q->exit_after = r->exit_after;
++    reply_free(r);
++    pthread_mutex_lock(&queue_lock);
++    push(&finished, &finished_tail, q);
++#ifndef _WIN32
++    // Wake once per batch. A full pipe is already readable, so the presenter never has to wait for room.
++    if (finished == q && reply_pipe[1] >= 0)
++        while (write(reply_pipe[1], "x", 1) < 0 && errno == EINTR) {}
++#endif
++    pthread_mutex_unlock(&queue_lock);
++}
++
++static Request *take_requests(void) {
++    pthread_mutex_lock(&queue_lock);
++    if (step.held && !requests) {
++        struct timespec ts = deadline_ms(50);
++        pthread_cond_timedwait(&queue_ready, &queue_lock, &ts);
++    }
++    Request *batch = requests;
++    requests = requests_tail = NULL;
++    queued = false;
++    pthread_mutex_unlock(&queue_lock);
++    return batch;
++}
++
+ void control_frame(uint64_t frame) {
+     if (!initialized) return;
+     control_place_frame();
+@@ -562,26 +757,30 @@ void control_frame(uint64_t frame) {
+     assists_frame();
+     if (!dev_mode && bench_active()) control_tp_frame(frame);
+     if (dev_mode) control_game_frame(frame);
+-    console_pump();
+-    if (!queued) return;
+-    pthread_mutex_lock(&queue_lock);
+-    Request *batch = requests;
+-    requests = requests_tail = NULL;
+-    queued = false;
+-    pthread_mutex_unlock(&queue_lock);
+-    while (batch) {
+-        Request *q = batch;
+-        batch = q->next;
++    Request *batch = NULL;
++    if (step.request) {
+         ControlReply r = {0};
+-        if (q->error) control_fail(&r, "%s", q->error);
+-        else execute(q->argc, q->argv, false, &r);
+-        q->reply = reply_json(&r, &q->len);
+-        q->exit_after = r.exit_after;
+-        reply_free(&r);
+-        pthread_mutex_lock(&queue_lock);
+-        push(&finished, &finished_tail, q);
+-        pthread_mutex_unlock(&queue_lock);
++        if (!step_done(frame, &r)) return;
++        batch = step.request->next;
++        finish(step.request, &r);
++        step.request = NULL;
+     }
++    do {
++        console_pump();
++        if (!batch) {
++            if (!step.held && !queued) return;
++            batch = take_requests();
++        }
++        while (batch) {
++            Request *q = batch;
++            batch = q->next;
++            ControlReply r = {.request = q};
++            if (q->error) control_fail(&r, "%s", q->error);
++            else execute(q->argc, q->argv, false, &r);
++            if (step.request == q) return;  // (the answer, and q->next, wait for both threads)
++            finish(q, &r);
++        }
++    } while (step.held);
+ }
+ 
+ static void disconnect(int slot) {
+@@ -642,6 +841,28 @@ static bool buffered(int slot) {
+     }
+     return true;
+ }
++// Send the replies already waiting for this client together (e.g. step, pos, camera), without copying the JSON or
++// waiting for the next reply. Stop at exit, which ends the process as soon as its last byte has gone out.
++static int send_replies(Connection *c) {
++    Request *q = c->head;
++    int flags = 0;
++#ifdef MSG_NOSIGNAL
++    flags = MSG_NOSIGNAL;
++#endif
++#ifndef _WIN32
++    if (q->next && !q->exit_after) {
++        struct iovec parts[16];  // (at least 16 entries supported on POSIX)
++        struct msghdr msg = {.msg_iov = parts};
++        for (; q && msg.msg_iovlen < 16; q = q->next) {
++            parts[msg.msg_iovlen++] = (struct iovec){q->reply + q->sent, q->len - q->sent};
++            if (q->exit_after) break;
++        }
++        return (int)sendmsg(c->socket, &msg, flags);
++    }
++#endif
++    return (int)send(c->socket, q->reply + q->sent, (int)(q->len - q->sent), flags);
++}
++
+ static void *serve(void *arg) {
+     (void)arg;
+     uint64_t exit_deadline = 0;
+@@ -649,6 +870,8 @@ static void *serve(void *arg) {
+         pthread_mutex_lock(&queue_lock);
+         Request *batch = finished;
+         finished = finished_tail = NULL;
++        // A step can be stuck without another present to run the queued exit. Keep the usual one second escape.
++        if (exit_queued && gate_on && !exit_deadline) exit_deadline = plat_now_ns() + 1000000000;
+         pthread_mutex_unlock(&queue_lock);
+         while (batch) {
+             Request *q = batch;
+@@ -666,6 +889,12 @@ static void *serve(void *arg) {
+         FD_ZERO(&reads); FD_ZERO(&writes);
+         FD_SET(listener, &reads);
+         ControlSocket high = listener;
++#ifndef _WIN32
++        if (reply_pipe[0] >= 0) {
++            FD_SET(reply_pipe[0], &reads);
++            if (reply_pipe[0] > high) high = reply_pipe[0];
++        }
++#endif
+         for (int i = 0; i < MAX_CLIENTS; i++) {
+             Connection *c = &clients[i];
+             if (c->socket == BAD_SOCKET) continue;
+@@ -677,6 +906,12 @@ static void *serve(void *arg) {
+         }
+         struct timeval timeout = {0, 10000};
+         if (select((int)(high + 1), &reads, &writes, NULL, &timeout) < 0) continue;
++#ifndef _WIN32
++        if (reply_pipe[0] >= 0 && FD_ISSET(reply_pipe[0], &reads)) {
++            char buf[128];
++            while (read(reply_pipe[0], buf, sizeof buf) > 0) {}
++        }
++#endif
+         if (FD_ISSET(listener, &reads)) {
+             ControlSocket s = accept(listener, NULL, NULL);
+             if (s != BAD_SOCKET) {
+@@ -684,8 +919,11 @@ static void *serve(void *arg) {
+                 while (slot < MAX_CLIENTS && clients[slot].socket != BAD_SOCKET) slot++;
+                 if (slot == MAX_CLIENTS || !nonblocking(s)) close_socket(s);
+                 else {
+-#ifdef SO_NOSIGPIPE
+                     int on = 1;
++                    // Replies that finish separately should not wait for a delayed ACK of the previous small reply.
++                    if (setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&on, sizeof on))
++                        LOG("[control] cannot set TCP_NODELAY\n");
++#ifdef SO_NOSIGPIPE
+                     if (setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on)) { close_socket(s); continue; }
+ #endif
+                     clients[slot].socket = s;
+@@ -698,16 +936,15 @@ static void *serve(void *arg) {
+             Connection *c = &clients[i];
+             if (c->socket == BAD_SOCKET) continue;
+             if (FD_ISSET(c->socket, &writes)) {
+-                Request *q = c->head;
+-                int flags = 0;
+-#ifdef MSG_NOSIGNAL
+-                flags = MSG_NOSIGNAL;
+-#endif
+-                int n = (int)send(c->socket, q->reply + q->sent, (int)(q->len - q->sent), flags);
++                int n = send_replies(c);
+                 if (n < 0 && socket_again()) continue;
+                 if (n <= 0) { disconnect(i); continue; }
+-                q->sent += (size_t)n; c->bytes -= (size_t)n;
+-                if (q->sent == q->len) {
++                c->bytes -= (size_t)n;
++                while (n) {  // (a short write can end in the middle of any of the replies)
++                    Request *q = c->head;
++                    size_t left = q->len - q->sent;
++                    if ((size_t)n < left) { q->sent += (size_t)n; break; }
++                    n -= (int)left;
+                     bool exit_after = q->exit_after;
+                     c->head = q->next;
+                     if (!c->head) c->tail = NULL;
+@@ -759,12 +996,17 @@ static bool listen_on(unsigned value) {
+         return false;
+     }
+     for (int i = 0; i < MAX_CLIENTS; i++) clients[i].socket = BAD_SOCKET;
++#ifndef _WIN32
++    open_reply_pipe();
++#endif
+     pthread_t thread;
+     if (pthread_create(&thread, NULL, serve, NULL)) {
+         LOG("[control] cannot start socket thread\n");
+         close_socket(listener); listener = BAD_SOCKET;
+ #ifdef _WIN32
+         WSACleanup();
++#else
++        close_reply_pipe();
+ #endif
+         return false;
+     }
+diff --git a/runtime/control.h b/runtime/control.h
+index c07b2fa..de54272 100644
+--- a/runtime/control.h
++++ b/runtime/control.h
+@@ -2,8 +2,8 @@
+ // scripts, AI agents; off unless SAVAGEWIND_CONTROL=<port> is set) runs all of them; the player safe ones (CONTROL_PLAYER)
+ // are also what a normal start offers a player. Protocol and command list: docs/CONTROL.md.
+ //
+-// Threads: the server thread only reads lines and queues them. Every command runs in control_frame(), once per
+-// presented frame on the thread that presents, so a command never runs in the middle of a frame.
++// Threads: the server thread only reads lines and queues them. Commands run in control_frame() on the presenter,
++// once per presented frame and while held. The game's main thread stops separately in control_step_gate().
+ #pragma once
+ #include <stdbool.h>
+ #include <stddef.h>
+@@ -50,8 +50,10 @@ void control_init(void);
+ // socket is already up or the port can't be used. Closing it again takes a restart.
+ #define CONTROL_COMPANION_PORT 7777u
+ bool control_companion_start(unsigned port);
+-// Once per presented frame: run the queued commands. Cheap when nothing is queued.
++// Once per presented frame: run the queued commands. A step holds here, still taking commands, after its last present.
+ void control_frame(uint64_t frame);
++void control_step_gate(void);  // the main thread, at the start of rt_vfr_update
++void control_step(int argc, char **argv, ControlReply *r);  // the socket's step command (registered with the developer commands)
+ 
+ // The game's commands (state, pos, camera, time, shot, ...), registered by control_init() through this.
+ void control_game_init(void);
+@@ -64,6 +66,7 @@ void control_place_frame(void);
+ // Live input hook: frame publication on the presenter; apply may run on guest threads.
+ // A NULL lx requests buttons only. Otherwise all four axis pointers must be valid.
+ void control_input_frame(uint64_t frame);
++void control_input_publish(uint64_t frame);  // buttons and sticks alone, also just before a hold ends
+ bool control_enabled(void);      // developer mode (SAVAGEWIND_CONTROL=<port> or SAVAGEWIND_DEV=1): the commands that are not player safe
+ bool control_endpoint_on(void);  // is the socket server listening (SAVAGEWIND_CONTROL or SAVAGEWIND_COMPANION)?
+ void control_fly_wheel(float notches);  // mouse wheel while flying: faster / slower
+diff --git a/runtime/control_game.c b/runtime/control_game.c
+index 8fdcf72..efca48c 100644
+--- a/runtime/control_game.c
++++ b/runtime/control_game.c
+@@ -514,6 +514,7 @@ void control_game_init(void) {
+     bench_control_init();
+     if (!control_enabled()) return;
+     static const ControlCmd dev[] = {
++        {"step", "[<frames 0-100000> | off]", "Present this many more frames then hold, resume (off) or show status (socket only)", control_step, 0},
+         {"time", "[freeze | unfreeze | set <0-24> | <0-24>]", "Show or change the hour of the day", cmd_time, 0},
+         {"shot", "<file>", "Save a screenshot as PNG", cmd_shot, 0},
+         {"goto", "<x> <y> <z> | <swr:1 line> | <place>", "Go to coordinates, a place from pos or report, or a shrine, Korok, tower, stable, village by number or name", cmd_goto, 0},
+diff --git a/runtime/control_input.c b/runtime/control_input.c
+index 6bc939c..4d58618 100644
+--- a/runtime/control_input.c
++++ b/runtime/control_input.c
+@@ -224,6 +224,9 @@ void control_input_frame(uint64_t frame) {
+     if (look.state == LOOK_RUN) look_step(frame);
+     control_fly_frame(frame);
+     if (!atomic_load_explicit(&enabled, memory_order_relaxed)) return;
++    control_input_publish(frame);
++}
++void control_input_publish(uint64_t frame) {
+     uint64_t b = 0;
+     for (int i = 0; i < 16; i++) if (held[i] || frame < until[i]) b |= 1ull << i;
+     atomic_store(&buttons, b);
+diff --git a/runtime/hle/framepace.c b/runtime/hle/framepace.c
+index 4cd52fe..4d3f55e 100644
+--- a/runtime/hle/framepace.c
++++ b/runtime/hle/framepace.c
+@@ -47,6 +47,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include "../control.h"
+ #include "../game_sites.h"
+ #include "../hle.h"
+ #include "../kernel.h"
+@@ -720,6 +721,7 @@ static uint64_t shown_frames;
+ uint64_t framepace_shown_frame(void) { return __atomic_load_n(&shown_frames, __ATOMIC_RELAXED); }
+ 
+ void rt_vfr_update(uint64_t vfr) {
++    control_step_gate();
+     __atomic_fetch_add(&game_frames, 1, __ATOMIC_RELAXED);
+     gamelib_sync();
+     {
+diff --git a/tools/test_control.c b/tools/test_control.c
+index 9c410b8..eddb024 100644
+--- a/tools/test_control.c
++++ b/tools/test_control.c
+@@ -12,6 +12,10 @@
+ 
+ // ---- stubs for what control.c takes from the rest of the runtime
+ uint64_t plat_now_ns(void) { return 1; }
++uint64_t renderer_present_count(void) { return 1; }
++void kernel_host_work_begin(void) { abort(); }
++void kernel_host_work_end(void) { abort(); }
++void control_input_publish(uint64_t frame) { (void)frame; abort(); }
+ uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+ void rt_log_capped(void) {}
+ void rt_fatal(const char *fmt, ...) { (void)fmt; abort(); }
+@@ -65,6 +69,7 @@ void control_game_init(void) {
+         {"nested", "", "a number", cmd_nested, CONTROL_PLAYER},
+         {"where", "", "read only", cmd_nested, CONTROL_PLAYER | CONTROL_READ},
+         {"secret", "<x> <y> <z>", "developer only", cmd_secret, 0},
++        {"step", "", "socket only", control_step, 0},
+         {"sneaky", "", "developer only, no flags written", cmd_secret},
+     };
+     control_register(cmds, (int)(sizeof cmds / sizeof *cmds));
+@@ -118,10 +123,15 @@ int main(int argc, char **argv) {
+     expect("   echo    spaced   ", false, "a1: spaced\nargc: 2");
+ 
+     // ---- who may run what
++    control_step_gate();  // (no step from the socket: the game's thread never waits)
+     if (dev) {
++        expect("step 0", true, "step: socket only");
++        expect("step 4", true, "step: socket only");
++        expect("step", true, "step: socket only");
+         expect("secret 1 2 3", false, "ran: true");
+         expect("sneaky", false, "ran: true");
+     } else {
++        expect("step 0", true, "Unknown command: step");
+         expect("secret 1 2 3", true, "Unknown command: secret");
+         expect("sneaky", true, "Unknown command: sneaky");   // no flags written: developer only, never by accident
+         expect("ping", true, "Unknown command: ping");
+@@ -133,7 +143,7 @@ int main(int argc, char **argv) {
+         CHECK(!r.failed && r.text && !strcmp(r.text, "ran: true"));
+         control_console_free(&r);
+     } else {            // the companion socket: only the read-only commands, whatever else the console may run
+-        static const char *const refused[] = {"secret 1 2 3", "sneaky", "place", "echo x", "exit"};
++        static const char *const refused[] = {"secret 1 2 3", "sneaky", "place", "echo x", "exit", "step 1"};
+         for (size_t i = 0; i < sizeof refused / sizeof *refused; i++) {
+             ControlConsoleResult r;
+             control_exec_line(refused[i], false, &r);
+@@ -168,7 +178,7 @@ int main(int argc, char **argv) {
+     {
+         const char *names[16];
+         int n = control_console_names("", names, 16);
+-        CHECK(n == (dev ? 11 : 8));   // help, ping, exit and 8 test commands, or only the player safe ones (help, exit, 6 test ones)
++        CHECK(n == (dev ? 12 : 8));   // help, ping, exit and 9 test commands, or only the player safe ones (help, exit, 6 test ones)
+         n = control_console_names("e", names, 16);
+         CHECK(n >= 1 && !strcmp(names[0], "echo"));
+         n = control_console_names("sec", names, 16);
+@@ -176,7 +186,7 @@ int main(int argc, char **argv) {
+         n = control_console_names("zzz", names, 16);
+         CHECK(n == 0);
+         n = control_console_names("", names, 2);
+-        CHECK(n == (dev ? 11 : 8));   // the count is the full count; only `max` pointers are written
++        CHECK(n == (dev ? 12 : 8));   // the count is the full count; only `max` pointers are written
+     }
+ 
+     // ---- the console's queue: lines run in control_frame(), results come back in order

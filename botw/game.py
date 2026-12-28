@@ -270,6 +270,7 @@ class Game:
                 self._socket = socket.create_connection(
                     ("127.0.0.1", self.config.port), timeout=min(remaining, 0.5)
                 )
+                self._socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 self._reader = self._socket
                 return
             except OSError:
@@ -334,6 +335,71 @@ class Game:
         if not isinstance(data, dict):
             raise GameError(f"Expected an object in data for {line!r}")
         return data
+
+    def ask_many(self, lines, *, timeout=None) -> list[dict]:
+        """Send one batch and collect its replies in order under a single deadline."""
+        if isinstance(lines, str):
+            raise ValueError("Expected a sequence of commands")
+        lines = list(lines)
+        if not lines:
+            return []
+        for line in lines:
+            if not isinstance(line, str) or not line.strip() or "\n" in line or "\r" in line:
+                raise ValueError("Expected one nonempty command per line")
+        self._check_process()
+        if self._reader is None:
+            raise GameGone("Control connection is closed")
+        wait = self.config.io_timeout if timeout is None else timeout
+        deadline = time.monotonic() + wait
+        replies = []
+        try:
+            self._send("\n".join(lines), wait)
+            # A read may contain several replies. Drain the whole batch before reporting
+            # any command error so the next ask() always gets its own reply.
+            while len(replies) < len(lines):
+                replies.extend(self._receive(deadline).splitlines())
+        except (TimeoutError, GameTimeout) as exc:
+            self._disconnect()
+            raise GameTimeout(f"No reply to {lines[len(replies)]!r}") from exc
+        except GameGone:
+            self._disconnect()
+            raise
+        except OSError as exc:
+            self._disconnect()
+            raise GameGone("Control connection lost") from exc
+        if len(replies) != len(lines):
+            self._disconnect()
+            raise GameError("Unexpected extra control replies")
+
+        results = []
+        for line, raw in zip(lines, replies):
+            try:
+                reply = json.loads(raw)
+            except ValueError as exc:
+                raise GameError(f"Invalid JSON reply to {line!r}") from exc
+            if not isinstance(reply, dict):
+                raise GameError(f"Expected an object in reply to {line!r}")
+            if not reply.get("ok"):
+                raise GameError(f"{line!r} failed: {reply.get('error', reply)}")
+            data = reply.get("data", {})
+            if not isinstance(data, dict):
+                raise GameError(f"Expected an object in data for {line!r}")
+            results.append(data)
+        return results
+
+    def step(self, n, *, timeout=None) -> dict:
+        """Enter a hold if running, then advance n frames. Return the final held frame and gate status."""
+        if type(n) is not int or not 0 <= n <= 100000:
+            raise ValueError("step must be an integer from 0 to 100000")
+        if timeout is None:
+            timeout = self.config.io_timeout + n * 0.25
+        return self.data(f"step {n}", timeout=timeout)
+
+    def free_run(self) -> dict:
+        return self.data("step off")
+
+    def step_status(self) -> dict:
+        return self.data("step")
 
     def enter_world(self, timeout=300):
         start = self._started or time.monotonic()
