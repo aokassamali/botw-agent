@@ -1,6 +1,6 @@
 # BotW agent: teach a model to play, then let a language model decide
 
-Status: approved 2026-12-27. M1 done; see Milestones.
+Status: approved 2026-12-27. M1 and M2 done; see Milestones.
 
 ## Goal
 
@@ -712,6 +712,23 @@ Renting the development box for M1 (same day), three boxes tried:
   tried so far have failed one of the two; a failed try costs 2 to 5 cents.
 - The port's licence is MIT for its own code (read 2026-12-27). It does not
   cover the code generated from the game or `third_party/`.
+
+Building the port from source for M2 (same day, on box C):
+
+- `botw/cloud/build_port.sh` does the whole build on a fresh box in 11
+  minutes: the port's pinned libraries 3 minutes, the runtime 20 seconds,
+  generating the game code from the dump 4 minutes, compiling it 3.5 minutes.
+  After a change to the runtime's source only the 20 seconds are repeated.
+- It needs the port's own package list and clang 21 (Ubuntu 24.04 ships clang
+  18 and no SDL3). Both are in the script.
+- Our build against the release build, Great Plateau, 10:00, clear, step 20,
+  two minutes each: release 228.3 frames a second, ours 228.9. A repeat pair
+  gave 212 and 226 against 229 and 235. No measurable difference.
+- Other renters on the same machine move the numbers a lot: one pair measured
+  while the host was busy gave 140 and 132. Compare builds back to back and
+  look at the load before trusting a frame rate.
+- A stopped box is not held for us: its card was rented to someone else within
+  25 minutes and the restart was queued, then went through a few minutes later.
 
 The control socket offers more than the docs list (full list saved in
 `~/savagewind-linux/cloud-results/control-commands.txt`):

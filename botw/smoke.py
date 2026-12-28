@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import os
+import shlex
 import tempfile
 import time
 from functools import partial
@@ -93,14 +94,25 @@ def stop_game(game, result):
 
 
 def run_checks(config, args):
-    result = dict(time_to_world=None, reads=0, failed_reads=0, avg_fps=0.0,
+    build = getattr(args, "build", "release")
+    result = dict(build=build, step=config.step, warp=config.warp, time=config.time,
+                  weather=config.weather, time_to_world=None, reads=0, failed_reads=0, avg_fps=0.0,
                   walk_distance=None, screenshot_ok=False, leftover_processes=False,
                   errors=[])
+    report(f"Build: {build}  Command: {shlex.join(config.app_command)}")
+    if not args.fake and not Path(config.app_command[0]).is_file():
+        result["errors"].append(f"Launcher not found: {config.app_command[0]}")
+        return result
+
     display, game = Compositor(config), Game(config)
     try:
         display.start()
         start_game(game, args.fake)
         result["time_to_world"] = round(game.time_to_world, 3)
+        warmup = getattr(args, "warmup", 0)
+        if warmup:
+            report(f"Warming up for {warmup:g} s")
+            time.sleep(warmup)
         sample(game, args.minutes * 60, result)
         distance = walk(game)
         result["walk_distance"] = round(distance, 3)
@@ -123,23 +135,73 @@ def run_checks(config, args):
     return result
 
 
-def main():
+def compare_baseline(result, path, tolerance):
+    try:
+        baseline = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        result["errors"].append(f"Cannot read baseline {path}: {exc}")
+        return
+
+    baseline_fps = baseline.get("avg_fps") if isinstance(baseline, dict) else None
+    if type(baseline_fps) not in (int, float) or not math.isfinite(baseline_fps) or baseline_fps <= 0:
+        result["errors"].append(f"Baseline {path} must have a positive avg_fps")
+        return
+
+    differences = []
+    for key in ("step", "warp", "time", "weather"):
+        if key not in baseline:
+            differences.append(f"missing {key}")
+        elif baseline[key] != result[key]:
+            differences.append(f"{key} (baseline {baseline[key]!r}, current {result[key]!r})")
+    if differences:
+        result["errors"].append("Baseline scene mismatch: " + ", ".join(differences))
+        return
+
+    current = result["avg_fps"]
+    change = (current - baseline_fps) / baseline_fps
+    report(f"Baseline {baseline_fps} fps, current {current} fps ({change:+.1%})")
+    minimum = baseline_fps * (1 - tolerance)
+    # A run exactly at the limit passes, even if the product rounded up slightly.
+    if current < minimum and not math.isclose(current, minimum):
+        result["errors"].append(
+            f"{current} fps is more than {tolerance * 100:g}% below baseline {baseline_fps} fps"
+        )
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build", choices=("release", "ours"), default="release")
     parser.add_argument("--minutes", type=float, default=2)
+    parser.add_argument("--warmup", type=float, metavar="SECONDS",
+                        help="Wait after world load before sampling (default 10, 0 with --fake)")
     parser.add_argument("--root", type=Path, default=os.getenv("BOTW_GAME_ROOT"))
     parser.add_argument("--save", type=Path, help="Base save directory (default <root>/save-test)")
     parser.add_argument("--warp")
+    parser.add_argument("--time", type=float, metavar="HOUR")
+    parser.add_argument("--weather", type=int)
     parser.add_argument("--step", type=int, default=20)
     parser.add_argument("--port", type=int)
     parser.add_argument("--cpus", help="CPU list for taskset, e.g. 0-3,6")
     parser.add_argument("--gpu", type=int)
     parser.add_argument("--shot", type=Path)
     parser.add_argument("--json", type=Path)
+    parser.add_argument("--baseline", type=Path, help="Compare FPS with a previous --json result")
+    parser.add_argument("--tolerance", type=float, default=0.10, metavar="FRACTION",
+                        help="Maximum fractional FPS drop from baseline (default 0.10)")
     parser.add_argument("--fake", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not math.isfinite(args.minutes) or args.minutes < 0 or args.step <= 0:
         parser.error("minutes must be nonnegative and step must be positive")
-    options = dict(warp=args.warp, step=args.step, cpus=args.cpus, gpu=args.gpu)
+    if args.warmup is None:
+        args.warmup = 0 if args.fake else 10
+    if not math.isfinite(args.warmup) or args.warmup < 0:
+        parser.error("--warmup must be finite and nonnegative")
+    if args.time is not None and not math.isfinite(args.time):
+        parser.error("--time must be finite")
+    if not 0 <= args.tolerance <= 1:
+        parser.error("--tolerance must be a fraction between 0 and 1")
+    options = dict(warp=args.warp, time=args.time, weather=args.weather, step=args.step,
+                   cpus=args.cpus, gpu=args.gpu)
     if args.fake:
         with tempfile.TemporaryDirectory() as tmp:
             config = fake_config(args.root or tmp, port=args.port, base_save_dir=args.save, **options)
@@ -148,8 +210,12 @@ def main():
         root = args.root or Path("/root/sw")
         config = GameConfig(root=root, port=args.port or 7801,
                             base_save_dir=args.save or root / "save-test", **options)
+        if args.build == "ours":
+            config.app_command = [str(config.root / "ours/AppRun"), "run"]
         result = run_checks(config, args)
 
+    if args.baseline and result["reads"]:
+        compare_baseline(result, args.baseline, args.tolerance)
     result["passed"] = not result["errors"]
     if args.json:
         try:
