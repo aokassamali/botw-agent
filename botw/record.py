@@ -2,7 +2,7 @@
 
 import json
 import re
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -48,6 +48,8 @@ class Recorder:
         self._tracker = EventTracker()
         self._progress = None
         self.frame = self.meta.get("start_frame")
+        self._episode = None
+        self._offset = 0
 
     def begin(self, snapshot: Snapshot):
         """Remember the starting point and already-reached milestones without counting a decision."""
@@ -60,7 +62,25 @@ class Recorder:
         for event in self._tracker.update(snapshot):
             _append(self._events, event)
 
-    def step(self, snapshot: Snapshot, action=None, *, skill=None, args=None, frames=None):
+    def begin_episode(self, snapshot: Snapshot, name: str):
+        """Join independent trials on a single skill clock, excluding setup and reloads.
+
+        Keep the source frame on each row. Never compare health or actors across trials.
+        """
+        self._episode = name
+        if self.frame is None:
+            self.begin(snapshot)
+            return
+        self._offset = self.frame - snapshot.link.game_frame
+        self._tracker.previous = None
+        baseline = replace(snapshot, link=replace(snapshot.link, game_frame=self.frame))
+        for event in self._tracker.update(baseline):
+            _append(self._events, event)
+
+    def step(self, snapshot: Snapshot, action=None, *, skill=None, args=None, frames=None, interacting=None):
+        source = snapshot.link.game_frame
+        if self._offset:
+            snapshot = replace(snapshot, link=replace(snapshot.link, game_frame=source + self._offset))
         link = snapshot.link
         if frames is None:
             frames = link.game_frame - self.frame if self.frame is not None else 0
@@ -77,6 +97,10 @@ class Recorder:
                    facing_a=link.facing_a, facing_b=link.facing_b, camera=None if link.loading else snapshot.camera,
                    enemy_distance=nearest, target=snapshot.target, action=action, skill=skill,
                    args=args or {}, events=events)
+        if self._episode is not None:
+            row.update(episode=self._episode, source_game_frame=source)
+        if interacting is not None:
+            row["interacting"] = interacting
         if snapshot.progress is not None and snapshot.progress != self._progress:
             self._progress = row["progress"] = snapshot.progress
         _append(self._steps, row)

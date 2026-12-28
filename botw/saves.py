@@ -26,6 +26,20 @@ EXIT_EVENTS = ("SDemo_D-6", "Demo318_0")
 EVENT_BUDGET = 36_000
 
 
+def in_cave(position):
+    """Approximate the interior by a corridor along the measured opening route."""
+    x, y, z = position
+    if z < 1817:  # the exit event starts here
+        return False
+    route = (START, STAND, TERMINAL, WALL, (EXIT[0], 250.2, EXIT[1]))
+    for a, b in zip(route, route[1:]):
+        dx, dy, dz = (end - start for start, end in zip(a, b))
+        t = min(1, max(0, ((x - a[0]) * dx + (z - a[2]) * dz) / (dx * dx + dz * dz)))
+        if math.hypot(x - a[0] - t * dx, z - a[2] - t * dz) <= 13 and abs(y - a[1] - t * dy) <= 8:
+            return True
+    return False
+
+
 def _launch(config, base, **launch_options):
     # Both the inherited environment and extra_env can override the scene on Continue.
     env = dict(config.extra_env)
@@ -262,6 +276,7 @@ def play_opening(game: Game, log=None):
 
 # Menus can advance VFR twice per present. Allow the full transition between button edges.
 MENU_FRAMES = 240
+PUSH_FRAMES = 60
 DEATH_EVENT = "Demo006_0"
 LOAD_EVENTS = ("Demo025_0", "Demo025_2")
 
@@ -269,6 +284,28 @@ LOAD_EVENTS = ("Demo025_0", "Demo025_2")
 def _menu_press(game, button):
     game.press(button, 4)
     _step(game, MENU_FRAMES)
+    return _state(game)["game_menu"]
+
+
+def _menu_push(game, direction):
+    game.stick("l", 0, direction, 4)
+    _step(game, PUSH_FRAMES)
+
+
+def _system_save_row(game):
+    """Reach System > Save from any remembered tab, row or cursor state."""
+    for _ in range(4):
+        if _menu_press(game, "plus"):
+            break
+        _step(game, 300 - MENU_FRAMES)
+        if _state(game)["event"]:
+            advance_event(game)
+    else:
+        return False
+    if not (_menu_press(game, "r") and _menu_press(game, "r")):
+        return False
+    for _ in range(6):
+        _menu_push(game, 1)
     return _state(game)["game_menu"]
 
 
@@ -319,13 +356,15 @@ def _wait_for_load(game, before, *, death=False, on_step=None):
 def reload(game: Game):
     """Load the newest slot through System > Load. Return held and ready for input."""
     for _ in range(2):
-        wait_ready(game)
+        _step(game, 0)
+        game.release()
+        _close_menu(game)
+        wait_ready(game, EVENT_BUDGET, dialogue=True)
         before = _xyz(game.pos())
-        if _menu_press(game, "plus") and _menu_press(game, "r"):
-            _step(game, MENU_FRAMES)
-            game.stick("l", 0, -1, 8)
-            _step(game, MENU_FRAMES)
-            if all(_menu_press(game, key) for key in ("a", "a", "up")):
+        if _system_save_row(game):
+            _menu_push(game, -1)
+            if _menu_press(game, "a") and _menu_press(game, "a"):
+                _menu_push(game, 1)
                 game.press("a", 4)
                 # Watch the first transition as well. Demo025_2 can start immediately.
                 if _wait_for_load(game, before):
@@ -438,12 +477,13 @@ def _request_save(game, timeout_frames):
 def _menu_save(game, timeout_frames):
     for _ in range(2):
         try:
-            if not _menu_press(game, "plus"):
-                reason = "Plus did not open the inventory"
+            if not _system_save_row(game):
+                reason = "Could not open System"
                 continue
-            if not all(_menu_press(game, key) for key in ("r", "a", "up")):
+            if not _menu_press(game, "a"):
                 reason = "menu closed before confirmation"
                 continue
+            _menu_push(game, 1)
             # Ignore the opening autosaves, including any that finished while opening the menu.
             before = _slots(game)
             _menu_press(game, "a")
@@ -470,7 +510,11 @@ def save_now(game: Game, timeout_frames=600, *, method="auto", details=None) -> 
         raise ValueError("timeout_frames must be a positive integer")
     if method not in ("auto", "request", "menu"):
         raise ValueError("method must be auto, request or menu")
-    ready = wait_ready(game)
+    if method == "request" or game.state().get("event") in LOAD_EVENTS:
+        ready = wait_ready(game)
+    else:
+        # Auto may need the menu as well. A conversation can outlast the normal load budget.
+        ready = wait_ready(game, EVENT_BUDGET, dialogue=True)
     if details is not None:
         start = game.step_status()["game_frame"] - ready.frames
     if method != "menu":
@@ -484,7 +528,7 @@ def save_now(game: Game, timeout_frames=600, *, method="auto", details=None) -> 
             if details is not None:
                 details["fallback"] = str(exc)
             method = "menu"
-            wait_ready(game)
+            wait_ready(game, EVENT_BUDGET, dialogue=True)
     if method == "menu":
         slot = _menu_save(game, timeout_frames)
     if details is not None:

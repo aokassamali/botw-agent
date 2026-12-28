@@ -13,7 +13,7 @@ from botw.vec_env import Action, VecEnv
 
 @pytest.mark.parametrize("bits,wall,air,mode", [
     (0x84, 0, 1, "glide"), (0x80, 4, 0, "glide"), (4, 0, 1, "swim"),
-    (0, 0, 1, "climb"), (0, 0, 0, "climb"), (0, 4, 1, "air"), (0, 4, 0, "ground"),
+    (0, 0, 1, "air"), (0, 0, 0, "air"), (0, 4, 1, "air"), (0, 4, 0, "ground"),
 ])
 def test_raw_flags_and_precedence(bits, wall, air, mode):
     flags = bytearray(16)
@@ -54,6 +54,19 @@ def test_dead_flags_do_not_indicate_a_climb():
     pos = dict(x=1, y=2, z=3, flags=flags.hex(), air=256)
     link = LinkState.from_replies(pos, dict(game_frame=10, life=0))
     assert link.dead and not link.moving and link.mode != "climb"
+
+
+@pytest.mark.parametrize("pattern,bits,expected", [
+    ("81000000", 0, "air"), ("01000000", 0, "air"), ("00010000", 0, "air"),
+    ("00020000", 0, "climb"), ("00020100", 0, "ground"), ("00020001", 0, "ground"),
+    ("00020000", 4, "swim"), ("00020000", 128, "glide"),
+])
+def test_climbing_requires_exact_flag_word(pattern, bits, expected):
+    raw = bytearray(16)
+    raw[1] = bits
+    raw[4:8] = bytes.fromhex(pattern)
+    link = LinkState.from_replies(dict(x=0, y=0, z=0, flags=raw.hex()), dict(game_frame=1, life=8))
+    assert link.mode == expected
 
 
 def test_velocity_with_missing_actor_and_across_restores():
@@ -176,7 +189,10 @@ def test_progress_reports_unknown_and_latches_position():
     away = Progress.read(game, p, position=(-2000, 200, 1800))
     assert away["Left the plateau"].value and away["Left the cave"].value
     assert Progress.read(game, away, position=START)["Left the plateau"].value
-    assert not Progress.read(game, position=(START[0], 249, START[2]))["Left the cave"].value
+    for pos in (START, (-952.79, 224.7, 1868.88), (-455.89, 180, 1990.18)):
+        assert Progress.read(game, position=pos)["Left the cave"].value
+    for pos in ((-1130, 237, 1914), (-1096, 235, 1879), (-1070, 241, 1845), (-1056, 247, 1828)):
+        assert not Progress.read(game, position=pos)["Left the cave"].value
 
 
 def test_event_transitions_enemy_identity_and_once_only_milestones():

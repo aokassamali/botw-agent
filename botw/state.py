@@ -4,7 +4,7 @@ import math
 from dataclasses import dataclass, field
 
 from .game import GameError, Ground, actor_kind
-from .saves import DEATH_EVENT, LOAD_EVENTS
+from .saves import DEATH_EVENT, LOAD_EVENTS, in_cave
 from .vec_env import Observer
 
 
@@ -50,7 +50,8 @@ def _mode(flags):
         return "glide"
     if flags[1] & 0x04:
         return "swim"
-    if not flags[4] & 0x04:
+    # Hit reactions also clear bit 2 of byte 4. Only this exact word indicates climbing.
+    if flags[4:8] == b"\x00\x02\x00\x00":
         return "climb"
     return "ground" if flags[5] & 0x02 else "air"
 
@@ -94,7 +95,7 @@ class LinkState:
         event = state.get("event", "")
         life = state.get("life", pos.get("life"))
         dead = _dead(life, event)
-        # Death clears the climbing bit too. Keep the default mode while dead.
+        # Keep the default mode while dead.
         mode = _mode(flags) if not dead and flags else "ground"
         forward = _unit(pos.get("facing_b"))  # Third rotation column, verified while walking.
         loading = state.get("loading", False) or event in LOAD_EVENTS
@@ -156,7 +157,7 @@ PLATEAU_BOUNDS = (-1600, -300, 1300, 2500)
 def _position_steps(position):
     x, y, z = position
     west, east, north, south = PLATEAU_BOUNDS
-    return {"cave": y > 249 and math.hypot(x - START[0], z - START[2]) <= 15,
+    return {"cave": not in_cave(position),
             "plateau": not (west <= x <= east and north <= z <= south)}
 
 

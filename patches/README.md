@@ -45,6 +45,14 @@ determine ground contact as in `botw/state.py`. The developer
 command `flag` reads up to 32 named boolean or signed integer game data
 flags and reports which names were found.
 
+`0009-pouch.patch` applies after 0008. The developer socket reads the
+inventory on the game thread under the native pouch lock. A free-running
+query borrows the next frame boundary and resumes automatically.
+
+| Command | Data |
+| --- | --- |
+| `pouch` | `items` in page order with category, zero-based slot, actor name, raw count or durability (`value`) and `equipped` |
+
 The port is https://github.com/Revivedx/SavageWindRecomp, copyright (c) 2026
 Revivedx and the Savage Wind Recomp contributors and (c) 2026 Peiikai, under
 the MIT licence in its `LICENSE` file. The patch and the lines of the port it

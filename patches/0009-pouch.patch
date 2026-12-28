@@ -1,0 +1,366 @@
+diff --git a/docs/CONTROL.md b/docs/CONTROL.md
+index 3a06d57..36a3963 100644
+--- a/docs/CONTROL.md
++++ b/docs/CONTROL.md
+@@ -83,6 +83,7 @@ Most of them rely on addresses found in game version 1.9.0 and are untested on o
+ | `ground <n> [spacing] [up] [down]` | Developer socket, while held. Return ground heights on an n by n grid around Link (`n` odd, 1–33). See "Surroundings" below |
+ | `save` | While running or held, queue one request for the game's own autosave. Returns `available` immediately. See "Saving" below |
+ | `autosave [on\|off]` | Show or change the game's autosave switch in memory while running or held. See "Saving" below |
++| `pouch` | Developer socket, held or running. List Link's carried items. See "Link and game data" below |
+ | `flag <name> ...` | Read 1 to 32 live game data flags by name, while running or held. See "Link and game data" below |
+ | `time [freeze \| unfreeze \| set <0-24> \| <0-24>]` | Show the hour of the day. `set <hour>` or just `<hour>` sets it and keeps the clock running or frozen as it was. `freeze` holds the current hour, `unfreeze` continues from it at the normal speed. It writes both `WM_Time` buffers and lifts the early game 11:00 clock cap, without touching the paraglider quest flag. `SAVAGEWIND_TEST_TIME` still holds its configured hour |
+ | `bloodmoon` | The game's own blood moon (runtime/blood_moon.c, Cheats > Blood moon now): the request waits until play resumes (console and menus closed, no loading screen or cutscene), then the game plays its cutscene and brings back the monsters and materials. An error outside the open world |
+@@ -118,6 +119,12 @@ To use `goto` with a line from an issue, run it in developer mode: `swctl goto "
+ 
+ ### Link and game data
+ 
++`pouch` returns `items` in inventory page order. Each entry has a `category` (`weapons`, `bows`
++including arrows, `shields`, `armor`, `materials`, `food`, `key_items`), zero-based `slot` within that
++category, actor `name`, raw signed `value` (stack count or durability in hundredths for gear)
++and boolean `equipped`. Empty slots are skipped. A running game resumes automatically after
++the game thread reads the list under the pouch lock at the next frame boundary.
++
+ When Link's actor is readable, `pos` also returns raw fields for version 1.9.0. `flags` is 16 bytes
+ at +0xcec as 32 hex digits in memory order, `air` is the u32 at +0x17f0 and `dash` the byte at +0xc40.
+ `facing_a` and `facing_b` are the first and third rotation columns projected onto the horizontal plane
+diff --git a/runtime/control.c b/runtime/control.c
+index 3ed806c..7b458e1 100644
+--- a/runtime/control.c
++++ b/runtime/control.c
+@@ -789,6 +789,23 @@ static void coordinates(ControlReply *r, const float pos[3]) {
+ }
+ 
+ static void surroundings_reply(ControlReply *r, const SurroundingsQuery *q, const Surroundings *out) {
++    if (q->pouch) {
++        static const char *const names[] = {"weapons", "bows", "shields", "armor", "materials", "food", "key_items"};
++        field(r, "items");
++        text(&r->data, "[");
++        for (int i = 0; i < out->count; i++) {
++            const PouchEntry *e = &out->items[i];
++            if (i) text(&r->data, ",");
++            text(&r->data, "{\"category\":"); string(&r->data, names[e->category]);
++            control_field_int(r, "slot", e->slot);
++            control_field_str(r, "name", e->name);
++            control_field_int(r, "value", e->value);
++            control_field_bool(r, "equipped", e->equipped);
++            text(&r->data, "}");
++        }
++        text(&r->data, "]");
++        return;
++    }
+     coordinates(r, out->pos);
+     if (q->n) {
+         control_field_int(r, "n", q->n);
+@@ -828,6 +845,13 @@ void control_surroundings(int argc, char **argv, ControlReply *r) {
+     if (!r->request) { control_fail(r, "%s: socket only", argv[0]); return; }
+     SurroundingsQuery args;
+     const char *error = control_parse_surroundings(argc, argv, &args);
++    if (args.pouch && !step.held) {
++        if (error) { control_fail(r, "%s", error); return; }
++        // Defer like step 0. The queue must finish this present before waiting on the game thread.
++        char *park[] = {"step", "0"};
++        control_step(2, park, r);
++        return;
++    }
+     pthread_mutex_lock(&queue_lock);
+     if (!step.held || !gate.parked) error = "send step 0 first";
+     else if (exit_queued || g_rt_unwind) error = "interrupted by exit";
+@@ -906,6 +930,7 @@ void control_frame(uint64_t frame) {
+ void control_queue_run(bool timeout) {
+     Request *batch = NULL;
+     if (step.request) {
++        bool pouch = !strcmp(step.request->argv[0], "pouch");
+         ControlReply r = {0};
+         pthread_mutex_lock(&queue_lock);
+         if (exit_queued || !gate_on || g_rt_unwind) {
+@@ -913,7 +938,7 @@ void control_queue_run(bool timeout) {
+             release_gate();
+         } else if (!timeout && gate.parked) {
+             step.held = true;
+-            step_reply(&r, step.frames);
++            if (!pouch) step_reply(&r, step.frames);
+         } else if (timeout && !gate.parked && plat_now_ns() >= gate.deadline) {
+             control_fail(&r, "step: timed out waiting for the game thread");
+             release_gate();
+@@ -923,6 +948,12 @@ void control_queue_run(bool timeout) {
+             return;  // superseded wake
+         }
+         pthread_mutex_unlock(&queue_lock);
++        if (pouch && !r.failed) {
++            // A free-running pouch query borrows one frame boundary, then resumes before the next command.
++            r.request = step.request;
++            control_surroundings(step.request->argc, step.request->argv, &r);
++            step_off();
++        }
+         batch = step.request->next;
+         finish(step.request, &r);
+         step.request = NULL;
+diff --git a/runtime/control.h b/runtime/control.h
+index 6d61790..a9ab261 100644
+--- a/runtime/control.h
++++ b/runtime/control.h
+@@ -59,7 +59,7 @@ void control_queue_run(bool timeout);  // NVN queue thread, outside a present
+ void control_interrupt(void);  // wake both sides of a step for reboot or shutdown
+ void control_step_gate(void);  // the main thread, at the start of rt_vfr_update
+ void control_step(int argc, char **argv, ControlReply *r);  // the socket's step command (registered with the developer commands)
+-void control_surroundings(int argc, char **argv, ControlReply *r);  // nearby and ground, only at a hold
++void control_surroundings(int argc, char **argv, ControlReply *r);  // nearby, ground and pouch at the game thread gate
+ bool control_link_fields(ControlReply *r, uint64_t info);  // optional actor fields for pos
+ void control_flag(int argc, char **argv, ControlReply *r);
+ // The game's own autosave, dispatched on the game thread (achievements_autosave.c).
+diff --git a/runtime/control_game.c b/runtime/control_game.c
+index fb3beb1..dd98249 100644
+--- a/runtime/control_game.c
++++ b/runtime/control_game.c
+@@ -561,6 +561,7 @@ void control_game_init(void) {
+         {"ground", "<n> [spacing] [up] [down]", "Sample ground heights around Link while held (socket only)", control_surroundings, 0},
+         {"save", "", "Ask the game for an autosave on its next tick in play", cmd_save, 0},
+         {"autosave", "[on|off]", "Show or change the game's autosave switch in memory", cmd_autosave, 0},
++        {"pouch", "", "List carried items in inventory order (socket only)", control_surroundings, 0},
+         {"flag", "<name> ...", "Read up to 32 live game data flags by name", control_flag, 0},
+         {"time", "[freeze | unfreeze | set <0-24> | <0-24>]", "Show or change the hour of the day", cmd_time, 0},
+         {"shot", "<file>", "Save a screenshot as PNG", cmd_shot, 0},
+diff --git a/runtime/control_surroundings.c b/runtime/control_surroundings.c
+index bdc5a01..9e61f04 100644
+--- a/runtime/control_surroundings.c
++++ b/runtime/control_surroundings.c
+@@ -27,7 +27,10 @@ static bool number(const char *s, double min, double max, double *out) {
+ 
+ const char *control_parse_surroundings(int argc, char **argv, SurroundingsQuery *q) {
+     *q = (SurroundingsQuery){.limit = 64, .spacing = 1, .up = 20, .down = 40};
+-    if (!strcmp(argv[0], "nearby")) {
++    if (!strcmp(argv[0], "pouch")) {
++        q->pouch = true;
++        if (argc != 1) return "Usage: pouch";
++    } else if (!strcmp(argv[0], "nearby")) {
+         if (argc < 2 || argc > 3 || !number(argv[1], 0, 1000, &q->radius) || !q->radius ||
+             (argc == 3 && !positive_int(argv[2], NEARBY_MAX, &q->limit)))
+             return "Usage: nearby <radius> [max]";
+@@ -208,7 +211,68 @@ static const char *ground(const SurroundingsQuery *q, Surroundings *out) {
+     return NULL;
+ }
+ 
++// Like equip_set and quick_drop_action: page getters need the native recursive lock.
++// The game thread owns its core here. Keep the original guest registers intact.
++static uint64_t pouch_call(Cpu *cpu, uint64_t entry, uint64_t obj, int page, int slot) {
++    Cpu scratch = *cpu;
++    scratch.sp -= 0x100;
++    scratch.x[0] = obj;
++    scratch.x[1] = page;
++    scratch.x[2] = slot;
++    scratch.x[3] = 0;
++    guest_call(&scratch, entry);
++    return scratch.x[0];
++}
++
++static const char *pouch_pages(Cpu *cpu, uint64_t mgr, Surroundings *out) {
++    // Weapons, bows/arrows, shields, armor (head/body/legs), materials, food, key items.
++    static const unsigned category[] = {0, 1, 1, 2, 3, 3, 3, 4, 5, 6};
++    unsigned slots[7] = {0}, pages;
++    out->count = 0;
++    if (!control_mem_peek(mgr + 0x44498, &pages, 4) || pages > 50) return "Invalid pouch page count";
++    for (unsigned page = 0; page < pages; page++) {
++        unsigned n = (unsigned)pouch_call(cpu, g_site.pouch_page_count, mgr, page, 0);
++        if (n > 20) return "Invalid pouch page size";
++        for (unsigned i = 0; i < n; i++) {
++            if (control_query_cancelled()) return "pouch cancelled";
++            uint64_t item = pouch_call(cpu, g_site.pouch_page_item, mgr, page, i);
++            if (!item) continue;
++            uint8_t present, equipped;
++            if (!control_mem_peek(item + 0x25, &present, 1)) return "Unreadable pouch item";
++            if (!present) continue;
++            if (out->count == POUCH_MAX) return "Too many pouch entries";
++            PouchEntry *e = &out->items[out->count++];
++            uint64_t name;
++            uint32_t type;
++            if (!control_mem_peek(item + 0x18, &type, 4) || type >= sizeof category / sizeof *category ||
++                !control_mem_peek(item + 0x20, &e->value, 4) || !control_mem_peek(item + 0x24, &equipped, 1) ||
++                !control_mem_peek(item + 0x30, &name, 8) || !name ||
++                !control_mem_peek(name, e->name, sizeof e->name) || !*e->name || !memchr(e->name, 0, sizeof e->name))
++                return "Invalid pouch entry";
++            e->category = category[type];
++            e->slot = slots[e->category]++;
++            e->equipped = equipped != 0;
++        }
++    }
++    return NULL;
++}
++
++static const char *read_pouch(Surroundings *out) {
++    Cpu *cpu = kernel_current_cpu();
++    uint64_t slot, mgr;
++    if (!cpu || !g_site.replace_pouch_manager_slot || !g_site.pouch_lock || !g_site.pouch_unlock ||
++        !g_site.pouch_page_count || !g_site.pouch_page_item) return "Pouch sites unavailable";
++    if (!control_mem_peek(g_site.replace_pouch_manager_slot, &slot, 8) || !slot ||
++        !control_mem_peek(slot, &mgr, 8) || mgr < GUEST_LO || mgr > GUEST_HI - 0x45000)
++        return "No pouch manager";
++    pouch_call(cpu, g_site.pouch_lock, mgr + 0x28, 0, 0);
++    const char *error = pouch_pages(cpu, mgr, out);
++    pouch_call(cpu, g_site.pouch_unlock, mgr + 0x28, 0, 0);
++    return error;
++}
++
+ const char *control_read_surroundings(const SurroundingsQuery *q, Surroundings *out) {
++    if (q->pouch) return read_pouch(out);
+     uint64_t info, link;
+     if (!g_site.player_info || !control_mem_peek(g_site.player_info, &info, sizeof info) || !info)
+         return "No world loaded";
+diff --git a/runtime/control_surroundings.h b/runtime/control_surroundings.h
+index eb8d3f3..deeb838 100644
+--- a/runtime/control_surroundings.h
++++ b/runtime/control_surroundings.h
+@@ -3,8 +3,9 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
+-enum { NEARBY_MAX = 256, GROUND_MAX = 33 };
++enum { NEARBY_MAX = 256, GROUND_MAX = 33, POUCH_MAX = 420 };
+ typedef struct {
++    bool pouch;
+     double radius;
+     int limit;
+     int n;  // zero for nearby
+@@ -20,10 +21,18 @@ typedef struct {
+     bool enemy;
+ } NearbyActor;
+ 
++typedef struct {
++    char name[97];
++    unsigned category, slot;
++    int32_t value;
++    bool equipped;
++} PouchEntry;
++
+ typedef struct {
+     float pos[3];
+     int count, total;
+     NearbyActor actors[NEARBY_MAX];
++    PouchEntry items[POUCH_MAX];
+     float heights[GROUND_MAX * GROUND_MAX];  // NaN for a miss
+     uint64_t micros;
+ } Surroundings;
+diff --git a/tools/test_control.c b/tools/test_control.c
+index 96629c1..2fecfef 100644
+--- a/tools/test_control.c
++++ b/tools/test_control.c
+@@ -105,6 +105,7 @@ void control_game_init(void) {
+         {"secret", "<x> <y> <z>", "developer only", cmd_secret, 0},
+         {"step", "", "socket only", control_step, 0},
+         {"nearby", "", "socket only", control_surroundings, 0},
++        {"pouch", "", "socket only", control_surroundings, 0},
+         {"ground", "", "socket only", control_surroundings, 0},
+         {"sneaky", "", "developer only, no flags written", cmd_secret},
+     };
+@@ -128,7 +129,7 @@ static void expect(const char *line, bool failed, const char *text) {
+ 
+ // ---- synthetic guest memory. A list head with no name, Link and two actors in far-to-near order.
+ GameSites g_site;
+-static unsigned char world[0x5000], stack[0x1000];
++static unsigned char world[0x47000], stack[0x1000];
+ static Cpu cpu;
+ static int ray_calls, code_reads;
+ static bool stall, interrupt;
+@@ -167,7 +168,20 @@ bool control_mem_peek(uint64_t addr, void *buf, size_t n) {
+     return true;
+ }
+ Cpu *kernel_current_cpu(void) { return &cpu; }
++static bool pouch_locked;
++static int pouch_size;
+ void guest_call(Cpu *c, uint64_t addr) {
++    if (addr >= 1 && addr <= 4) {
++        if (!have_core || c == &cpu) abort();
++        if (addr <= 2) {
++            if (pouch_locked != (addr == 2) || c->x[0] != GUEST_LO + 0x1028) abort();
++            pouch_locked = addr == 1;
++        } else {
++            if (!pouch_locked || c->x[0] != GUEST_LO + 0x1000) abort();
++            c->x[0] = addr == 3 ? (uint64_t)pouch_size : GUEST_LO + 0x2000 + c->x[1] * 0x200 + c->x[2] * 0x100;
++        }
++        return;
++    }
+     const int order[] = {RAY_INIT, RAY_LAYER, RAY_LAYER, RAY_LAYER, RAY_LAYER, RAY_ENDPOINTS, RAY_CAST, RAY_DESTROY};
+     const int layers[] = {8, 9, 10, 2};
+     int ray = ray_calls / 8, k = ray_calls++ % 8;
+@@ -425,6 +439,56 @@ static void test_link_state(void) {
+     have_core = false;
+ }
+ 
++static void test_pouch(void) {
++    held_reply("pouch arg", "Usage: pouch");
++    held_reply("pouch", "sites unavailable");
++    g_site.replace_pouch_manager_slot = GUEST_LO;
++    g_site.pouch_lock = 1; g_site.pouch_unlock = 2;
++    g_site.pouch_page_count = 3; g_site.pouch_page_item = 4;
++    held_reply("pouch", "No pouch manager");
++    put64(0, GUEST_LO + 0x100);
++    put64(0x100, GUEST_LO + 0x1000);
++    put64(0x45498, 2);
++    held_reply("pouch", "\"items\":[]");
++    pouch_size = 2;
++    for (unsigned i = 0; i < 3; i++) {
++        int off = 0x2000 + i * 0x100;
++        put64(off + 0x18, i == 0 ? 0 : 7);
++        put64(off + 0x20, 3 + i);
++        world[off + 0x24] = !i;
++        world[off + 0x25] = 1;
++        put64(off + 0x30, GUEST_LO + off + 0x40);
++        strcpy((char *)world + off + 0x40, i ? "Item_Test" : "Weapon_Test");
++    }
++    held_reply("pouch", "\"category\":\"weapons\",\"slot\":0,\"name\":\"Weapon_Test\",\"value\":3,\"equipped\":true");
++    send_line("pouch");
++    send_line("step");
++    run_batch();
++    reply_has("\"category\":\"materials\",\"slot\":1,\"name\":\"Item_Test\",\"value\":5,\"equipped\":false");
++    reply_has("\"held\":false");
++    CHECK(!game_frame && !pouch_locked);
++    put64(0x2018, 1); put64(0x2118, 2); put64(0x2218, 3);
++    held_reply("pouch", "\"category\":\"bows\",\"slot\":1");
++    held_reply("pouch", "\"category\":\"shields\",\"slot\":0");
++    put64(0x2018, 4); put64(0x2118, 5); put64(0x2218, 6);
++    held_reply("pouch", "\"category\":\"armor\",\"slot\":2");
++    put64(0x2018, 8); put64(0x2118, 9);
++    held_reply("pouch", "\"category\":\"food\",\"slot\":0");
++    held_reply("pouch", "\"category\":\"key_items\",\"slot\":0");
++    put64(0x2018, 10);
++    held_reply("pouch", "Invalid pouch entry");
++    CHECK(!pouch_locked);
++    put64(0x2018, 0);
++    pouch_size = 21;
++    held_reply("pouch", "Invalid pouch page size");
++    CHECK(!pouch_locked);
++    pouch_size = 1;
++    put64(0x2030, 0);
++    held_reply("pouch", "Invalid pouch entry");
++    CHECK(!pouch_locked);
++    memset(world, 0, sizeof world);
++}
++
+ static void test_surroundings(void) {
+     send_line("ground 1");
+     send_line("nearby 20");
+@@ -611,7 +675,7 @@ int main(int argc, char **argv) {
+     {
+         const char *names[16];
+         int n = control_console_names("", names, 16);
+-        CHECK(n == (dev ? 14 : 8));   // help, ping, exit and 11 test commands, or only the player safe ones
++        CHECK(n == (dev ? 15 : 8));   // help, ping, exit and 12 test commands, or only the player safe ones
+         n = control_console_names("e", names, 16);
+         CHECK(n >= 1 && !strcmp(names[0], "echo"));
+         n = control_console_names("sec", names, 16);
+@@ -619,7 +683,7 @@ int main(int argc, char **argv) {
+         n = control_console_names("zzz", names, 16);
+         CHECK(n == 0);
+         n = control_console_names("", names, 2);
+-        CHECK(n == (dev ? 14 : 8));   // the count is the full count; only `max` pointers are written
++        CHECK(n == (dev ? 15 : 8));   // the count is the full count; only `max` pointers are written
+     }
+ 
+     // ---- the console's queue: lines run in control_frame(), results come back in order
+@@ -659,6 +723,7 @@ int main(int argc, char **argv) {
+         test_game_frames();
+         test_step_interrupts();
+         test_link_state();
++        test_pouch();
+         test_surroundings();
+     }
+     printf("%s: %d checks, %d failed\n", dev ? "dev" : companion ? "companion" : "player", checks, failures);

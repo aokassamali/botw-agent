@@ -117,7 +117,7 @@ def test_opening_and_save_with_skipped_presents(tmp_path, miss_once):
             with patch.object(game, "press", wraps=game.press) as press:
                 slot = save_now(game, timeout_frames=120, method="menu")
             sequence = [call.args[0] for call in press.call_args_list]
-            assert sequence == ["plus", "r", "a", "up", "a", "b", "b"] * (2 if miss_once else 1)
+            assert sequence == ["plus", "r", "r", "a", "a", "b", "b"] * (2 if miss_once else 1)
         assert slot == game.save_dir / "save_0/2"
         for i in (0, 1, 2):
             assert (slot.parent / str(i) / "game_data.sav").is_file()
@@ -229,7 +229,8 @@ def test_cancel_does_not_write_and_wait_ready_times_out_in_menu(tmp_path):
         wait_ready(game)
         assert game.step_status()["held"]
         before = saves._slots(game)
-        for button in ("plus", "r", "a", "a"):
+        assert saves._system_save_row(game)
+        for button in ("a", "a"):
             game.press(button)
             game.step(240)
         assert game.state()["game_menu"]
@@ -426,10 +427,10 @@ def test_menu_reload_retries_and_returns_ready(tmp_path, miss):
         assert commands.count("press plus 4") == 1 + miss
         assert ("press b 4" in commands) == miss
         inputs = [c for c in commands if c.startswith(("press ", "stick "))]
-        assert inputs[-7:] == ["press plus 4", "press r 4", "stick l 0 -1 8", "press a 4",
-                               "press a 4", "press up 4", "press a 4"]
-        start = commands.index("press r 4")
-        assert commands[start + 1:commands.index("stick l 0 -1 8")].count("step 240") == 2
+        expected = (["press plus 4", "press r 4", "press r 4"] + ["stick l 0 1 4"] * 6 +
+                    ["stick l 0 -1 4", "press a 4", "press a 4", "stick l 0 1 4", "press a 4"])
+        assert inputs[-len(expected):] == expected
+        assert commands.count("step 60") >= 8
         assert xyz(game) == saved and game.step_status()["held"]
         assert not game.state()["event"] and not game.state()["game_menu"]
         assert not game.data("input")["a"] and not game.data("input")["l.held"]
@@ -446,14 +447,11 @@ def test_load_menu_requires_stick_and_confirmation(tmp_path, mistake):
         game.stick("l", 0, 1, 8)
         game.step(8)
         before = xyz(game)
-        saves._menu_press(game, "plus")
-        saves._menu_press(game, "r")
-        game.step(240)
+        assert saves._system_save_row(game)
         if mistake == "dpad":
             saves._menu_press(game, "down")
         else:
-            game.stick("l", 0, -1, 8)
-            game.step(240)
+            saves._menu_push(game, -1)
         for key in (("a", "a", "up", "a") if mistake == "dpad" else ("a", "a", "a")):
             saves._menu_press(game, key)
         game.step(1800)
@@ -587,9 +585,11 @@ def test_menu_drops_early_presses(tmp_path, delay, written):
     with running(cave(tmp_path)) as game:
         wait_ready(game)
         before = saves._slots(game)
-        for key in ("plus", "r", "a", "up", "a"):
-            game.press(key, 4)
-            game.step(delay)
+        assert saves._system_save_row(game)
+        game.press("a", 4)
+        game.step(delay)
+        saves._menu_push(game, 1)
+        saves._menu_press(game, "a")
         assert (saves._slots(game) != before) is written
         saves._close_menu(game)
         assert not game.state()["game_menu"]
@@ -641,7 +641,7 @@ def test_save_failure_retries_once_and_closes(tmp_path, failure):
         with patch.object(game, "press", wraps=game.press) as press:
             with pytest.raises(GameError, match="Save failed after two attempts"):
                 save_now(game, timeout_frames=90, method="menu")
-        assert sum(call.args[0] == "plus" for call in press.call_args_list) == 2
+        assert sum(call.args[0] == "plus" for call in press.call_args_list) == (8 if failure == "menu" else 2)
         assert not game.state()["game_menu"]
         assert saves._slots(game) == before
 
@@ -812,3 +812,38 @@ def test_saves_smoke_reports_menu_fallback(tmp_path, monkeypatch, capsys):
     assert f"by menu in {metrics['save']['frames']} game frames" in output
     assert "two requests" in output and output.count("load events Demo025_0") == 5
     assert metrics["matches"] == 5
+
+
+@pytest.mark.parametrize("tab,active,row", [("log", "0", "5"), ("inventory", "1", "0"), ("system", "1", "3")])
+def test_system_menu_resets_tab_and_cursor_after_banner(tmp_path, tab, active, row):
+    env = dict(BOTW_FAKE_MENU_TAB=tab, BOTW_FAKE_CURSOR_ACTIVE=active,
+               BOTW_FAKE_SYSTEM_ROW=row, BOTW_FAKE_BANNER="2")
+    with Game(fake_config(tmp_path, extra_env=env)) as game:
+        game.step(0)
+        game.data("give Item_Fruit_A 3")
+        saved = xyz(game)
+        assert save_now(game, method="menu").is_dir()
+        for _ in range(2):
+            game.stick("l", 0, 1, 10)
+            game.step(10)
+            assert xyz(game) != saved
+            reload(game)
+            assert xyz(game) == saved
+            assert not game.state()["game_menu"]
+
+
+@pytest.mark.parametrize("operation", ["save", "reload"])
+def test_system_menu_advances_interrupted_dialogue(tmp_path, operation):
+    env = dict(BOTW_FAKE_DIALOGUE_AFTER_FRAMES="8", BOTW_FAKE_NO_SAVE_COMMAND="1")
+    with Game(fake_config(tmp_path, extra_env=env)) as game:
+        game.step(0)
+        start = xyz(game)
+        game.stick("l", 0, 1, 8)
+        game.step(8)
+        assert game.state()["event"] == "Demo318_0"
+        if operation == "save":
+            assert save_now(game).name == "2"
+        else:
+            reload(game)
+            assert xyz(game) == start
+        assert not game.state()["event"] and not game.state()["game_menu"]

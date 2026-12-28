@@ -17,7 +17,8 @@ def _activity(row, recent_damage):
     game seconds. All climbing counts, even hanging still. Travel requires the moving
     flag or nonzero measured velocity. Remaining time is idle.
     """
-    if any(row.get(field) for field in ("event", "menu", "movie", "loading")):
+    # A skill knows which ticks advanced a dialogue, including the tap that ended it.
+    if row.get("interacting", any(row.get(field) for field in ("event", "menu", "movie", "loading"))):
         return "interact"
     enemy = row.get("enemy_distance")
     if row.get("skill") == "fight" or (recent_damage and enemy is not None and enemy <= 15):
@@ -61,9 +62,13 @@ def compute(run, cell_size=CELL_SIZE) -> dict:
     previous = origin
     events = iter(run["events"])
     event = next(events, None)
+    episode = None
     records = meta.get("progress") or {}
     collectibles = records.get("collectibles", {})
     for row in rows:
+        if episode != row.get("episode"):
+            episode = row.get("episode")
+            last_damage = -math.inf
         frame = row["game_frame"]
         elapsed = frame - previous
         if elapsed < 0 or elapsed != row.get("frames", elapsed):

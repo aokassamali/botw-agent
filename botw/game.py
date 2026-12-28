@@ -34,6 +34,9 @@ _KINDS = {
 }
 
 
+POUCH_CATEGORIES = ("weapons", "bows", "shields", "armor", "materials", "food", "key_items")
+
+
 def actor_kind(name: str) -> str:
     prefix, sep, _ = name.partition("_")
     return _KINDS.get(prefix, "other") if sep else "other"
@@ -283,8 +286,11 @@ class ReadyWait:
     frames: int
 
 
-def wait_ready(game, frames=3000, *, initial_quiet=30) -> ReadyWait:
-    """Hold and wait for initial_quiet playable frames, or 30 after seeing an event. Leave held."""
+def wait_ready(game, frames=3000, *, initial_quiet=30, dialogue=False) -> ReadyWait:
+    """Hold until initial_quiet playable frames, or 30 after an event.
+
+    With dialogue enabled, tap A through conversations while waiting to use a menu.
+    """
     if type(frames) is not int or frames <= 0:
         raise ValueError("frames must be a positive integer")
     if type(initial_quiet) is not int or initial_quiet <= 0:
@@ -302,6 +308,8 @@ def wait_ready(game, frames=3000, *, initial_quiet=30) -> ReadyWait:
         event = state["event"]
         if event and (not events or events[-1] != event):
             events.append(event)
+        if dialogue and event and event not in ("Demo006_0", "Demo025_0", "Demo025_2") and elapsed % 12 == 0:
+            game.press("a", 3)
         if event or state["movie"] or state["game_menu"] or state.get("loading") or state.get("title"):
             quiet = 0
         elif elapsed:
@@ -682,6 +690,10 @@ class Game:
 
     def camera(self):
         return self.data("camera")
+
+    def pouch(self):
+        """Inventory in game order. Each item has a category, slot, name, raw value and equipped flag."""
+        return self.data("pouch")
 
     def read(self):
         state = self.state()

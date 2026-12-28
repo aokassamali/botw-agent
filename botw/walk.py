@@ -70,10 +70,10 @@ def settle(game) -> dict:
     return pos
 
 
-def steer_toward(game, x, z, *, frames=None, reverse=False):
+def steer_toward(game, x, z, *, frames=None, reverse=False, strength=1.0):
     """Set the stick on a world bearing from the current position and camera."""
     pos, view = _view(game)
-    game.stick("l", *_axes((pos["x"], pos["z"]), view, x, z, -1 if reverse else 1), frames)
+    game.stick("l", *_axes((pos["x"], pos["z"]), view, x, z, -strength if reverse else strength), frames)
 
 
 def push_toward(game, x, z, frames, *, reverse=False) -> dict:

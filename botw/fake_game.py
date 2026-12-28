@@ -12,7 +12,8 @@ import time
 import zlib
 from pathlib import Path
 
-from .game import GameConfig
+from .fake_skills import APPLE, Practice
+from .game import GameConfig, POUCH_CATEGORIES
 
 
 BUTTONS = "a b x y lstick rstick l r zl zr plus minus left up right down".split()
@@ -105,6 +106,12 @@ class _Story:
         self.facing = (0, 1)
         self.previous = set()
         self.menu = ""
+        self.tab = os.getenv("BOTW_FAKE_MENU_TAB", "inventory")
+        self.active = os.getenv("BOTW_FAKE_CURSOR_ACTIVE", "0") == "1"
+        self.row = int(os.getenv("BOTW_FAKE_SYSTEM_ROW", "5"))
+        self.banner = int(os.getenv("BOTW_FAKE_BANNER", "0"))
+        self.category = "key_items"
+        self.heal = 0
         self.cooldown = self.writing = self.sequence = 0
         self.loading = 0
         self.load_record = None
@@ -121,7 +128,7 @@ class _Story:
             # A synthetic warped scene can start without any files on disk.
             self.sequence = record["fake_sequence"] if record else 0
             self.practice_start = dict(fake_sequence=self.sequence, position=[game.x, game.y, game.z],
-                                       hour=game.hour, phase=self.phase)
+                                       hour=game.hour, phase=self.phase, **game.practice.save())
         elif record:
             self._restore(record)
         else:
@@ -146,6 +153,7 @@ class _Story:
         g.x, g.y, g.z = record["position"]
         g.hour, self.phase = record["hour"], record["phase"]
         g.yaw = g.pitch = 0
+        g.practice.restore(record)
         g.life = g.max_life
         g.facing, g.jump_start = (0, 1), None
         g.autosave = True  # Loading restores the option, even if switched off in memory.
@@ -185,7 +193,7 @@ class _Story:
             g.save_writes += 1
             return
         self.sequence += 1
-        record = dict(fake_sequence=self.sequence, position=[g.x, g.y, g.z], hour=g.hour, phase=self.phase)
+        record = dict(fake_sequence=self.sequence, position=[g.x, g.y, g.z], hour=g.hour, phase=self.phase, **g.practice.save())
         data.write_text(json.dumps(record), encoding="utf-8")
         g.save_writes += 1
         for filename in ("caption.sav", "caption.jpg"):
@@ -236,6 +244,7 @@ class _Story:
             if g.autosave:
                 self._write()
         elif event == "Obj_DRStone_A_01":
+            g.practice.give("Item_Conductor")
             self.phase = "terminal"
             g.yaw = 35
         elif event == "Demo701_0":
@@ -254,36 +263,65 @@ class _Story:
         if self.cooldown:
             self.cooldown -= 1
             return
-        _, y, end = self.game.sticks.get("l", (0, 0, 0))
-        if "plus" in pressed and not self.menu and not self.fail("menu"):
-            self.menu = "inventory"
-        elif "r" in pressed and self.menu == "inventory":
-            self.menu = "system"
-        elif self.menu == "system" and frame <= end and y < -0.5:
-            self.menu = "load"
-        elif "a" in pressed and self.menu == "load":
-            self.menu = "slots"
-        elif "a" in pressed and self.menu == "slots":
+        g = self.game
+        tabs = ("log", "inventory", "system")
+        _, y, end = g.sticks.get("l", (0, 0, 0))
+        x, _, right_end = g.sticks.get("r", (0, 0, 0))
+        vertical = (1 if y < 0 else -1) if frame <= end and abs(y) > 0.5 else 0
+        horizontal = (1 if x > 0 else -1) if frame <= right_end and abs(x) > 0.5 else 0
+        if "plus" in pressed and not self.menu:
+            if self.fail("menu") or self.banner > 0:
+                self.banner -= 1
+                return
+            self.menu = self.tab
+        elif self.menu in tabs and ("l" in pressed or "r" in pressed):
+            delta = 1 if "r" in pressed else -1
+            self.tab = self.menu = tabs[max(0, min(2, tabs.index(self.tab) + delta))]
+        elif self.menu == "inventory" and horizontal:
+            pages = [c for c in POUCH_CATEGORIES if g.practice.page(c)]
+            if pages:
+                index = pages.index(self.category) if self.category in pages else 0
+                self.category = pages[max(0, min(len(pages)-1, index + horizontal))]
+        elif self.menu in tabs and not self.active and (vertical or "a" in pressed):
+            self.active = True
+        elif self.menu == "system" and vertical:
+            self.row = max(0, min(5, self.row + vertical))
+        elif self.menu == "system" and "a" in pressed:
+            self.menu = ("cancel", "slots", "options", "controls", "dlc", "title")[self.row]
+        elif self.menu == "slots" and "a" in pressed:
             self.menu = "load_cancel"
-        elif "up" in pressed and self.menu == "load_cancel":
-            self.menu = "load_confirm"
+        elif self.menu in ("cancel", "load_cancel") and vertical == -1:
+            self.menu = self.menu.replace("cancel", "confirm")
         elif "a" in pressed and self.menu == "load_confirm":
             self._load()
         elif "a" in pressed and self.menu == "load_cancel":
             self.menu = "slots"
-        elif "a" in pressed and self.menu == "system":
-            self.menu = "cancel"
-        elif "up" in pressed and self.menu == "cancel":
-            self.menu = "confirm"
         elif "a" in pressed and self.menu == "confirm":
             self.menu = "saving"
             if not self.fail("save"):
                 self.writing = 24
-        elif ("a" in pressed and self.menu == "cancel") or "b" in pressed:
-            self.menu = "" if self.menu in ("inventory", "system") else "system"
+        elif self.menu == "inventory" and "a" in pressed and g.practice.page(self.category):
+            self.menu = "item"
+        elif self.menu == "item" and "a" in pressed:
+            items = g.practice.page(self.category)
+            if items and (items[0]["name"] == APPLE or self.category == "food"):
+                items[0]["value"] -= 1
+                if not items[0]["value"]:
+                    g.practice.items.remove(items[0])
+                    for item in items[1:]:
+                        item["slot"] -= 1
+                self.heal += 2
+            self.menu = "inventory"
+        elif "b" in pressed or ("a" in pressed and self.menu == "cancel"):
+            if self.menu in tabs:
+                self.menu = ""
+                g.life = min(g.max_life, g.life + self.heal)
+                self.heal = 0
+            else:
+                self.menu = self.tab
         else:
             return
-        self.cooldown = 200
+        self.cooldown = 48 if vertical or horizontal else 200
 
     def height(self, x, z):
         if self.phase == "outside":
@@ -448,6 +486,7 @@ class FakeGame:
         self.sticks = {}
         self.settings = {"vsync": "on", "fps": "60"}
         self._restoring = False
+        self.practice = Practice(self)
         self.story = _Story(self, broken, miss_once) if self.save_dir else None
         self.load_event_delay = 0
         if self.story and self.story.event == "Demo025_0" and load_event_delay > 0:
@@ -532,6 +571,7 @@ class FakeGame:
 
     def _advance(self, count, now):
         start = self.x, self.z
+        old_y = self.y
         playing = False
         if count and now >= self._world_at:
             if self.next_life is not None:
@@ -565,10 +605,21 @@ class FakeGame:
             sideways = distance
             if self.corridor and self._stick_origin[1] < 10:
                 sideways = max(0, distance - (10 - self._stick_origin[1]) / dz) if dz > 0 else 0
-            self.x = min(self._stick_origin[0] + dx * sideways, WALL_X - 0.01)
+            self.x = self._stick_origin[0] + dx * sideways
+            if not self.practice.scene:
+                self.x = min(self.x, WALL_X - 0.01)
             self.z = self._stick_origin[1] + dz * distance
-            self.y = _height(self.x, self.z)
+            self.y = self._height(self.x, self.z)
+            if self.practice.scene == "pond":
+                self.y = 0  # Link floats at the surface. Rays still return the bottom.
         if playing:
+            if self.practice.scene and not scripted:
+                # A push can turn Link even when an NPC stops the movement.
+                dx, dz = self.x - start[0], self.z - start[1]
+                length = math.hypot(dx, dz)
+                if length:
+                    self.facing = dx / length, dz / length
+                self.practice.play(old_y)
             previous_play = self.play_frames
             self.play_frames += count
             if self.story and self.autosave and previous_play < self.autosave_after_frames <= self.play_frames:
@@ -587,7 +638,7 @@ class FakeGame:
             stick_end = self.sticks.get("l", (0, 0, 0))[2]
             self.moving = distance > 0 and stick_end >= self.game_frame
             self.sprinting = self.moving and self.buttons.get("b", 0) >= self.game_frame
-            if distance and stick_end > previous:
+            if distance and stick_end > previous and not self.practice.scene:
                 self.facing = dx / distance, dz / distance
         self.sticks = {k: s for k, s in self.sticks.items() if s[2] > self.game_frame}
         self.buttons = {k: end for k, end in self.buttons.items() if end > self.game_frame}
@@ -638,6 +689,9 @@ class FakeGame:
             raise ValueError("No world loaded")
         return dict(x=round(self.x, 3), y=round(self.y, 3), z=round(self.z, 3))
 
+    def _height(self, x, z):
+        return self.practice.height(x, z) if self.practice.scene else _height(x, z)
+
     def _nearby(self, args):
         centre = self._centre()
         try:
@@ -653,7 +707,8 @@ class FakeGame:
         if self.in_story:
             entries = ((name, x, y, z, None) for name, (x, y, z) in self.story.actors())
         else:
-            entries = ((name, x, _height(x, z), z, life) for name, x, z, life in ACTORS)
+            actors_here = self.practice.actors() if self.practice.scene else ACTORS
+            entries = ((name, x, self._height(x, z), z, life) for name, x, z, life in actors_here)
         for actor_id, (name, x, y, z, life) in enumerate(entries, 1):
             if self.no_enemy and name.startswith("Enemy_"):
                 continue
@@ -687,7 +742,7 @@ class FakeGame:
             z = self.z + (j - n // 2) * spacing
             for i in range(n):
                 x = self.x + (i - n // 2) * spacing
-                h = self.story.height(x, z) if self.in_story else _height(x, z)
+                h = self.story.height(x, z) if self.in_story else self._height(x, z)
                 heights.append(round(h + self.ground_offset, 3) if self.y - down <= h <= self.y + up else None)
         micros = (time.perf_counter_ns() - start) // 1000
         return dict(centre, n=n, spacing=spacing, up=up, down=down, heights=heights, micros=micros)
@@ -700,7 +755,9 @@ class FakeGame:
         flags = bytearray(16)
         if dead:
             flags[5] = 1
-        elif not self.in_story and self.z < -20:
+        elif self.practice.scene == "pond" and self.practice.height(self.x, self.z) < 0:
+            flags[1] = 4
+        elif not self.in_story and not self.practice.scene and self.z < -20:
             flags[1] = 4
         elif jumping and "x" in self.buttons and self.game_frame - self.jump_start >= 5:
             flags[1] = 0x80
@@ -712,6 +769,7 @@ class FakeGame:
                 flags[5] = 6 if self.moving else 2
         # Reproduce the stale raw value even when walking after Game Over.
         air = 256 if dead or self.continued else int(jumping or bool(climbing) or bool(flags[1]))
+        flags[8] = int(self.practice.active_rune)
         dx, dz = self.facing
         return dict(flags=flags.hex(), air=air, dash=2 if self.sprinting and flags[5] & 4 else 0,
                     facing_a=[dz, -dx], facing_b=[dx, dz], life=self.life, max_life=self.max_life)
@@ -723,6 +781,9 @@ class FakeGame:
             raise ValueError("Expected 1 to 32 flag names")
         values = {s.flag: False for s in PLATEAU_STEPS if s.flag}
         values["IsGet_Obj_DRStone_Get"] = bool(self.story and self.story.phase not in ("opening", "stand"))
+        for flag in self.practice.runes:
+            if flag:
+                values[flag] = True
         values["MaxHartValue"] = self.max_life
         values["AutoSaveOnOff"] = self.autosave
         ready = time.monotonic() >= self._world_at and not (self.story and self.story.loading)
@@ -739,6 +800,13 @@ class FakeGame:
             return {"version": "fake", "os": "Linux", "arch": "x86-64"}
         if name == "step":
             return self._step(args)
+        if name == "pouch":
+            if args:
+                raise ValueError("Usage: pouch")
+            return dict(items=self.practice.items)
+        if name == "give":
+            self.practice.give(args[0], int(args[1]) if len(args) > 1 else 1)
+            return self._queued(name)
         if name == "life":
             value, = args
             self.next_life = _integer(value, 120)
@@ -824,13 +892,19 @@ class FakeGame:
         elif name == "press":
             frames = int(args[1]) if len(args) > 1 else 3
             self.buttons[args[0]] = self.game_frame + frames
+            if args[0] == "l" and not (self.story and self.story.menu):
+                self.practice.active_rune = not self.practice.active_rune
             if args[0] == "a" and not self.never_world and self._world_at == math.inf:
                 self._world_at = time.monotonic() + self.load_time
             return self._queued(name, button=args[0], frames=frames)
         elif name == "hold":
+            if args[0] == "right":
+                self.practice.quick = next((w["slot"] for w in self.practice.page("weapons") if w["equipped"]), 0)
             self.buttons[args[0]] = math.inf
             return self._queued(name, button=args[0])
         elif name == "release":
+            if "right" in self.buttons and args and args[0] == "right":
+                self.practice.select()
             if not args or args[0] == "all":
                 self.sticks.clear()
                 self.buttons.clear()
@@ -842,6 +916,8 @@ class FakeGame:
             frames = int(duration[0]) if duration else 0
             end = self.game_frame + frames if duration else math.inf
             x, y = float(x), float(y)
+            if side == "r" and frames == 6 and x and not (self.story and self.story.menu):
+                self.practice.switch(1 if x > 0 else -1)
             if not duration and x == y == 0:
                 self.sticks.pop(side, None)
             else:
@@ -853,7 +929,12 @@ class FakeGame:
         elif name == "look":
             if args == ("status",):
                 return dict(state="idle", mode="stick", yaw=self.yaw, pitch=self.pitch)
-            self.yaw, self.pitch = map(float, args)
+            if args == ("stop",):
+                return dict(state="idle")
+            if args[0] != "keep":
+                self.yaw = float(args[0])
+            if args[1] != "keep":
+                self.pitch = float(args[1])
             if "l" in self.sticks:
                 self._stick_origin = self.x, self.z
                 self._stepped_frames = self._free_frames = 0

@@ -1,6 +1,6 @@
 # BotW agent: teach a model to play, then let a language model decide
 
-Status: approved 2026-12-27. M1 to M7 done; see Milestones.
+Status: approved 2026-12-27. M1 to M8 done (M8: waypoints 7 of 10, fights 5 of 5, twice in a row; the seventh waypoint is not dependable); see Milestones.
 
 ## Goal
 
@@ -973,6 +973,103 @@ State, recording and measures for M7 (2026-12-28, on box C). One more patch:
   long event (`Demo318_0`, "Follow the Sheikah Slate", up to 3,400 frames).
   The pool entry `plateau-open` is a save made just after it, and is the
   better starting point for practice and checks.
+
+Scripted skills for M8 (2026-12-28, on box C). One more patch:
+`0009-pouch.patch`. The live check passed on the third fix round, which Asad
+allowed after the stop at two: `SKILLS PASS` twice in a row on the original
+ten waypoints (7 of 10, fights 5 of 5, extras 4 of 4).
+
+- `botw/skills/`: one interface for scripted skills now and learned ones
+  later (`base.py`; the learned policy is a marked gap for M11), nine scripted
+  skills (`scripted.py`: `go_to`, `fight`, `interact`, `equip`, `eat`,
+  `use_rune`, `look_around`, `dialogue`, `wait`), a route planner on ground
+  heights (`planner.py`) and the evaluation (`eval.py`).
+- `pouch` (patch 0009) lists what Link carries, by category and slot, with
+  counts or durability and what is in hand. Menus need it because the game
+  skips empty categories.
+- Menus, measured: the pause menu opens on the tab used last; L and R do not
+  wrap, so `R, R` always reaches System and `L, L, R` always reaches
+  Inventory. A list's cursor can be inactive, and then the first press only
+  wakes it. Lists do not wrap, so six pushes up always reach the top. The M6
+  reload relied on a fresh menu and broke as soon as Link carried something;
+  it now uses these rules (7.0 seconds, five of five exact).
+- Fighting: walk to within 2.4 units, half stick toward the enemy, Y every 8
+  frames. Against a lone red Bokoblin with the woodcutter's axe: 15 wins in
+  15 across three runs, 10 to 19 game seconds each, at most one heart lost.
+- Picking up is A within one unit (the first weapon goes into Link's hand);
+  the weapon switch is D-pad right held plus the right stick; eating is three
+  A presses on the item; an apple gives half a heart. Runes use the same
+  wheel on D-pad up (checked on the finished save); using one on a target is
+  not checked yet, because the new game has no runes.
+- Walking to a point: a search over a 33 by 33 grid of ground heights every
+  second, with a second, coarser grid (128 units each way) to pick the
+  direction. Drops over 6 units are refused (79 recorded falls of 4 to 10
+  units cost no life), walls are climbed when stamina allows, and a low scan
+  finds ground under a roof.
+- Two starting saves in the box's pool: `plateau-open` (after the Sheikah
+  Slate event, by the Old Man, nothing carried) and `fight-start` (axe in
+  hand, 36 units from a lone Bokoblin). They were made by hand; a script that
+  makes them is still to do.
+- Results on the ten waypoints before the third round, three full runs: 5, 6
+  and 5 of 10 (the mark is 7).
+- The third round began by recording every planning call with its ground
+  grids (`--trace <file>` on the evaluation does this now). What the traces
+  showed, and the rule that fixed each:
+  - Tower site, "no route": Link bumped a one-cell object 4.7 units high that
+    a scan centred elsewhere does not see, the game made him climb it, and on
+    top every way down broke the 4-unit drop limit. Now the limit is 6, a
+    stranded Link may step off a drop of up to 9, and thin objects seen once
+    are remembered for the journey.
+  - Oman Au shrine, "no route" and one drowning: the pond beside it looks
+    like a 3-unit step down, and Link walked back in two cells along each
+    time he climbed out. Water is level, so one swim now gives the surface
+    height, and every connected cell whose bottom is more than 0.4 below it
+    is treated as water.
+  - Enemies: Link walked within 3 units of Bokoblins on three routes and lost
+    1 to 1.5 hearts each time. `go_to` now keeps 18 units from enemies (it
+    can be switched off) and sprints while one is within 30.
+  - A wall he could not finish held him until the time limit. After 120
+    frames without gaining a unit he lets go (B, checked on the game), the
+    wall is blocked for a while and he goes round.
+  - The evaluation ended when Link died during a reset. It now continues
+    after the death, and restarts the game if that fails too.
+- Results after the third round, two full runs, identical: 7 of 10, every
+  one reached at full life. Reached: axe log, meadow, east path, tower site,
+  cave exit, Oman Au shrine, Ja Baij shrine. Fights 5 of 5, extras 4 of 4
+  (pick up and equip the axe, talk to the Old Man, eat an apple, look
+  around).
+- Six of the seven are dependable (reached in all three runs of the day).
+  Ja Baij is not: reached twice in 221 of 250 seconds, past the three fixed
+  Guardians at (-500, 1995), (-446, 2030) and (-457, 1950) without being
+  hit, and in a third run killed outright from full life 63 units short. So
+  the mark is met with nothing to spare, and a run can score 6. Guardians
+  need cover from their line of sight, which these rules do not have.
+- The three still failing all fail on cold:
+  - Keh Namut shrine and the Korok rock are inside the plateau's cold region.
+    Cold air takes half a heart every 200 game frames; an icy pond takes half
+    a heart every 8 to 16 frames. Without warm clothes or food the right
+    answer is to turn back ("hazard", alive), which Keh Namut does; at the
+    Korok rock Link still dies.
+  - Owa Daim shrine is in warm country, but the straight line to it clips
+    the cold hill at about (-950, 2050). Measured by standing Link at grid
+    points: on that hill everything from x = -950 west is cold and everything
+    from x = -900 east is warm, so the warm way is about 40 units east of the
+    line. Link cannot tell which side is warm before he is hurt, and goes
+    round the wrong side.
+- What cold needs is a sense, not more rules: the player sees snow and a
+  thermometer, and Link's state has neither. Two ways to add one: find the
+  game's temperature value (a first memory search did not narrow down), or
+  have the ground rays report the surface type, so snow shows on the grid.
+  Either also belongs in the M7 state for the learned players.
+- A second waypoint set, `temperate`, swaps the two cold waypoints for two
+  ordinary ones (both reached). One run after the third round: 8 of 10, the
+  run in which Ja Baij failed. Which set the project keeps is Asad's
+  decision.
+- Water still cannot be seen before the first swim: the ground rays hit the
+  bottom of ponds. The level rule costs one dip per pond, which is harmless
+  in ordinary water and costs life in icy water. One known weakness: a pond
+  with an outflow lower than its surface would mark the ground downstream as
+  water too.
 
 The control socket offers more than the docs list (full list saved in
 `~/savagewind-linux/cloud-results/control-commands.txt`):

@@ -54,7 +54,11 @@ def _map(run, m, *, overview=False):
     if start:
         path.append(("M", start))
     move = not path
+    episode = None
     for row in run["steps"]:
+        if episode is not None and episode != row.get("episode"):
+            move = True
+        episode = row.get("episode")
         if row.get("loading"):
             move = True
         else:
