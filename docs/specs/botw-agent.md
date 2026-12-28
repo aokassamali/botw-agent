@@ -1,6 +1,6 @@
 # BotW agent: teach a model to play, then let a language model decide
 
-Status: approved 2026-12-27. M1 to M3 done; see Milestones.
+Status: approved 2026-12-27. M1 to M4 done; see Milestones.
 
 ## Goal
 
@@ -109,11 +109,10 @@ Three layers, each replaceable:
   - The nearest things: enemies, items, people and objects, each with its
     kind, position and life.
   - The target of the current skill.
-- **Not all of that is readable today.** The control socket gives position,
-  stamina and camera, and memory search can find life. It does not list
-  nearby things or ground heights. Adding those is M4, and it is the biggest
-  open risk in the design. Fallback: give the model a small picture, which
-  keeps the graphics card cost.
+- **Nearby things and ground heights are readable since M4** (`nearby` and
+  `ground`, our second patch to the port; see the appendix). The small-picture
+  fallback was not needed. Still to be read out: Link's speed and facing, and
+  whether he is on the ground, climbing, swimming or gliding (M7).
 
 ### Episodes, and what happens when things go wrong
 
@@ -351,15 +350,16 @@ A `step <n>` command: advance exactly n frames, then hold.
 
 ### M4. Read what is around Link
 
-Two commands: `nearby <radius>` (kind, position and life of things around
-Link) and `ground <size>` (heights on a grid around him).
+Two commands: `nearby <radius> [max]` (name, kind, position and life of things
+around Link) and `ground <n> [spacing] [up] [down]` (heights on an n by n grid
+around him). Both answer only while the game is held by `step`.
 
 - Live check: `python -m botw.smoke --build ours --check surroundings`: next
   to a known enemy camp `nearby` lists at least one enemy; after Link walks
   to three sampled grid points his own height matches `ground` within 0.5
   units.
 - If this cannot be done, switch the model's input to a small picture and
-  rewrite the cost section.
+  rewrite the cost section. (It could be done; see the appendix.)
 
 ### M5. New game, saves and the save pool
 
@@ -759,6 +759,52 @@ Making the game wait for M3 (2026-12-28, on box C). Our change to the port is
   for 35 frames. The step check keeps its runs under 105 frames.
 - In free running the frame counter and the game's own frame can be one apart
   in either direction. Only stepped play is exact.
+
+Reading what is around Link for M4 (2026-12-28, on box C). Our change to the
+port is `patches/0002-surroundings.patch`, applied after 0001.
+
+- `nearby <radius> [max]` walks the game's list of live actors, starting from
+  Link, and returns name, id, position, distance and, for enemies, life,
+  nearest first. Python adds a kind from the name (enemy, animal, npc, weapon,
+  armor, item, object, other). At the plateau warp point 55 actors are within
+  150 units; the three enemies are two red Bokoblins (life 13) and a silver
+  one (life 720) on a platform about 110 units away.
+- Life is read at one fixed place in an enemy's record. It shows the known
+  full-health figures (13, 720, 300 for a Stone Talus). It has not yet been
+  watched going down under damage; the first fight (M8 or M9) must confirm it.
+- `ground <n> [spacing] [up] [down]` casts n by n vertical rays around Link
+  with the game's own collision query and returns the height of the first
+  ground hit under each, or nothing where there is none. Because it asks the
+  game's collision world, it sees built structures as well as terrain: at the
+  enemy platform it answers 256.98 where the enemies stand at 256.8, while the
+  terrain height files alone say about 225.
+- The ray functions were found for game version 1.9.0 through the text
+  "raycast" that the game passes to its lock. The patch holds their five
+  addresses and a checksum of each, and refuses to cast if the game's code
+  does not match. No other game version is supported.
+- Both commands run on the game's main thread while it is stopped at its frame
+  boundary (the same place M3 stops it), because the physics library keeps
+  per-thread state. They answer only at a hold.
+- Check result: under Link the grid says 250.183 and he stands at 250.184;
+  after walking to three grid points 9 units away the differences were +0.010,
+  -0.006 and +0.022 units (limit 0.5). The run was the same twice.
+- Reading does not change the game: 160 stepped frames with `nearby` and a 17
+  by 17 `ground` after every step gave the same trace, byte for byte, as the
+  run without them. The M3 step check and the smoke check still pass.
+- Cost: about 12 microseconds a ray. `ground 9 1` (81 rays) takes 0.9
+  milliseconds and 1.0 as a round trip; `ground 17 2` (289 rays) 3.5 to 3.7;
+  the largest, 33 by 33, 11.8. `nearby 150` takes 1.1 milliseconds. An action
+  (`step 4` and reads) takes about 24 milliseconds, so a 9 by 9 grid and
+  `nearby` on every action cost under a tenth of the speed.
+- The stick is relative to the camera. `botw/walk.py` measures the mapping by
+  pushing the stick and watching where Link goes, then steers to a point;
+  later milestones can reuse `walk_to`.
+- Not covered yet: water. The collision rays use the ground layers only, and
+  rivers and lakes are kept in separate water height files in the dump
+  (`Terrain/A/MainField/*.water.extm.sstera`), not in the collision world.
+  The terrain height files can be decoded too (layout checked against the
+  game: 250.182 against Link's 250.184), which gives heights without a running
+  game if that is ever wanted. Shrine interiors have not been tried.
 
 The control socket offers more than the docs list (full list saved in
 `~/savagewind-linux/cloud-results/control-commands.txt`):

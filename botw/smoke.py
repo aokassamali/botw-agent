@@ -1,4 +1,4 @@
-"""Check one game at a time. Run with python -m botw.smoke [--check step] [--fake]."""
+"""Check one game at a time. Run with python -m botw.smoke [--check step|surroundings] [--fake]."""
 
 import argparse
 import json
@@ -7,6 +7,7 @@ import os
 import shlex
 import tempfile
 import time
+from collections import Counter
 from contextlib import contextmanager, suppress
 from functools import partial
 from itertools import pairwise
@@ -14,6 +15,7 @@ from pathlib import Path
 
 from .fake_game import fake_config
 from .game import Compositor, Game, GameConfig, GameError, GameGone, GameTimeout, group_alive
+from .walk import ARRIVAL, calibrate, walk_to
 
 
 report = partial(print, flush=True)
@@ -294,6 +296,164 @@ def _compare_samples(metrics, errors):
         raise GameError("Need at least 2 samples with k >= 15 at distinct frames")
 
 
+def _check_nearby(data):
+    actors = data["actors"]
+    if data["count"] != len(actors) or len(actors) > min(data["total"], 64):
+        raise GameError("Inconsistent nearby actor counts")
+    centre = [data[k] for k in ("x", "y", "z")]
+    previous = 0
+    for actor in actors:
+        dist = actor["dist"]
+        actual = math.dist(centre, [actor[k] for k in ("x", "y", "z")])
+        if not abs(dist - actual) <= 0.05:
+            raise GameError(f"Bad distance for {actor['name']}: {dist} vs {actual:.3f}")
+        # Both positions were rounded to three decimals, so allow 0.001 per axis.
+        if not previous <= dist <= 150 or actual > 150.002:
+            raise GameError(f"Actors out of order or outside radius 150 at {actor['name']} ({dist})")
+        previous = dist
+    kinds = Counter(a["kind"] for a in actors)
+    report(f"Nearby returned {len(actors)} of {data['total']} actors within 150 units")
+    for kind, count in sorted(kinds.items()):
+        report(f"  {kind}  {count}")
+    enemies = [a for a in actors if a["kind"] == "enemy"]
+    for a in enemies:
+        report(f"  {a['name']} #{a['id']}  life {a.get('life')}  distance {a['dist']:.3f}")
+    if not any(a.get("life", 0) > 0 for a in enemies):
+        raise GameError("No live enemy within 150 units in the nearby reply")
+
+
+def _gentle_line(grid, start, end):
+    """Follow the nearest rays, checking both sides of a diagonal step for holes or ledges."""
+    i, j = start
+    dx, dz = end[0] - i, end[1] - j
+    steps = max(abs(dx), abs(dz))
+    old = grid.heights[j][i]
+    if old is None:
+        return False
+    for k in range(1, steps + 1):
+        col = start[0] + round(k * dx / steps)
+        row = start[1] + round(k * dz / steps)
+        new = grid.heights[row][col]
+        if new is None or abs(new - old) >= grid.spacing * 0.5:
+            return False
+        if i != col and j != row:
+            for side in (grid.heights[j][col], grid.heights[row][i]):
+                if side is None or max(abs(side - old), abs(side - new)) >= grid.spacing * 0.5:
+                    return False
+        i, j, old = col, row, new
+    return True
+
+
+def _targets(grid, pos):
+    if not grid.contains(pos["x"], pos["z"]):
+        return
+    mid = grid.n // 2
+    here = (mid + round((pos["x"] - grid.x) / grid.spacing),
+            mid + round((pos["z"] - grid.z) / grid.spacing))
+    for j in range(1, grid.n - 1):
+        for i in range(1, grid.n - 1):
+            if not 6 <= math.hypot(i - mid, j - mid) * grid.spacing <= 14:
+                continue
+            if not _gentle_line(grid, (mid, mid), (i, j)) or not _gentle_line(grid, here, (i, j)):
+                continue
+            # Leave room for stopping error and for all four rays used by height_at.
+            height = grid.heights[j][i]
+            if all(h is not None and abs(h - height) < grid.spacing * 0.5
+                   for row in grid.heights[j - 1:j + 2] for h in row[i - 1:i + 2]):
+                yield grid.point(i, j)
+
+
+def _choose_target(grid, pos, origin, attempts, reached):
+    def bearing(p):
+        return math.atan2(p[1] - origin[1], p[0] - origin[0])
+
+    def separation(p, others):
+        return min((abs(math.remainder(bearing(p) - bearing(q), math.tau)) for q in others),
+                   default=math.pi)
+
+    def score(p):
+        # Prefer well-separated successes and try a new direction after a blocked walk.
+        return (separation(p, reached) >= math.pi / 3, separation(p, attempts),
+                -abs(math.dist(p, (grid.x, grid.z)) - 9))
+
+    choices = (p for p in _targets(grid, pos)
+               if math.dist(p, (pos["x"], pos["z"])) >= 3 and
+               all(math.dist(p, q) >= grid.spacing for q in attempts))
+    return max(choices, key=score, default=None)
+
+
+def _walk_grid(game, grid, metrics):
+    origin = grid.x, grid.z
+    attempts = metrics["attempts"] = []
+    comparisons = metrics["comparisons"] = []
+    reached = []
+    steering = calibrate(game)
+    report(f"Stick calibration  rotation {math.degrees(steering.rotation):.1f} degrees  "
+           f"handedness {steering.handedness:+d}")
+    while len(attempts) < 8 and len(reached) < 3:
+        pos = game.pos()
+        target = _choose_target(grid, pos, origin, attempts, reached)
+        if target is None:
+            grid = game.ground(17, 2)
+            target = _choose_target(grid, pos, origin, attempts, reached)
+            if target is None:
+                break
+        attempts.append(target)
+        pos = walk_to(game, *target, steering)
+        if pos is None:
+            report(f"Abandoned target ({target[0]:.3f}, {target[1]:.3f}) after no progress or timeout")
+            continue
+        x, y, z = pos["x"], pos["y"], pos["z"]
+        if math.dist((x, z), target) > ARRIVAL:
+            raise GameError("Walker stopped too far from the target")
+        fresh = not grid.contains(x, z)
+        if fresh:
+            grid = game.ground(17, 2)
+            predicted = grid.heights[grid.n // 2][grid.n // 2]
+        else:
+            predicted = grid.height_at(x, z)
+        if predicted is None:
+            raise GameError(f"No ground height at arrival ({x:.3f}, {z:.3f})")
+        difference = y - predicted
+        comparisons.append(dict(target=target, x=x, y=y, z=z, height=predicted, difference=difference,
+                                fresh=fresh))
+        report(f"Target ({target[0]:.3f}, {target[1]:.3f})  stood ({x:.3f}, {z:.3f})  "
+               f"y {y:.3f}  grid {predicted:.3f}  difference {difference:+.3f}")
+        if not abs(difference) <= 0.5:
+            raise GameError("Ground height at arrival differs by more than 0.5")
+        reached.append(target)
+    if len(reached) < 3:
+        raise GameError(f"Reached only {len(reached)} of 3 targets in {len(attempts)} tries")
+
+
+def _check_surroundings(game, metrics):
+    held = game.step(0)
+    if not held["held"] or not held["parked"]:
+        raise GameError(f"step 0 did not park both threads ({held})")
+    metrics["held_frame"] = held["frame"]
+    data = metrics["nearby"] = game.nearby(150)
+    _check_nearby(data)
+    grid = game.ground(17, 2)
+    centre = metrics["centre_height"] = grid.heights[grid.n // 2][grid.n // 2]
+    y = metrics["centre_y"] = game.pos()["y"]
+    report(f"Ground centre {centre}  Link y {y:.3f}")
+    if centre is None or not abs(centre - y) <= 0.5:
+        raise GameError("Ground centre missing or more than 0.5 from Link's y")
+    _walk_grid(game, grid, metrics)
+
+    calls = 20
+    start = time.perf_counter_ns()
+    for _ in range(calls):
+        game.nearby(150)
+    middle = time.perf_counter_ns()
+    cast = sum(game.ground(17, 2).micros for _ in range(calls))
+    end = time.perf_counter_ns()
+    nearby, ground = (middle - start) / calls / 1000, (end - middle) / calls / 1000
+    metrics["timing"] = dict(calls=calls, nearby_us=nearby, ground_us=ground, cast_us=cast / calls)
+    report(f"Average of {calls} round trips each  nearby 150 {nearby:.1f} us  ground 17 2 {ground:.1f} us  "
+           f"casting {cast / calls:.1f} us")
+
+
 def check_shot(game, path):
     shot = game.screenshot(path)
     size = shot.stat().st_size
@@ -337,7 +497,8 @@ def run_checks(config, args):
                   weather=config.weather, time_to_world=None, reads=0, failed_reads=0, avg_fps=0.0,
                   walk_distance=None, screenshot_ok=False, leftover_processes=False,
                   errors=[])
-    check_step = getattr(args, "check", "smoke") == "step"
+    check = getattr(args, "check", "smoke")
+    check_step = check == "step"
     if check_step:
         metrics = result["step"] = dict(fixed_step=config.step, speed_tolerance=args.speed_tolerance,
                                         cut_tolerance=args.cut_tolerance, unparked_frames=[], launches=[])
@@ -354,15 +515,19 @@ def run_checks(config, args):
                 _check_hold(game, metrics)
                 _check_cuts(game, metrics, result["errors"])
                 metrics["shot_frame"] = _stepped_reference(game, metrics)
+            elif check == "surroundings":
+                result["surroundings"] = {}
+                _check_surroundings(game, result["surroundings"])
             else:
                 sample(game, args.minutes * 60, result)
                 distance = walk(game)
                 result["walk_distance"] = round(distance, 3)
                 if not math.isfinite(distance) or distance < 2:
                     result["errors"].append("walk check requires at least 2 units")
-            result["screenshot_ok"] = check_shot(game, args.shot or config.scratch_dir / "smoke.png")
-            if not result["screenshot_ok"]:
-                result["errors"].append("empty screenshot")
+            if check != "surroundings" or getattr(args, "shot", None):
+                result["screenshot_ok"] = check_shot(game, args.shot or config.scratch_dir / "smoke.png")
+                if not result["screenshot_ok"]:
+                    result["errors"].append("empty screenshot")
             if check_step:
                 status = game.step_status()
                 if not status["held"] or status["frame"] != metrics["shot_frame"]:
@@ -418,7 +583,7 @@ def compare_baseline(result, path, tolerance):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", choices=("smoke", "step"), default="smoke")
+    parser.add_argument("--check", choices=("smoke", "step", "surroundings"), default="smoke")
     parser.add_argument("--build", choices=("release", "ours"), default="release")
     parser.add_argument("--minutes", type=float, default=2)
     parser.add_argument("--warmup", type=float, metavar="SECONDS",
@@ -486,6 +651,10 @@ def main(argv=None):
     leftover = "yes" if result["leftover_processes"] else "no"
     if args.check == "step":
         report(f"Summary: launches {len(result['step']['launches'])}, leftover processes {leftover}")
+    elif args.check == "surroundings":
+        metrics = result.get("surroundings", {})
+        report(f"Compared {len(metrics.get('comparisons', []))} targets in {len(metrics.get('attempts', []))} "
+               f"tries, time to world {world}, leftover processes {leftover}")
     else:
         report(f"Summary: {result['avg_fps']} fps average, {result['reads']} reads, "
                f"{result['failed_reads']} failed reads, walk {walk_value}, "

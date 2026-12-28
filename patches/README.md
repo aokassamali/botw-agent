@@ -9,6 +9,11 @@ The code changes are confined to the port's own runtime and its control test,
 with the command reference in the port's `docs/CONTROL.md`.
 No game files, generated code or third-party dependencies are included.
 
+`0002-surroundings.patch` applies after 0001 on the same tag. At a `step 0`
+hold the game's main thread can list actors around Link with `nearby` and
+sample a grid of ground heights with `ground` without advancing a frame.
+The ray calls are guarded by five function hashes for game version 1.9.0.
+
 The port is https://github.com/Revivedx/SavageWindRecomp, copyright (c) 2026
 Revivedx and the Savage Wind Recomp contributors and (c) 2026 Peiikai, under
 the MIT licence in its `LICENSE` file. The patch and the lines of the port it

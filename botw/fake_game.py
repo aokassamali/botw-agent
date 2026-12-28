@@ -16,6 +16,36 @@ from .game import GameConfig
 
 
 BUTTONS = "a b x y lstick rstick l r zl zr plus minus left up right down".split()
+WALL_X = 10.0
+ACTORS = (
+    ("Enemy_Bokoblin_Junior", 5.0, -6.0, 13),
+    ("Item_Test", 2.0, 1.0, None),
+    ("Animal_Test", -12.0, 10.0, None),
+    ("FldObj_Test", -210.0, 20.0, None),
+)
+
+
+def _height(x, z):
+    slope = 0.08 * x + 0.05 * z + 0.4 * math.sin((x - 2 * z) / 8)
+    return slope + (8.0 if x >= WALL_X else 0.0)
+
+
+def _integer(s, maximum):
+    if not s.isascii() or not s.isdigit():
+        raise ValueError
+    value = int(s)
+    if not 1 <= value <= maximum:
+        raise ValueError
+    return value
+
+
+def _number(s, minimum, maximum):
+    if not s.isascii() or "_" in s:
+        raise ValueError
+    value = float(s)
+    if not minimum <= value <= maximum:
+        raise ValueError
+    return value
 
 
 def fake_config(root, *, port=None, extra_env=None, **options):
@@ -58,6 +88,7 @@ class FakeGame:
         fps=120, load_time=0.04, shot_delay=0.03, never_world=False,
         hang_after=None, ignore_exit=False, exit_after=None, no_shot=False, no_listen=False,
         no_step=False, step_speed_scale=1.0, late_settle=False,
+        no_enemy=False, ground_offset=0.0, mirror_stick=False,
     ):
         self.port = port
         self.step = step
@@ -77,6 +108,9 @@ class FakeGame:
         self.no_step = no_step
         self.step_speed_scale = step_speed_scale
         self.late_settle = late_settle
+        self.no_enemy = no_enemy
+        self.ground_offset = ground_offset
+        self.mirror_stick = mirror_stick
         self._late_until = 0.0
         self.commands = 0
         self.frame = 0
@@ -115,6 +149,9 @@ class FakeGame:
             no_step=env.get("BOTW_FAKE_NO_STEP") == "1",
             step_speed_scale=float(env.get("BOTW_FAKE_STEP_SPEED_SCALE", 1)),
             late_settle=env.get("BOTW_FAKE_LATE_SETTLE") == "1",
+            no_enemy=env.get("BOTW_FAKE_NO_ENEMY") == "1",
+            ground_offset=float(env.get("BOTW_FAKE_GROUND_OFFSET", 0)),
+            mirror_stick=env.get("BOTW_FAKE_MIRROR_STICK") == "1",
         )
 
     @property
@@ -149,8 +186,14 @@ class FakeGame:
                 self._free_frames += frames
             moved = self._free_frames + self._stepped_frames * self.step_speed_scale
             distance = moved * 8.46 / (1.5 * self.step)
-            self.x = self._stick_origin[0] + x * distance
-            self.z = self._stick_origin[1] + y * distance
+            if self.mirror_stick:
+                x = -x
+            angle = math.radians(self.yaw)
+            dx = x * math.cos(angle) + y * math.sin(angle)
+            dz = y * math.cos(angle) - x * math.sin(angle)
+            self.x = min(self._stick_origin[0] + dx * distance, WALL_X - 0.01)
+            self.z = self._stick_origin[1] + dz * distance
+            self.y = _height(self.x, self.z)
         self.sticks = {k: s for k, s in self.sticks.items() if s[2] > self.frame}
         self.buttons = {k: end for k, end in self.buttons.items() if end > self.frame}
 
@@ -179,12 +222,70 @@ class FakeGame:
         if self.late_settle and count:
             # Reproduce a presenter replying while the last simulation frame is still in flight.
             self._advance(count - 1, now)
-            self._late_position = self.x, self.z
+            self._late_position = self.x, self.y, self.z
             self._late_until = now + 0.025
             self._advance(1, now)
         else:
             self._advance(count, now)
         return dict(frame=self.frame, frames=count, held=True, parked=True)
+
+    def _centre(self):
+        if not self.held or time.monotonic() < self._late_until:
+            raise ValueError("send step 0 first")
+        if time.monotonic() < self._world_at:
+            raise ValueError("No world loaded")
+        return dict(x=round(self.x, 3), y=round(self.y, 3), z=round(self.z, 3))
+
+    def _nearby(self, args):
+        centre = self._centre()
+        try:
+            if not 1 <= len(args) <= 2:
+                raise ValueError
+            radius = _number(args[0], 0, 1000)
+            if not radius:
+                raise ValueError
+            limit = _integer(args[1], 256) if len(args) > 1 else 64
+        except ValueError:
+            raise ValueError("Usage: nearby <radius> [max]") from None
+        actors = []
+        for actor_id, (name, x, z, life) in enumerate(ACTORS, 1):
+            if self.no_enemy and name.startswith("Enemy_"):
+                continue
+            y = _height(x, z)
+            dist = math.dist((self.x, self.y, self.z), (x, y, z))
+            if dist <= radius:
+                actor = dict(name=name, id=actor_id, x=x, y=round(y, 3), z=z, dist=dist)
+                if life is not None:
+                    actor["life"] = life
+                actors.append(actor)
+        actors.sort(key=lambda a: a["dist"])
+        for actor in actors:
+            actor["dist"] = round(actor["dist"], 3)
+        return dict(centre, total=len(actors), count=min(len(actors), limit), actors=actors[:limit])
+
+    def _ground(self, args):
+        centre = self._centre()
+        try:
+            if not 1 <= len(args) <= 4:
+                raise ValueError
+            n = _integer(args[0], 33)
+            if n % 2 == 0:
+                raise ValueError
+            spacing = _number(args[1], 0.25, 16) if len(args) > 1 else 1.0
+            up = _number(args[2], 0.5, 200) if len(args) > 2 else 20.0
+            down = _number(args[3], 0.5, 400) if len(args) > 3 else 40.0
+        except ValueError:
+            raise ValueError("Usage: ground <n> [spacing] [up] [down]") from None
+        heights = []
+        start = time.perf_counter_ns()
+        for j in range(n):
+            z = self.z + (j - n // 2) * spacing
+            for i in range(n):
+                x = self.x + (i - n // 2) * spacing
+                h = _height(x, z)
+                heights.append(round(h + self.ground_offset, 3) if self.y - down <= h <= self.y + up else None)
+        micros = (time.perf_counter_ns() - start) // 1000
+        return dict(centre, n=n, spacing=spacing, up=up, down=down, heights=heights, micros=micros)
 
     def _command(self, name, *args):
         if name == "ping":
@@ -193,6 +294,10 @@ class FakeGame:
             return {"version": "fake", "os": "Linux", "arch": "x86-64"}
         if name == "step":
             return self._step(args)
+        if name == "nearby":
+            return self._nearby(args)
+        if name == "ground":
+            return self._ground(args)
         if name == "state":
             now = time.monotonic()
             return dict(frame=self.frame, uptime_s=now - self._start, fps=self.fps,
@@ -204,10 +309,10 @@ class FakeGame:
             now = time.monotonic()
             if now < self._world_at:
                 return {}
-            x, z = self._late_position if now < self._late_until else (self.x, self.z)
-            place = (f"swr:1 x={x:.2f} y={self.y:.2f} z={z:.2f} "
+            x, y, z = self._late_position if now < self._late_until else (self.x, self.y, self.z)
+            place = (f"swr:1 x={x:.2f} y={y:.2f} z={z:.2f} "
                      f"yaw={self.yaw:.1f} pitch={self.pitch:.1f} hour={self.hour:.2f}")
-            return dict(x=x, y=self.y, z=z, stamina=3000, place=place)
+            return dict(x=x, y=y, z=z, stamina=3000, place=place)
         if name == "camera":
             yaw, pitch = math.radians(self.yaw), math.radians(self.pitch)
             dx = math.sin(yaw) * math.cos(pitch)
@@ -262,6 +367,9 @@ class FakeGame:
             if args == ("status",):
                 return dict(state="idle", mode="stick", yaw=self.yaw, pitch=self.pitch)
             self.yaw, self.pitch = map(float, args)
+            if "l" in self.sticks:
+                self._stick_origin = self.x, self.z
+                self._stepped_frames = self._free_frames = 0
         elif name == "shot":
             filename, = args
             if Path(filename).name != filename:

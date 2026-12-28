@@ -27,6 +27,57 @@ class GameTimeout(GameError):
     """The game did not respond or reach the requested state in time."""
 
 
+_KINDS = {
+    "Enemy": "enemy", "Animal": "animal", "Npc": "npc", "Weapon": "weapon",
+    "Armor": "armor", "Item": "item", "Obj": "object", "FldObj": "object",
+    "DgnObj": "object", "TwnObj": "object",
+}
+
+
+@dataclass
+class Ground:
+    """A square of world heights centred on Link. Rows increase along z, columns along x."""
+
+    x: float
+    y: float
+    z: float
+    n: int
+    spacing: float
+    heights: list[list[float | None]]
+    up: float = 20.0
+    down: float = 40.0
+    micros: int = 0
+
+    def point(self, i: int, j: int) -> tuple[float, float]:
+        if not (0 <= i < self.n and 0 <= j < self.n):
+            raise IndexError((i, j))
+        mid = self.n // 2
+        return self.x + (i - mid) * self.spacing, self.z + (j - mid) * self.spacing
+
+    def contains(self, x: float, z: float) -> bool:
+        radius = (self.n // 2) * self.spacing
+        return self.x - radius <= x <= self.x + radius and self.z - radius <= z <= self.z + radius
+
+    def height_at(self, x: float, z: float) -> float | None:
+        if not self.contains(x, z):
+            return None
+        if self.n == 1:
+            return self.heights[0][0]
+
+        def cell(delta):
+            u = min(self.n - 1, max(0, self.n // 2 + delta / self.spacing))
+            i = min(int(u), self.n - 2)  # use the last cell on the far edge
+            return i, u - i
+
+        i, fx = cell(x - self.x)
+        j, fz = cell(z - self.z)
+        a, b = self.heights[j][i:i + 2]
+        c, d = self.heights[j + 1][i:i + 2]
+        if None in (a, b, c, d):
+            return None
+        return (1 - fz) * ((1 - fx) * a + fx * b) + fz * ((1 - fx) * c + fx * d)
+
+
 @dataclass
 class GameConfig:
     root: Path = field(default_factory=lambda: Path(os.getenv("BOTW_GAME_ROOT", "/root/sw")))
@@ -400,6 +451,35 @@ class Game:
 
     def step_status(self) -> dict:
         return self.data("step")
+
+    def nearby(self, radius, limit=None, *, timeout=None) -> dict:
+        """Actors within a 3D radius of Link, nearest first. Requires a step hold."""
+        if type(radius) not in (int, float) or not 0 < radius <= 1000:
+            raise ValueError("radius must be positive and at most 1000")
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= 256):
+            raise ValueError("limit must be an integer from 1 to 256")
+        suffix = "" if limit is None else f" {limit}"
+        data = self.data(f"nearby {radius}{suffix}", timeout=timeout)
+        for actor in data["actors"]:
+            prefix, sep, _ = actor["name"].partition("_")
+            actor["kind"] = _KINDS.get(prefix, "other") if sep else "other"
+        return data
+
+    def ground(self, n=9, spacing=1.0, up=20.0, down=40.0, *, timeout=None) -> Ground:
+        """Sample vertical rays around Link at a step hold."""
+        if type(n) is not int or not 1 <= n <= 33 or n % 2 == 0:
+            raise ValueError("n must be an odd integer from 1 to 33")
+        for name, value, low, high in (("spacing", spacing, 0.25, 16), ("up", up, 0.5, 200),
+                                       ("down", down, 0.5, 400)):
+            if type(value) not in (int, float) or not low <= value <= high:
+                raise ValueError(f"{name} must be between {low} and {high}")
+        data = self.data(f"ground {n} {spacing} {up} {down}", timeout=timeout)
+        flat = data.get("heights")
+        if data.get("n") != n or not isinstance(flat, list) or len(flat) != n * n:
+            raise GameError(f"Expected {n} by {n} ground heights")
+        rows = [flat[k:k + n] for k in range(0, len(flat), n)]
+        return Ground(x=data["x"], y=data["y"], z=data["z"], n=n, spacing=data["spacing"],
+                      heights=rows, up=data["up"], down=data["down"], micros=data["micros"])
 
     def enter_world(self, timeout=300):
         start = self._started or time.monotonic()

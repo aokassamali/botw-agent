@@ -1,0 +1,833 @@
+diff --git a/Makefile b/Makefile
+index 946ac81..923b323 100644
+--- a/Makefile
++++ b/Makefile
+@@ -931,9 +931,9 @@ test-game-dir: $(B)/test_game_dir
+ .PHONY: test-game-file-size test-file-size-cache test-dlc-check
+ 
+ # the command layer of the control endpoint (who may run what, the queue, the text)
+-$(B)/test_control: tools/test_control.c runtime/control.c runtime/control.h
++$(B)/test_control: tools/test_control.c runtime/control.c runtime/control.h runtime/control_surroundings.c runtime/control_surroundings.h
+ 	@mkdir -p $(B)
+-	$(CC) -O1 -g -Wall $(OSFLAGS) -Iruntime -o $@ tools/test_control.c runtime/control.c -lpthread -lm \
++	$(CC) -O1 -g -Wall $(OSFLAGS) -Iruntime -o $@ tools/test_control.c -lpthread -lm \
+ 	    $(if $(filter windows,$(PLATFORM)),-lws2_32)
+ 
+ test-control: $(B)/test_control
+diff --git a/docs/CONTROL.md b/docs/CONTROL.md
+index 8c25fca..d938bc8 100644
+--- a/docs/CONTROL.md
++++ b/docs/CONTROL.md
+@@ -53,9 +53,9 @@ The game gets no input while the console is open. The same key or Esc closes it.
+ Tab completes a command, Ctrl+V pastes from the system clipboard, `clear` empties the screen. The console is in English,
+ like the command names and replies it shows.
+ 
+-Except for `step` (socket only), it runs the same commands as the socket with the same rights. A normal start offers
+-only the player safe commands below, with no socket. Text a command asks to copy (`pos`, `report`) goes to the system
+-clipboard. `exit` closes the game the way the window's close button does.
++Except for `step`, `nearby` and `ground` (socket only), it runs the same commands as the socket with the same rights.
++A normal start offers only the player safe commands below, with no socket. Text a command asks to copy (`pos`,
++`report`) goes to the system clipboard. `exit` closes the game the way the window's close button does.
+ 
+ ## Player safe commands
+ 
+@@ -79,6 +79,8 @@ Most of them rely on addresses found in game version 1.9.0 and are untested on o
+ |---|---|
+ | `ping` | Check that the game answers (data: `pong` = true) |
+ | `step [<frames 0-100000> \| off]` | Developer socket only. Hold the game, advance this many frames and hold again. `step 0` just holds, `step off` lets it run again. With no argument show the present count (`frame`) and whether the game is held (`held`) |
++| `nearby <radius> [max]` | Developer socket, while held. List actors within the radius of Link (over 0 to 1000 world units), nearest first, up to `max` (1–256, default 64). See "Surroundings" below |
++| `ground <n> [spacing] [up] [down]` | Developer socket, while held. Return ground heights on an n by n grid around Link (`n` odd, 1–33). See "Surroundings" below |
+ | `time [freeze \| unfreeze \| set <0-24> \| <0-24>]` | Show the hour of the day. `set <hour>` or just `<hour>` sets it and keeps the clock running or frozen as it was. `freeze` holds the current hour, `unfreeze` continues from it at the normal speed. It writes both `WM_Time` buffers and lifts the early game 11:00 clock cap, without touching the paraglider quest flag. `SAVAGEWIND_TEST_TIME` still holds its configured hour |
+ | `bloodmoon` | The game's own blood moon (runtime/blood_moon.c, Cheats > Blood moon now): the request waits until play resumes (console and menus closed, no loading screen or cutscene), then the game plays its cutscene and brings back the monsters and materials. An error outside the open world |
+ | `collectibles` | Cheat. The Korok seeds and shrines found, in all of Hyrule and by region, and the towers activated: the counts Collectible hints on the map uses (data: `state`, `koroks`, `shrines_found`, `shrines_cleared`, `towers`). The first call after a load may say `reading` while the game's files and memory are read (`runtime/collectibles.c`) |
+@@ -111,6 +113,23 @@ Most of them rely on addresses found in game version 1.9.0 and are untested on o
+ 
+ To use `goto` with a line from an issue, run it in developer mode: `swctl goto "swr:1 x=... y=... z=... yaw=... pitch=... hour=..."`.
+ 
++### Surroundings
++
++Send `step 0` first and check that both `held` and `parked` are true. The game's main thread answers these two
++commands at that same frame boundary. Each needs a loaded world and Link. Later commands wait for the answer.
++An error after two seconds cancels the request. Neither command advances the frame.
++
++`nearby 150` gives Link's `x`, `y`, `z`, the `total` in range before the limit, the `count` returned and an `actors`
++list. Each entry has `name`, `id`, `x`, `y`, `z` and `dist` (straight-line distance in three dimensions). Only names
++starting with `Enemy_` also have `life`. Link himself is left out.
++
++`ground 17 2` samples 16 units each way from Link. The rays include built ground. The defaults for `spacing`,
++`up` and `down` are 1, 20 and 40 world units (ranges 0.25–16, 0.5–200 and 0.5–400). The reply gives these three,
++`n`, Link's `x`, `y`, `z`, the time spent casting in microseconds (`micros`) and a flat list of `heights`.
++Entry `j*n + i` is the first ground y from `y + up` to `y - down`, or `null` for a miss. Columns increase along x
++and rows along z, with Link in the middle. The game functions used for the rays are checked against version 1.9.0.
++If the check fails, `ground` answers `unsupported game version`.
++
+ ### Named places
+ 
+ `goto` also takes a kind and a number or a name. It finds a shrine, tower, stable, village, landmark or Korok without looking up any coordinates:
+@@ -201,7 +220,8 @@ Reply: one JSON object.
+ {"ok":false,"error":"Unknown setting: x"}
+ ```
+ 
+-A command that gives no data answers `{"ok":true,"data":{}}`. Commands run between frames on the thread that presents.
++A command that gives no data answers `{"ok":true,"data":{}}`. Commands run between frames on the thread that presents,
++except for the two surroundings queries handled by the parked main thread.
+ Normally a reply can take up to one frame. Unknown commands answer an error that says so.
+ 
+ From free running, entering a hold lets one or two more frames through while the game's main thread and the presenter
+diff --git a/runtime/control.c b/runtime/control.c
+index 9da5fcc..c9e31f9 100644
+--- a/runtime/control.c
++++ b/runtime/control.c
+@@ -24,6 +24,7 @@
+ #include "rt.h"
+ #include "achievements.h"
+ #include "control.h"
++#include "control_surroundings.h"
+ #include "kernel.h"
+ 
+ enum { MAX_COMMANDS = 128, MAX_CLIENTS = 4, MAX_LINE = 4096, MAX_PENDING = 64, MAX_JSON = 1024 * 1024 };
+@@ -142,17 +143,20 @@ void control_field_int(ControlReply *r, const char *key, int64_t value) {
+     char s[32]; snprintf(s, sizeof s, "%" PRId64, value);
+     field(r, key); text(&r->data, s);
+ }
+-void control_field_num(ControlReply *r, const char *key, double value) {
++static void json_number(Json *j, double value, bool fixed) {
+     char s[128];
+     if (!isfinite(value)) strcpy(s, "null");
+     else {
+-        snprintf(s, sizeof s, "%.17g", value);
++        snprintf(s, sizeof s, fixed ? "%.3f" : "%.17g", value);
+         // The runtime can use the system locale, but JSON always has a decimal point.
+         const char *point = localeconv()->decimal_point;
+         char *p = *point ? strstr(s, point) : NULL;
+         if (p && strcmp(point, ".")) { memmove(p + 1, p + strlen(point), strlen(p + strlen(point)) + 1); *p = '.'; }
+     }
+-    field(r, key); text(&r->data, s);
++    text(j, s);
++}
++void control_field_num(ControlReply *r, const char *key, double value) {
++    field(r, key); json_number(&r->data, value, false);
+ }
+ void control_field_bool(ControlReply *r, const char *key, bool value) {
+     field(r, key); text(&r->data, value ? "true" : "false");
+@@ -593,6 +597,21 @@ static struct { uint64_t left; bool entering, parked; } gate;
+ static _Atomic bool gate_on;
+ extern uint64_t renderer_present_count(void);
+ 
++// One presenter, one parked main thread. While the latter has the slot, parked is false, so even after a timeout
++// the presenter cannot reuse the slot until the work has stopped. No Request or ControlReply crosses threads.
++static struct {
++    SurroundingsQuery args;
++    Surroundings result;
++    const char *error;
++    uint64_t expires;
++    bool pending;
++    atomic_bool cancelled;
++} query;
++
++bool control_query_cancelled(void) {
++    return query.cancelled || g_rt_unwind || plat_now_ns() >= query.expires;
++}
++
+ // The main thread records a frame, hands it to the game's render thread, then simulates the next one with the workers.
+ // Only at VFR, before waiting for the present to return, is that work done. The render thread can be waiting much earlier.
+ void control_step_gate(void) {
+@@ -607,6 +626,19 @@ void control_step_gate(void) {
+             gate.parked = true;
+             pthread_cond_broadcast(&gate_changed);
+             pthread_cond_wait(&gate_changed, &queue_lock);
++            if (query.pending && !exit_queued && !g_rt_unwind) {
++                gate.parked = false;
++                pthread_mutex_unlock(&queue_lock);
++                kernel_host_work_end();
++                const char *error = NULL;
++                if (!control_query_cancelled()) error = control_read_surroundings(&query.args, &query.result);
++                kernel_host_work_begin();
++                pthread_mutex_lock(&queue_lock);
++                query.error = control_query_cancelled() ? "request timed out" : error;
++                query.pending = false;
++                // A normal completion goes round again, reporting parked before the presenter can read the result.
++                // After a timeout a step or step off may already have released us.
++            }
+         }
+     }
+     if (gate_on) {
+@@ -622,7 +654,8 @@ void control_step_gate(void) {
+ static struct timespec deadline_ms(int ms) {
+     struct timespec ts;
+     clock_gettime(CLOCK_REALTIME, &ts);
+-    ts.tv_nsec += ms * 1000000L;
++    ts.tv_sec += ms / 1000;
++    ts.tv_nsec += ms % 1000 * 1000000L;
+     if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+     return ts;
+ }
+@@ -707,7 +740,7 @@ void control_step(int argc, char **argv, ControlReply *r) {
+     unsigned long n = strtoul(argv[1], &end, 10);
+     if (*argv[1] < '0' || *argv[1] > '9' || *end || n > 100000) { control_fail(r, "%s", usage); return; }
+     pthread_mutex_lock(&queue_lock);
+-    if (exit_queued) control_fail(r, "step: interrupted by exit");
++    if (exit_queued || g_rt_unwind) control_fail(r, "step: interrupted by exit");
+     else if (step.held && !n) step_reply(r, frame, 0, step_settle());
+     else {
+         step.request = r->request;
+@@ -723,6 +756,75 @@ void control_step(int argc, char **argv, ControlReply *r) {
+     pthread_mutex_unlock(&queue_lock);
+ }
+ 
++static void coordinates(ControlReply *r, const float pos[3]) {
++    field(r, "x"); json_number(&r->data, pos[0], true);
++    field(r, "y"); json_number(&r->data, pos[1], true);
++    field(r, "z"); json_number(&r->data, pos[2], true);
++}
++
++static void surroundings_reply(ControlReply *r, const SurroundingsQuery *q, const Surroundings *out) {
++    coordinates(r, out->pos);
++    if (q->n) {
++        control_field_int(r, "n", q->n);
++        control_field_num(r, "spacing", q->spacing);
++        control_field_num(r, "up", q->up);
++        control_field_num(r, "down", q->down);
++        field(r, "heights");
++        text(&r->data, "[");
++        for (int k = 0; k < q->n * q->n; k++) {
++            if (k) text(&r->data, ",");
++            json_number(&r->data, out->heights[k], true);
++        }
++        text(&r->data, "]");
++        control_field_int(r, "micros", (int64_t)out->micros);
++    } else {
++        control_field_int(r, "total", out->total);
++        control_field_int(r, "count", out->count);
++        field(r, "actors");
++        text(&r->data, "[");
++        for (int i = 0; i < out->count; i++) {
++            const NearbyActor *a = &out->actors[i];
++            if (i) text(&r->data, ",");
++            text(&r->data, "{\"name\":"); string(&r->data, a->name);
++            control_field_int(r, "id", a->id);
++            coordinates(r, a->pos);
++            field(r, "dist"); json_number(&r->data, a->dist, true);
++            if (a->enemy) control_field_int(r, "life", a->life);
++            text(&r->data, "}");
++        }
++        text(&r->data, "]");
++    }
++}
++
++// Stay in this command's place in the presenter's batch. Waiting for the main thread while running freely can
++// deadlock: it may be waiting for this very present. Only post once both threads have stopped.
++void control_surroundings(int argc, char **argv, ControlReply *r) {
++    if (!r->request) { control_fail(r, "%s: socket only", argv[0]); return; }
++    SurroundingsQuery args;
++    const char *error = control_parse_surroundings(argc, argv, &args);
++    pthread_mutex_lock(&queue_lock);
++    if (!step.held || !gate.parked) error = "send step 0 first";
++    else if (exit_queued || g_rt_unwind) error = "interrupted by exit";
++    else if (!error) {
++        struct timespec deadline = deadline_ms(2000);
++        query.expires = plat_now_ns() + 2000000000ull;
++        query.args = args;
++        query.cancelled = false;
++        query.pending = true;
++        pthread_cond_broadcast(&gate_changed);
++        while (query.pending && !exit_queued && !g_rt_unwind)
++            if (pthread_cond_timedwait(&gate_changed, &queue_lock, &deadline)) break;
++        if (query.pending) {
++            query.pending = false;  // withdraw it if the main thread hasn't picked it up
++            query.cancelled = true;  // otherwise stop between actors/rays, after destroying any live RayCast
++            error = exit_queued || g_rt_unwind ? "interrupted by exit" : "request timed out";
++        } else error = query.error;
++    }
++    pthread_mutex_unlock(&queue_lock);
++    if (error) control_fail(r, "%s", error);
++    else surroundings_reply(r, &args, &query.result);
++}
++
+ static void finish(Request *q, ControlReply *r) {
+     q->reply = reply_json(r, &q->len);
+     q->exit_after = r->exit_after;
+@@ -780,6 +882,7 @@ void control_frame(uint64_t frame) {
+             if (step.request == q) return;  // (the answer, and q->next, wait for both threads)
+             finish(q, &r);
+         }
++        if (g_rt_unwind) step_off();  // reboot must also release a hold if a guest call unwound
+     } while (step.held);
+ }
+ 
+diff --git a/runtime/control.h b/runtime/control.h
+index de54272..4fe78bc 100644
+--- a/runtime/control.h
++++ b/runtime/control.h
+@@ -3,7 +3,8 @@
+ // are also what a normal start offers a player. Protocol and command list: docs/CONTROL.md.
+ //
+ // Threads: the server thread only reads lines and queues them. Commands run in control_frame() on the presenter,
+-// once per presented frame and while held. The game's main thread stops separately in control_step_gate().
++// once per presented frame and while held. The game's main thread stops separately in control_step_gate(),
++// where it handles nearby and ground without advancing a frame.
+ #pragma once
+ #include <stdbool.h>
+ #include <stddef.h>
+@@ -54,6 +55,7 @@ bool control_companion_start(unsigned port);
+ void control_frame(uint64_t frame);
+ void control_step_gate(void);  // the main thread, at the start of rt_vfr_update
+ void control_step(int argc, char **argv, ControlReply *r);  // the socket's step command (registered with the developer commands)
++void control_surroundings(int argc, char **argv, ControlReply *r);  // nearby and ground, only at a hold
+ 
+ // The game's commands (state, pos, camera, time, shot, ...), registered by control_init() through this.
+ void control_game_init(void);
+diff --git a/runtime/control_game.c b/runtime/control_game.c
+index efca48c..3c59eb3 100644
+--- a/runtime/control_game.c
++++ b/runtime/control_game.c
+@@ -515,6 +515,8 @@ void control_game_init(void) {
+     if (!control_enabled()) return;
+     static const ControlCmd dev[] = {
+         {"step", "[<frames 0-100000> | off]", "Present this many more frames then hold, resume (off) or show status (socket only)", control_step, 0},
++        {"nearby", "<radius> [max]", "List the nearest actors around Link while held (socket only)", control_surroundings, 0},
++        {"ground", "<n> [spacing] [up] [down]", "Sample ground heights around Link while held (socket only)", control_surroundings, 0},
+         {"time", "[freeze | unfreeze | set <0-24> | <0-24>]", "Show or change the hour of the day", cmd_time, 0},
+         {"shot", "<file>", "Save a screenshot as PNG", cmd_shot, 0},
+         {"goto", "<x> <y> <z> | <swr:1 line> | <place>", "Go to coordinates, a place from pos or report, or a shrine, Korok, tower, stable, village by number or name", cmd_goto, 0},
+diff --git a/runtime/control_surroundings.c b/runtime/control_surroundings.c
+new file mode 100644
+index 0000000..111ea44
+--- /dev/null
++++ b/runtime/control_surroundings.c
+@@ -0,0 +1,188 @@
++// Developer socket: read the actor ring and cast vertical rays at the main thread's frame boundary.
++#include "control_surroundings.h"
++#include "control_mem.h"
++#include "game_sites.h"
++#include "hle.h"
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++
++static bool positive_int(const char *s, int max, int *out) {
++    char *end;
++    long v = strtol(s, &end, 10);
++    if (*s < '0' || *s > '9' || *end || v < 1 || v > max) return false;
++    *out = (int)v;
++    return true;
++}
++
++static bool number(const char *s, double min, double max, double *out) {
++    char *end;
++    double v = strtod(s, &end);
++    if (end == s || *end || !isfinite(v) || v < min || v > max || strspn(s, "+-0123456789.eE") != strlen(s))
++        return false;
++    *out = v;
++    return true;
++}
++
++const char *control_parse_surroundings(int argc, char **argv, SurroundingsQuery *q) {
++    *q = (SurroundingsQuery){.limit = 64, .spacing = 1, .up = 20, .down = 40};
++    if (!strcmp(argv[0], "nearby")) {
++        if (argc < 2 || argc > 3 || !number(argv[1], 0, 1000, &q->radius) || !q->radius ||
++            (argc == 3 && !positive_int(argv[2], NEARBY_MAX, &q->limit)))
++            return "Usage: nearby <radius> [max]";
++    } else {
++        if (argc < 2 || argc > 5 || !positive_int(argv[1], GROUND_MAX, &q->n) || !(q->n & 1) ||
++            (argc >= 3 && !number(argv[2], 0.25, 16, &q->spacing)) ||
++            (argc >= 4 && !number(argv[3], 0.5, 200, &q->up)) ||
++            (argc == 5 && !number(argv[4], 0.5, 400, &q->down)))
++            return "Usage: ground <n> [spacing] [up] [down]";
++    }
++    return NULL;
++}
++
++static bool actor_name(uint64_t actor, char name[64]) {
++    uint64_t p;
++    if (!control_mem_peek(actor + 0x10, &p, sizeof p) || !p) return false;
++    // A short name may end just before an unreadable page.
++    for (size_t i = 0; i < 64;) {
++        size_t n = 4096 - ((p + i) & 4095);
++        if (n > 64 - i) n = 64 - i;
++        if (!control_mem_peek(p + i, name + i, n)) return false;
++        for (size_t end = i + n; i < end; i++) {
++            if (!name[i]) return i != 0;
++            if (name[i] < ' ' || name[i] > '~') return false;
++        }
++    }
++    return false;
++}
++
++static const char *nearby(const SurroundingsQuery *q, Surroundings *out, uint64_t link) {
++    uint64_t node;
++    if (!control_mem_peek(link + 0x370, &node, sizeof node)) return "Cannot read actor list";
++    bool skipped_head = false;
++    out->total = out->count = 0;
++    for (int seen = 0; node != link + 0x368; seen++) {
++        if (control_query_cancelled()) return "nearby cancelled";
++        uint64_t actor = node - 0x368;
++        if (seen == 4096 || node < GUEST_LO + 0x368 || node >= GUEST_HI ||
++            !control_mem_peek(node + 8, &node, sizeof node)) return "Invalid actor list";
++        NearbyActor a = {0};
++        if (!actor_name(actor, a.name)) {
++            // Exactly one node (the list head) lacks an actor name. Don't report a partial count on corruption.
++            if (skipped_head) return "Invalid actor list";
++            skipped_head = true;
++            continue;
++        }
++        float matrix[3][4];
++        if (!control_mem_peek(actor + 0x398, matrix, sizeof matrix)) return "Cannot read actor position";
++        double d2 = 0;
++        for (int k = 0; k < 3; k++) {
++            a.pos[k] = matrix[k][3];
++            double delta = (double)a.pos[k] - out->pos[k];
++            d2 += delta * delta;
++        }
++        a.dist = sqrt(d2);
++        if (!isfinite(a.dist) || a.dist > q->radius) continue;
++        out->total++;
++        // Keep just the nearest 'limit' entries sorted. Equal distances retain ring order.
++        int at = out->count;
++        while (at && out->actors[at - 1].dist > a.dist) at--;
++        if (at == q->limit) continue;
++        a.enemy = !strncmp(a.name, "Enemy_", 6);
++        if (!control_mem_peek(actor + 0x60, &a.id, sizeof a.id) ||
++            (a.enemy && !control_mem_peek(actor + 0x848, &a.life, sizeof a.life))) return "Cannot read actor";
++        if (out->count < q->limit) out->count++;
++        memmove(&out->actors[at + 1], &out->actors[at], (out->count - at - 1) * sizeof a);
++        out->actors[at] = a;
++    }
++    return NULL;
++}
++
++// ksys::phys::RayCast in 1.9.0. Check every entry point before calling even the constructor.
++enum RayFunction { RAY_INIT, RAY_LAYER, RAY_ENDPOINTS, RAY_CAST, RAY_DESTROY };
++static const struct { uint64_t address, hash; } ray_functions[] = {
++    [RAY_INIT]      = {0x7001305180ull, 0x4837d9ce51f390f6ull},
++    [RAY_LAYER]     = {0x70013052e4ull, 0xd53667e40f1f80f4ull},
++    [RAY_ENDPOINTS] = {0x70013054d0ull, 0x7ef097b8370aef21ull},
++    [RAY_CAST]      = {0x70013055dcull, 0xb6b832ace8168920ull},
++    [RAY_DESTROY]   = {0x7001305278ull, 0x2e7ca4711fb3e56dull},
++};
++static int ray_support;
++RT_ON_RESET(reset_ray_support) { ray_support = 0; }
++
++static bool rays_supported(void) {
++    if (ray_support) return ray_support > 0;
++    ray_support = -1;
++    for (size_t i = 0; i < sizeof ray_functions / sizeof *ray_functions; i++) {
++        unsigned char bytes[32];
++        if (!control_mem_peek(ray_functions[i].address, bytes, sizeof bytes)) return false;
++        uint64_t hash = 0xcbf29ce484222325ull;
++        for (size_t j = 0; j < sizeof bytes; j++) hash = (hash ^ bytes[j]) * 0x100000001b3ull;
++        if (hash != ray_functions[i].hash) return false;
++    }
++    ray_support = 1;
++    return true;
++}
++
++static void ray_call(Cpu *c, uint64_t sp, enum RayFunction fn, uint64_t arg1, uint64_t arg2) {
++    c->sp = sp;
++    c->x[0] = sp + 0x200;
++    c->x[1] = arg1;
++    c->x[2] = arg2;
++    guest_call(c, ray_functions[fn].address);
++}
++
++static float cast_ray(Cpu *c, uint64_t sp, float x, float z, float top, float bottom) {
++    static const int layers[] = {8, 9, 10, 2};  // ground, smooth, rough and ground objects
++    uint64_t obj = sp + 0x200, from = sp + 0x400, to = sp + 0x420;
++    memset((void *)(uintptr_t)obj, 0, 0x100);
++    ray_call(c, sp, RAY_INIT, 0, 15);  // no group handler, HitAll
++    for (size_t k = 0; k < sizeof layers / sizeof *layers; k++) ray_call(c, sp, RAY_LAYER, layers[k], 0);
++    memcpy((void *)(uintptr_t)from, (float[3]){x, top, z}, 3 * sizeof(float));
++    memcpy((void *)(uintptr_t)to, (float[3]){x, bottom, z}, 3 * sizeof(float));
++    ray_call(c, sp, RAY_ENDPOINTS, from, to);
++    ray_call(c, sp, RAY_CAST, 0, 0);  // Entity
++    bool hit = c->x[0] & 1;
++    float fraction;
++    memcpy(&fraction, (void *)(uintptr_t)(obj + 0x40), sizeof fraction);
++    ray_call(c, sp, RAY_DESTROY, 0, 0);
++    return hit ? top + fraction * (bottom - top) : NAN;
++}
++
++static const char *ground(const SurroundingsQuery *q, Surroundings *out) {
++    if (!rays_supported()) return "unsupported game version";
++    Cpu *c = kernel_current_cpu();
++    if (!c) return "No guest CPU";
++    Cpu saved = *c;
++    // Scratch below this thread's live guest stack, above the stack used by the guest calls.
++    uint64_t sp = (c->sp - 0x800) & ~0xfull;
++    float top = out->pos[1] + q->up, bottom = out->pos[1] - q->down;
++    int n = q->n;
++    uint64_t start = plat_now_ns();
++    for (int j = 0; j < n; j++) {
++        float z = out->pos[2] + (j - n / 2) * q->spacing;
++        for (int i = 0; i < n; i++) {
++            if (control_query_cancelled()) {
++                *c = saved;
++                return "ground cancelled";
++            }
++            float x = out->pos[0] + (i - n / 2) * q->spacing;
++            out->heights[j * n + i] = cast_ray(c, sp, x, z, top, bottom);
++        }
++    }
++    out->micros = (plat_now_ns() - start) / 1000;
++    *c = saved;
++    return NULL;
++}
++
++const char *control_read_surroundings(const SurroundingsQuery *q, Surroundings *out) {
++    uint64_t info, link;
++    char name[64];
++    if (!g_site.player_info || !control_mem_peek(g_site.player_info, &info, sizeof info) || !info)
++        return "No world loaded";
++    if (!control_mem_peek(info + 0x60, &link, sizeof link) || !link ||
++        !actor_name(link, name) || strcmp(name, "GameROMPlayer")) return "No Link";
++    if (!control_mem_peek(info + 0x88, out->pos, sizeof out->pos) ||
++        !isfinite(out->pos[0]) || !isfinite(out->pos[1]) || !isfinite(out->pos[2])) return "Cannot read Link position";
++    return q->n ? ground(q, out) : nearby(q, out, link);
++}
+diff --git a/runtime/control_surroundings.h b/runtime/control_surroundings.h
+new file mode 100644
+index 0000000..eb8d3f3
+--- /dev/null
++++ b/runtime/control_surroundings.h
+@@ -0,0 +1,33 @@
++// One request from the presenter and its fixed-size result. Neither contains pointers into the game or the socket queue.
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++enum { NEARBY_MAX = 256, GROUND_MAX = 33 };
++typedef struct {
++    double radius;
++    int limit;
++    int n;  // zero for nearby
++    double spacing, up, down;
++} SurroundingsQuery;
++
++typedef struct {
++    char name[64];
++    uint32_t id;
++    float pos[3];
++    double dist;
++    int32_t life;
++    bool enemy;
++} NearbyActor;
++
++typedef struct {
++    float pos[3];
++    int count, total;
++    NearbyActor actors[NEARBY_MAX];
++    float heights[GROUND_MAX * GROUND_MAX];  // NaN for a miss
++    uint64_t micros;
++} Surroundings;
++
++const char *control_parse_surroundings(int argc, char **argv, SurroundingsQuery *q);
++const char *control_read_surroundings(const SurroundingsQuery *q, Surroundings *out);  // main thread, NULL on success
++bool control_query_cancelled(void);
+diff --git a/tools/test_control.c b/tools/test_control.c
+index eddb024..b4393e0 100644
+--- a/tools/test_control.c
++++ b/tools/test_control.c
+@@ -8,27 +8,36 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
+-#include "../runtime/control.h"
++// Feed the real socket queue without a listener, with a second thread at the VFR gate.
++#include "../runtime/control.c"
++#include "../runtime/control_surroundings.c"
+ 
+ // ---- stubs for what control.c takes from the rest of the runtime
+-uint64_t plat_now_ns(void) { return 1; }
+-uint64_t renderer_present_count(void) { return 1; }
+-void kernel_host_work_begin(void) { abort(); }
+-void kernel_host_work_end(void) { abort(); }
+-void control_input_publish(uint64_t frame) { (void)frame; abort(); }
++volatile int g_rt_unwind;
++static uint64_t present;
++static _Thread_local bool have_core;
++uint64_t plat_now_ns(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return ts.tv_sec * 1000000000ull + ts.tv_nsec;
++}
++uint64_t renderer_present_count(void) { return present; }
++void kernel_host_work_begin(void) { if (!have_core) abort(); have_core = false; }
++void kernel_host_work_end(void) { if (have_core) abort(); have_core = true; }
++void control_input_publish(uint64_t frame) { (void)frame; }
+ uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+ void rt_log_capped(void) {}
+ void rt_fatal(const char *fmt, ...) { (void)fmt; abort(); }
+ void control_game_frame(uint64_t frame) { (void)frame; }
+ void control_place_frame(void) {}
+ void ach_cheat_used(void) {}
+-void bench_frame(void) {}
++void bench_frame(uint64_t frame) { (void)frame; }
+ bool bench_active(void) { return false; }
+-void control_tp_frame(void) {}
++void control_tp_frame(uint64_t frame) { (void)frame; }
+ bool assists_no_fall_damage_enabled(void) { return false; }
+ bool control_tp_link_pos(float pos[3]) { (void)pos; return false; }
+-int control_cell_player_fall_top, control_cell_player_fall_top2;
+-void control_cell_set(const void *c, const void *v) { (void)c; (void)v; }
++const ControlCell control_cell_player_fall_top, control_cell_player_fall_top2;
++bool control_cell_set(const ControlCell *c, const double *v) { (void)c; (void)v; return false; }
+ 
+ static int failures, checks;
+ #define CHECK(cond) do { checks++; if (!(cond)) { failures++; printf("FAIL line %d: %s\n", __LINE__, #cond); } } while (0)
+@@ -70,6 +79,8 @@ void control_game_init(void) {
+         {"where", "", "read only", cmd_nested, CONTROL_PLAYER | CONTROL_READ},
+         {"secret", "<x> <y> <z>", "developer only", cmd_secret, 0},
+         {"step", "", "socket only", control_step, 0},
++        {"nearby", "", "socket only", control_surroundings, 0},
++        {"ground", "", "socket only", control_surroundings, 0},
+         {"sneaky", "", "developer only, no flags written", cmd_secret},
+     };
+     control_register(cmds, (int)(sizeof cmds / sizeof *cmds));
+@@ -90,6 +101,197 @@ static void expect(const char *line, bool failed, const char *text) {
+     control_console_free(&r);
+ }
+ 
++// ---- synthetic guest memory. A list head with no name, Link and two actors in far-to-near order.
++GameSites g_site;
++static unsigned char world[0x5000], stack[0x1000];
++static Cpu cpu;
++static int ray_calls, code_reads;
++static bool stall, interrupt;
++static void send_line(const char *s) {
++    clients[0].used = strlen(s);
++    strcpy(clients[0].line, s);
++    if (!enqueue(0, NULL)) abort();
++}
++static void reply_has(const char *s) {
++    Request *q = finished;
++    CHECK(q && q->reply && strstr(q->reply, s));
++    if (q) {
++        finished = q->next;
++        if (!finished) finished_tail = NULL;
++        free_request(q);
++    }
++}
++static void put64(size_t off, uint64_t v) { memcpy(world + off, &v, sizeof v); }
++static void actor(size_t off, const char *name, uint32_t id, float y, size_t next) {
++    put64(off + 0x10, GUEST_LO + off + 0x100);
++    strcpy((char *)world + off + 0x100, name);
++    memcpy(world + off + 0x60, &id, sizeof id);
++    put64(off + 0x370, GUEST_LO + next + 0x368);
++    memcpy(world + off + 0x3b4, &y, sizeof y);
++}
++bool control_mem_peek(uint64_t addr, void *buf, size_t n) {
++    if (!have_core || addr == GUEST_LO + 0x3848) abort();  // no life read for the item
++    if (addr == ray_functions[RAY_INIT].address) {
++        if (n != 32) abort();
++        // First boot: unreadable. Second boot: readable but the hash is wrong.
++        memset(buf, 0, n);
++        return ++code_reads > 1;
++    }
++    if (addr < GUEST_LO || addr - GUEST_LO > sizeof world - n) return false;
++    memcpy(buf, world + (addr - GUEST_LO), n);
++    return true;
++}
++Cpu *kernel_current_cpu(void) { return &cpu; }
++void guest_call(Cpu *c, uint64_t addr) {
++    const int order[] = {RAY_INIT, RAY_LAYER, RAY_LAYER, RAY_LAYER, RAY_LAYER, RAY_ENDPOINTS, RAY_CAST, RAY_DESTROY};
++    const int layers[] = {8, 9, 10, 2};
++    int ray = ray_calls / 8, k = ray_calls++ % 8;
++    CHECK(have_core && addr == ray_functions[order[k]].address);
++    CHECK(!(c->sp & 15) && c->x[0] == c->sp + 0x200);
++    if (k == 0) {
++        CHECK(!c->x[1] && c->x[2] == 15);
++        CHECK(!memcmp((void *)(uintptr_t)c->x[0], (char[256]){0}, 256));
++    } else if (k < 5) CHECK(c->x[1] == layers[k - 1]);
++    else if (k == 5) {
++        float from[3], to[3];
++        memcpy(from, (void *)(uintptr_t)c->x[1], sizeof from);
++        memcpy(to, (void *)(uintptr_t)c->x[2], sizeof to);
++        CHECK(from[0] == 2 * (ray % 3 - 1) && from[2] == 2 * (ray / 3 - 1));
++        CHECK(to[0] == from[0] && to[2] == from[2] && from[1] == 30 && to[1] == -30);
++    } else if (k == 6) {
++        CHECK(!c->x[1]);
++        float fraction = (float)ray / 8;
++        memcpy((void *)(uintptr_t)(c->x[0] + 0x40), &fraction, sizeof fraction);
++        c->x[0] = ray == 1 ? 2 : 3;  // bit zero decides
++        if (interrupt) send_line("exit");
++        if (stall) {  // don't finish the ray until the presenter cancels it and releases the hold
++            pthread_mutex_lock(&queue_lock);
++            while (gate_on) pthread_cond_wait(&gate_changed, &queue_lock);
++            pthread_mutex_unlock(&queue_lock);
++        }
++    }
++    c->sp = c->x[7] = 0;  // check that every call sets sp and the gate restores the whole CPU
++}
++
++static void *simulate(void *arg) {
++    have_core = true;
++    do control_step_gate(); while (gate_on);
++    if (!have_core) abort();
++    return NULL;
++}
++static void run_batch(void) {
++    present = 1;
++    control_frame(present);  // through the first step 0
++    control_step_gate();  // entry
++    pthread_t thread;
++    if (pthread_create(&thread, NULL, simulate, NULL)) abort();
++    do control_frame(++present); while (step.request);
++    pthread_join(thread, NULL);
++    CHECK(!query.pending && !gate_on && !step.held && !gate.left);
++}
++static void held_reply(const char *line, const char *expected) {
++    send_line("step 0");
++    send_line(line);
++    send_line("step off");
++    run_batch();
++    reply_has("\"parked\":true");
++    reply_has(expected);
++    reply_has("\"held\":false");
++}
++static void test_surroundings(void) {
++    send_line("ground 1");
++    send_line("nearby 20");
++    send_line("step 0");
++    send_line("nearby 20");
++    send_line("ground 3");
++    send_line("step off");
++    run_batch();
++    reply_has("send step 0 first");
++    reply_has("send step 0 first");
++    reply_has("\"parked\":true");
++    reply_has("No world");
++    reply_has("No world");
++    reply_has("\"held\":false");
++
++    g_site.player_info = GUEST_LO;
++    put64(0, GUEST_LO + 0x100);
++    held_reply("nearby 1", "No Link");
++    put64(0x160, GUEST_LO + 0x1000);
++    memcpy(world + 0x18c, &(float){10}, 4);
++    actor(0x1000, "Other", 1, 10, 0x2000);
++    held_reply("ground 1", "No Link");
++    actor(0x1000, "GameROMPlayer", 1, 10, 0x2000);
++    actor(0x2000, "Enemy_Test", 2, 15, 0x4000);
++    put64(0x2848, 13);
++    put64(0x4370, GUEST_LO + 0x3368);
++    actor(0x3000, "Item_\"Test", 3, 12, 0x1000);
++    send_line("step 0");
++    send_line("nearby 5 1");
++    send_line("ground 1");
++    send_line("step");
++    send_line("step 2");
++    send_line("nearby 5");
++    send_line("step off");
++    run_batch();
++    reply_has("\"frame\":2,\"frames\":0,\"held\":true,\"parked\":true");
++    reply_has("\"total\":2,\"count\":1,\"actors\":[{\"name\":\"Item_\\\"Test\",\"id\":3,\"x\":0.000,\"y\":12.000,\"z\":0.000,\"dist\":2.000}]");
++    reply_has("unsupported game version");
++    CHECK(!ray_calls);
++    reply_has("\"frame\":2,\"held\":true");
++    reply_has("\"frame\":4,\"frames\":2,\"held\":true,\"parked\":true");
++    reply_has("\"dist\":5.000,\"life\":13}");
++    reply_has("\"held\":false");
++
++    held_reply("ground 1", "unsupported game version");
++    CHECK(code_reads == 1 && !ray_calls);
++    reset_ray_support();
++    held_reply("ground 1", "unsupported game version");
++    CHECK(code_reads == 2 && !ray_calls);
++    memset(world + 0x3100, 'a', 64);
++    held_reply("nearby 5", "Invalid actor list");  // no terminator
++    actor(0x3000, "Invalid\nname", 3, 12, 0x1000);
++    held_reply("nearby 5", "Invalid actor list");
++    actor(0x3000, "Item_Test", 3, 12, 0x3000);
++    held_reply("nearby 5", "Invalid actor list");  // cycle that never comes back to Link
++    put64(0x3370, 0);
++    held_reply("nearby 5", "Invalid actor list");
++    put64(0x3370, GUEST_LO + 0x1368);
++
++    // Stand in for a verified boot. All calls above and below use only the synthetic guest.
++    ray_support = 1;
++    cpu.sp = (uintptr_t)(stack + sizeof stack);
++    cpu.x[7] = 77;
++    Cpu saved = cpu;
++    const char *bad[] = {"ground 2", "ground 35", "ground 3 nan", "ground 3 1 0", "ground 3 1 1 401",
++                         "nearby 0", "nearby inf", "nearby 1001", "nearby 5 257", "nearby 2 1x"};
++    send_line("step 0");
++    for (size_t k = 0; k < sizeof bad / sizeof *bad; k++) send_line(bad[k]);
++    send_line("ground 3 2");
++    send_line("step off");
++    run_batch();
++    reply_has("\"parked\":true");
++    for (size_t k = 0; k < sizeof bad / sizeof *bad; k++) reply_has("Usage:");
++    reply_has("\"heights\":[30.000,null,15.000,7.500,0.000,-7.500,-15.000,-22.500,-30.000]");
++    reply_has("\"held\":false");
++    CHECK(ray_calls == 9 * 8 && !memcmp(&cpu, &saved, sizeof cpu));
++
++    for (int exiting = 0; exiting < 2; exiting++) {
++        stall = true;
++        interrupt = exiting;
++        ray_calls = 0;
++        send_line("step 0");
++        send_line("ground 3 2");
++        if (!exiting) send_line("step off");
++        run_batch();
++        reply_has("\"parked\":true");
++        reply_has(exiting ? "interrupted by exit" : "timed out");
++        reply_has(exiting ? "\"ok\":true" : "\"held\":false");
++        CHECK(query.cancelled && ray_calls == 8 && !memcmp(&cpu, &saved, sizeof cpu));
++        if (!exiting) held_reply("nearby 2", "\"total\":1,\"count\":1");
++    }
++    CHECK(!finished && !inflight);
++}
++
+ int main(int argc, char **argv) {
+     bool dev = argc > 1 && !strcmp(argv[1], "dev");
+     bool companion = argc > 1 && !strcmp(argv[1], "companion");
+@@ -128,10 +330,14 @@ int main(int argc, char **argv) {
+         expect("step 0", true, "step: socket only");
+         expect("step 4", true, "step: socket only");
+         expect("step", true, "step: socket only");
++        expect("nearby 10", true, "nearby: socket only");
++        expect("ground 3", true, "ground: socket only");
+         expect("secret 1 2 3", false, "ran: true");
+         expect("sneaky", false, "ran: true");
+     } else {
+         expect("step 0", true, "Unknown command: step");
++        expect("nearby 10", true, "Unknown command: nearby");
++        expect("ground 3", true, "Unknown command: ground");
+         expect("secret 1 2 3", true, "Unknown command: secret");
+         expect("sneaky", true, "Unknown command: sneaky");   // no flags written: developer only, never by accident
+         expect("ping", true, "Unknown command: ping");
+@@ -143,7 +349,7 @@ int main(int argc, char **argv) {
+         CHECK(!r.failed && r.text && !strcmp(r.text, "ran: true"));
+         control_console_free(&r);
+     } else {            // the companion socket: only the read-only commands, whatever else the console may run
+-        static const char *const refused[] = {"secret 1 2 3", "sneaky", "place", "echo x", "exit", "step 1"};
++        static const char *const refused[] = {"secret 1 2 3", "sneaky", "place", "echo x", "exit", "step 1", "nearby 10", "ground 3"};
+         for (size_t i = 0; i < sizeof refused / sizeof *refused; i++) {
+             ControlConsoleResult r;
+             control_exec_line(refused[i], false, &r);
+@@ -178,7 +384,7 @@ int main(int argc, char **argv) {
+     {
+         const char *names[16];
+         int n = control_console_names("", names, 16);
+-        CHECK(n == (dev ? 12 : 8));   // help, ping, exit and 9 test commands, or only the player safe ones (help, exit, 6 test ones)
++        CHECK(n == (dev ? 14 : 8));   // help, ping, exit and 11 test commands, or only the player safe ones
+         n = control_console_names("e", names, 16);
+         CHECK(n >= 1 && !strcmp(names[0], "echo"));
+         n = control_console_names("sec", names, 16);
+@@ -186,7 +392,7 @@ int main(int argc, char **argv) {
+         n = control_console_names("zzz", names, 16);
+         CHECK(n == 0);
+         n = control_console_names("", names, 2);
+-        CHECK(n == (dev ? 12 : 8));   // the count is the full count; only `max` pointers are written
++        CHECK(n == (dev ? 14 : 8));   // the count is the full count; only `max` pointers are written
+     }
+ 
+     // ---- the console's queue: lines run in control_frame(), results come back in order
+@@ -222,6 +428,7 @@ int main(int argc, char **argv) {
+         CHECK(!control_console_submit(huge));
+     }
+ 
++    if (dev) test_surroundings();
+     printf("%s: %d checks, %d failed\n", dev ? "dev" : companion ? "companion" : "player", checks, failures);
+     return failures ? 1 : 0;
+ }

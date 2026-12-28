@@ -41,3 +41,4 @@ config.local.toml
 # Local reference checkout of the port (not ours to publish; patches/ holds our changes)
 /.port-src/
 /.zig-cache/
+/.ref/
