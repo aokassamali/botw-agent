@@ -1,6 +1,6 @@
 # BotW agent: teach a model to play, then let a language model decide
 
-Status: approved 2026-12-27. M1 to M4 done; see Milestones.
+Status: approved 2026-12-27. M1 to M5 done; see Milestones.
 
 ## Goal
 
@@ -340,11 +340,13 @@ Build Savage Wind unchanged, with Asad's dump, on the development box.
 
 ### M3. The game waits for the model
 
-A `step <n>` command: advance exactly n frames, then hold.
+A `step <n>` command: advance exactly n game frames, then hold. (A game frame
+is one turn of the game's own loop. It usually shows one picture, but not
+always; see the appendix.)
 
 - Offline check: `pytest tests/test_step.py` passes against `FakeGame`.
 - Live check: `python -m botw.smoke --build ours --check step`: after
-  `step 20` the frame counter is up by exactly 20 and stays there for 2 real
+  `step 20` the game frame counter is up by exactly 20 and stays there for 2 real
   seconds; Link's running distance over 30 game frames matches the free-running
   figure (8.46 units) within 1%.
 
@@ -364,12 +366,14 @@ around him). Both answer only while the game is held by `step`.
 ### M5. New game, saves and the save pool
 
 `saves.py`: start a new game and get through the opening by script; trigger a
-save; copy it into the pool; start a copy from any pooled save.
+save; copy it into the pool; start a copy from any pooled save. A `save`
+command asks the game for one of its own autosaves; `state` also reports the
+running cutscene or event.
 
 - Offline check: `pytest tests/test_saves.py` passes.
-- Live check: `python -m botw.smoke --check saves`: a new game reaches free
-  movement outside the first cave without a person; a save taken there is
-  restored 5 times out of 5 with the position matching.
+- Live check: `python -m botw.smoke --build ours --check saves`: a new game
+  reaches free movement outside the first cave without a person; a save taken
+  there is restored 5 times out of 5 with the position matching.
 
 ### M6. Many copies as one environment
 
@@ -798,13 +802,80 @@ port is `patches/0002-surroundings.patch`, applied after 0001.
   `nearby` on every action cost under a tenth of the speed.
 - The stick is relative to the camera. `botw/walk.py` measures the mapping by
   pushing the stick and watching where Link goes, then steers to a point;
-  later milestones can reuse `walk_to`.
+  later milestones can reuse `walk_to`. (Changed in M5: it now reads the
+  camera instead; see below.)
 - Not covered yet: water. The collision rays use the ground layers only, and
   rivers and lakes are kept in separate water height files in the dump
   (`Terrain/A/MainField/*.water.extm.sstera`), not in the collision world.
   The terrain height files can be decoded too (layout checked against the
   game: 250.182 against Link's 250.184), which gives heights without a running
   game if that is ever wanted. Shrine interiors have not been tried.
+
+New game, saves and the save pool for M5 (2026-12-28, on box C). Three more
+patches: `0003-step-game-frames.patch`, `0004-state-event.patch` and
+`0005-save-command.patch`.
+
+- A fault in M3's `step` showed up first. When a cutscene or event starts, the
+  game runs a frame without showing a picture. M3 counted pictures as well as
+  game frames, so a step that crossed such a frame waited for ever. Patch 0003
+  makes the game frame the only count: `step n` is n turns of the game's loop,
+  button and stick durations count game frames, and the answer no longer
+  needs a picture. `state` and `step` report both counters (`game_frame`,
+  `frame`). Timeouts answer with an error instead of hanging. The first event
+  of a new game skips exactly two pictures; the pause menu runs two game
+  frames per picture.
+- Speed after that change, same measure as M3 (`step 4` + `pos` + `camera`):
+  59 actions a second, 236 game frames a second (was 42 and 169). The step,
+  surroundings and smoke checks pass unchanged on the five-patch build, with
+  stepped and free-running distances still equal to six decimal places.
+- New game: with an empty save folder the game skips the title menu and
+  starts a new game by itself; Link is under control in the Shrine of
+  Resurrection about 11 seconds after launch.
+- The opening by script (`saves.play_opening`), seven stages, each checking
+  what it expects: wait out the first cutscene; walk to the pedestal, face it
+  and press A (Sheikah Slate); walk through the first door to the terminal
+  and press A (second door); walk up the stairs to the rock wall; hold the
+  stick toward the exit and press X to climb; press A through the exit
+  cutscenes; check Link moves freely outside. About 14,900 game frames, 63
+  seconds on the box, every stage first try in five runs out of five, ending
+  at (-1024.45, 252.65, 1799.87). Text boxes are passed by pressing A every 12
+  frames while `state` reports an event.
+- The two chests in the second room (the old shirt and trousers) are not
+  opened. Link leaves the cave in his shorts. To be decided with the skills
+  (M8) or left to the players.
+- Walking: the M4 walker learnt its stick direction from how Link moved. In
+  the corridor behind the first door he slides along the wall whatever the
+  stick says, the estimate drifted about 60 degrees, and the walker pushed him
+  into a ledge. It now reads the camera at every stride (stick up moves Link
+  along the camera's view direction) and learns nothing.
+- Saving: the port already had a way to ask the game for one of its own
+  autosaves (for its achievements feature). Patch 0005 adds a `save` command
+  that makes that request on the game's thread, and two counters in `state`.
+  `saves.save_now` sends it and steps until the save file has changed and
+  settled: 100 game frames, under half a second. The game refuses during
+  events and where it does not allow saving.
+- The pause menu route (Plus, R, A, Up, A, then B) also works and is kept as
+  the fallback, but under stepping each press needs about 240 game frames for
+  the menu to finish moving; sooner presses are dropped. The dialog opens with
+  Cancel selected, hence the Up.
+- The game also saves by itself at story points (new game start, leaving the
+  cave). A save folder holds up to six slots of about 1 MB; "Continue" loads
+  the newest. A manual save always overwrites the same slot.
+- The pool (`saves.SavePool`): an entry is a copy of the whole save folder
+  plus a small file with the position and hour. Starting from an entry copies
+  it into a fresh folder for that launch. Entries live on the box under the
+  game folder, never in the repository. The check left one entry,
+  `plateau-start`, for later milestones.
+- Restore accuracy: ten restores in two runs landed within 0.006 units of the
+  saved position, the same place every time. A restore takes 40 seconds, the
+  same as any load.
+- After a load an event (`Demo025_0`) runs for 165 to 280 game frames and
+  input is ignored. It starts at once or up to 50 frames after the world
+  appears. `Game.enter_world` now waits it out before handing the game over.
+- `state` reports `event` (name of the running cutscene or event, empty when
+  none), `movie`, `game_menu`, `save_requests` and `save_writes`. The event
+  name is what later milestones use to know that the game has taken control
+  away from the player.
 
 The control socket offers more than the docs list (full list saved in
 `~/savagewind-linux/cloud-results/control-commands.txt`):

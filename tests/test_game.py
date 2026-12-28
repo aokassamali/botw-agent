@@ -39,8 +39,8 @@ def assert_gone(pid):
 
 def wait_frames(game, count):
     end = time.monotonic() + 2
-    target = game.state()["frame"] + count
-    while game.state()["frame"] < target:
+    target = game.state()["game_frame"] + count
+    while game.state()["game_frame"] < target:
         assert time.monotonic() < end, "frame counter stalled"
         time.sleep(0.01)
 
@@ -208,7 +208,8 @@ def test_movement_and_expiry(game, step, x, y):
         assert controls["l.held"] is False
         wait_frames(game, count + 1)
         end = game.pos()
-        assert end["x"] - start["x"] == pytest.approx(8.46 * x, abs=0.01)
+        # At yaw zero the camera looks along +z and its right vector is -x.
+        assert end["x"] - start["x"] == pytest.approx(-8.46 * x, abs=0.01)
         assert end["z"] - start["z"] == pytest.approx(8.46 * y, abs=0.01)
         controls = game.data("input")
         assert controls["l.x"] == controls["l.y"] == 0

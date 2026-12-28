@@ -7,7 +7,7 @@ import pytest
 from botw import smoke
 from botw.fake_game import FakeGame, fake_config
 from botw.game import Game, GameError, Ground, group_alive
-from botw.walk import Steering, calibrate, walk_to
+from botw.walk import walk_to
 
 
 @pytest.fixture
@@ -45,7 +45,7 @@ def test_nearby_and_pipeline(game):
     step, raw, grid, status, advanced, limited = game.ask_many([
         "step 0", "nearby 150", "ground 1", "step", "step 4", "nearby 150 1",
     ])
-    assert step["frame"] == status["frame"] == advanced["frame"] - 4
+    assert step["game_frame"] == status["game_frame"] == advanced["game_frame"] - 4
     assert step["parked"] and status["held"] and advanced["parked"]
     assert set(raw) == {"x", "y", "z", "count", "total", "actors"}
     assert (raw["x"], raw["y"], raw["z"]) == (0, 0, 0)
@@ -162,14 +162,11 @@ def test_bilinear_and_edges():
         grid.heights[j][i] = height
 
 
-@pytest.mark.parametrize("mirror", [False, True])
-def test_walker_measures_axes_and_tracks_turns(tmp_path, mirror):
-    with Game(fake_config(tmp_path, extra_env={"BOTW_FAKE_MIRROR_STICK": str(int(mirror))})) as game:
+@pytest.mark.parametrize("yaw", [105, -60])
+def test_walker_reads_camera_each_stride_and_tracks_turns(tmp_path, yaw):
+    with Game(fake_config(tmp_path)) as game:
         game.step(0)
-        game.look(105, 0)
-        steering = calibrate(game)
-        assert steering.handedness == (-1 if mirror else 1)
-        # Turn the camera a little further on every steering correction.
+        game.look(yaw, -20)
         real_step = game.step
         turns = []
 
@@ -177,11 +174,14 @@ def test_walker_measures_axes_and_tracks_turns(tmp_path, mirror):
             if n != 1:
                 assert 4 <= n <= 8
                 turns.append(n)
-                game.look(105 + len(turns) * 12, 0)
+                game.look(yaw + len(turns) * 12, -20)
             return real_step(n)
 
-        with patch.object(game, "step", step), patch("time.sleep", side_effect=AssertionError):
-            pos = walk_to(game, -9, -12, steering)
+        with (patch.object(game, "step", step), patch("time.sleep", side_effect=AssertionError),
+              patch.object(game, "ask_many", wraps=game.ask_many) as batches):
+            pos = walk_to(game, -9, -12)
+        assert batches.call_count >= len(turns)
+        assert all(call.args[0] == ["pos", "camera"] for call in batches.call_args_list)
         assert len(turns) > 4
         assert pos == game.pos()
         assert math.dist((pos["x"], pos["z"]), (-9, -12)) <= 0.75
@@ -189,38 +189,72 @@ def test_walker_measures_axes_and_tracks_turns(tmp_path, mirror):
 
 
 def test_walker_abandons_blocked_and_very_long_walks(game):
-    game.step(0)
-    steering = calibrate(game)
-    frame = game.step_status()["frame"]
-    assert walk_to(game, 15, 0, steering) is None  # the fake's wall
-    next_frame = game.step_status()["frame"]
+    frame = game.step(0)["game_frame"]
+    assert walk_to(game, 15, 0) is None  # the fake's wall
+    next_frame = game.step_status()["game_frame"]
     assert 60 <= next_frame - frame < 160
     assert not game.data("input")["l.held"]
-    assert walk_to(game, -500, 0, steering) is None
-    assert 590 <= game.step_status()["frame"] - next_frame <= 600
+    assert walk_to(game, -500, 0) is None
+    assert 590 <= game.step_status()["game_frame"] - next_frame <= 600
     assert not game.data("input")["l.held"]
 
 
-def test_standalone_walk_calibrates_only_if_needed(game):
-    frame = game.step(0)["frame"]
+def test_standalone_walk_has_no_probing_strides(game):
+    frame = game.step(0)["game_frame"]
     assert walk_to(game, 0, 0) == game.pos()
-    assert game.step_status()["frame"] == frame + 3
+    assert game.step_status()["game_frame"] == frame + 3
     game.look(-60, 0)
-    pos = walk_to(game, 2, -7)
+    with patch.object(game, "stick", wraps=game.stick) as stick:
+        pos = walk_to(game, 2, -7)
+    _, right, forward = stick.call_args_list[0].args
+    bearing = math.atan2(-7, 2)
+    angle = math.radians(240) - bearing
+    assert (right, forward) == pytest.approx((math.cos(angle), math.sin(angle)))
     assert math.dist((pos["x"], pos["z"]), (2, -7)) <= 0.75
+
+
+def test_corridor_sliding_does_not_turn_the_steering(tmp_path):
+    with Game(fake_config(tmp_path, extra_env={"BOTW_FAKE_CORRIDOR": "1"})) as game:
+        game.step(0)
+        stick = game.stick
+        constrained = []
+
+        def record(side, right, forward, frames=None):
+            pos = game.pos()
+            if pos["z"] < 10 and (right or forward):
+                assert pos["x"] == 0
+                constrained.append(pos["z"])
+                # Link slides straight ahead even though the target is off to his right.
+                assert right / forward == pytest.approx(10 / (14 - pos["z"]))
+            return stick(side, right, forward, frames)
+
+        with patch.object(game, "stick", record):
+            end = walk_to(game, -10, 14)
+        assert len(constrained) >= 5 and max(constrained) > 8
+        assert math.dist((end["x"], end["z"]), (-10, 14)) <= 0.75
+
+
+def test_wrong_stick_mapping_is_reported_as_blocked(game):
+    start = game.step(0)["game_frame"]
+    stick = game.stick
+    with patch.object(game, "stick", lambda side, x, y: stick(side, -x, y)):
+        assert walk_to(game, -8, 0) is None
+    assert game.pos()["x"] > 0
+    assert 60 <= game.step_status()["game_frame"] - start < 80
+    assert not game.data("input")["l.held"]
 
 
 def test_walker_waits_for_rest_and_releases_on_error():
     game = Mock()
     game.step.return_value = dict(held=True, parked=True, frames=1)
+    game.ask_many.return_value = [dict(x=0.6, y=2, z=0), dict(dx=0, dz=1)]
     game.pos.side_effect = [dict(x=x, y=y, z=0) for x, y in
-                            [(0.6, 2), (0.5, 2), (0.5, 1), (0.5, 1), (0.5, 1), (0.5, 1)]]
-    assert walk_to(game, 0, 0, Steering(0, 1)) == dict(x=0.5, y=1, z=0)
+                            [(0.5, 2), (0.5, 1), (0.5, 1), (0.5, 1), (0.5, 1)]]
+    assert walk_to(game, 0, 0) == dict(x=0.5, y=1, z=0)
     assert game.step.call_count == 5
-    game.pos.side_effect = [dict(x=0, y=0, z=0)]
     game.step.side_effect = GameError("lost hold")
     with pytest.raises(GameError, match="lost hold"):
-        walk_to(game, 10, 0, Steering(0, 1))
+        walk_to(game, 10, 0)
     game.stick.assert_called_with("l", 0, 0)
 
 
@@ -258,8 +292,8 @@ def test_nearby_checks_reject_bad_readings(bad):
 
 
 @pytest.mark.parametrize("switch, passed, message", [
-    ({}, True, "handedness +1"),
-    ({"BOTW_FAKE_MIRROR_STICK": "1"}, True, "handedness -1"),
+    ({}, True, "Target ("),
+    ({"BOTW_FAKE_SKIP_PRESENT_EVERY": "2"}, True, "Target ("),
     ({"BOTW_FAKE_NO_ENEMY": "1"}, False, "No live enemy"),
     ({"BOTW_FAKE_GROUND_OFFSET": "-2"}, False, "Ground centre"),
 ])
@@ -305,9 +339,9 @@ def test_retries_blocked_target_and_compares_original_grid(game):
     grid = game.ground(17, 2)
     calls = []
 
-    def blocked_once(game, x, z, steering):
+    def blocked_once(game, x, z):
         calls.append((x, z))
-        return None if len(calls) == 1 else walk_to(game, x, z, steering)
+        return None if len(calls) == 1 else walk_to(game, x, z)
 
     metrics = {}
     with patch.object(smoke, "walk_to", blocked_once), patch.object(game, "ground", side_effect=AssertionError):
@@ -345,7 +379,7 @@ def test_eight_attempts_max_and_bad_arrival_fails_immediately(game):
             smoke._walk_grid(game, grid, {})
         assert walk.call_count == 8
 
-    def wrong_height(game, x, z, steering):
+    def wrong_height(game, x, z):
         return dict(x=x, y=grid.height_at(x, z) + 0.51, z=z)
 
     with patch.object(smoke, "walk_to", side_effect=wrong_height) as walk:

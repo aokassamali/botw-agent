@@ -16,26 +16,26 @@ def game(tmp_path):
 
 def test_exact_count_and_hold(game, tmp_path):
     assert game.step_status()["held"] is False
-    running = game.state()["frame"]
+    running = game.state()["game_frame"]
     held = game.step(0)
-    frame = held["frame"]
-    assert frame >= running  # entering a hold can take another present or two
-    assert held == dict(frame=frame, frames=0, held=True, parked=True)
+    frame = held["game_frame"]
+    assert frame >= running
+    assert held == dict(frame=frame, game_frame=frame, frames=0, held=True, parked=True)
     game.stick("l", 0, 1)
     game.hold("x")
-    assert game.step(20) == dict(frame=frame + 20, frames=20, held=True, parked=True)
+    assert game.step(20) == dict(frame=frame + 20, game_frame=frame + 20, frames=20, held=True, parked=True)
     before = game.read()
-    assert before["frame"] == frame + 20
+    assert before["game_frame"] == frame + 20
     assert before["pos"]["z"] > 0
     time.sleep(0.3)
     assert game.read() == before
-    assert game.step_status() == dict(frame=frame + 20, held=True)
+    assert game.step_status() == dict(frame=frame + 20, game_frame=frame + 20, held=True)
     assert game.data("input")["x"]
     assert game.data("time")["hour"] == game.state()["hour"]
     assert game.screenshot(tmp_path / "held.png").is_file()
-    assert game.step(0)["frame"] == frame + 20
+    assert game.step(0)["game_frame"] == frame + 20
     game.release()
-    assert game.step(1)["frame"] == frame + 21
+    assert game.step(1)["game_frame"] == frame + 21
     assert not game.data("input")["x"]
     assert game.pos() == before["pos"]
 
@@ -43,10 +43,10 @@ def test_exact_count_and_hold(game, tmp_path):
 def test_free_run(game):
     held = game.step(0)
     game.stick("l", 0, 1)
-    assert game.free_run() == dict(frame=held["frame"], held=False)
+    assert game.free_run() == dict(frame=held["frame"], game_frame=held["game_frame"], held=False)
     assert game.step_status()["held"] is False
     deadline = time.monotonic() + 1
-    while game.state()["frame"] == held["frame"]:
+    while game.state()["game_frame"] == held["game_frame"]:
         assert time.monotonic() < deadline
         time.sleep(0.01)
     assert game.pos()["z"] > 0
@@ -56,10 +56,10 @@ def test_in_process_hold_without_client(tmp_path):
     config = fake_config(tmp_path)
     fake = FakeGame(data_dir=config.data_dir, no_listen=config.control_stdio)
     # Start held even when this sandbox disallows a listener.
-    held_frame = fake._command("step", "4")["frame"]
+    held_frame = fake._command("step", "4")["game_frame"]
     with fake:
         time.sleep(0.08)
-        assert fake.frame == held_frame
+        assert fake.game_frame == held_frame
         if fake.no_listen:
             fake._command("step", "off")
         else:
@@ -67,15 +67,15 @@ def test_in_process_hold_without_client(tmp_path):
             client = Game(config)
             try:
                 client.connect(timeout=1)
-                assert client.step_status() == dict(frame=held_frame, held=True)
+                assert client.step_status() == dict(frame=held_frame, game_frame=held_frame, held=True)
                 client.free_run()
             finally:
                 client._disconnect()
         deadline = time.monotonic() + 1
-        while fake.frame == held_frame:
+        while fake.game_frame == held_frame:
             assert time.monotonic() < deadline
             time.sleep(0.01)
-        assert fake.frame > held_frame
+        assert fake.game_frame > held_frame
 
 
 @pytest.mark.parametrize("fixed_step", [20, 30])
@@ -99,18 +99,64 @@ def test_stick_distance_and_expiry(tmp_path, fixed_step):
 
 
 def test_pipeline(game):
-    frame = game.step(0)["frame"]
+    frame = game.step(0)["game_frame"]
     game.stick("l", 0, 1)
     with patch.object(game, "_send", wraps=game._send) as send:
         stepped, pos, state = game.ask_many(["step 4", "pos", "state"], timeout=2)
         send.assert_called_once_with("step 4\npos\nstate", 2)
-    assert stepped["frame"] == state["frame"] == frame + 4
+    assert stepped["game_frame"] == state["game_frame"] == frame + 4
     assert pos == game.pos()
     assert pos["z"] == pytest.approx(4 * 8.46 / 30)
     a, p, b, camera = game.ask_many(["step 1", "pos", "step 2", "camera"])
-    assert a["frame"] == frame + 5 and b["frame"] == frame + 7
+    assert a["game_frame"] == frame + 5 and b["game_frame"] == frame + 7
     assert p["z"] == pytest.approx(5 * 8.46 / 30)
     assert camera == game.camera()
+
+
+@pytest.mark.parametrize("skip", [1, 2, 5])
+def test_skipped_presents_and_input(tmp_path, skip):
+    with Game(fake_config(tmp_path, extra_env={"BOTW_FAKE_SKIP_PRESENT_EVERY": str(skip)})) as game:
+        start = game.step(0)
+        press = game.press("a", 4)
+        stick = game.stick("l", 0, 1, 4)
+        for command in (press, stick):
+            assert command["frame"] == start["frame"]
+            assert command["apply_frame"] == start["game_frame"] + 1
+            assert command["frames"] == 4
+        first, active, fourth, expired, status, state = game.ask_many([
+            "step 1", "input", "step 3", "input", "step", "state",
+        ])
+        assert active["a"] and active["l.y"] == 1
+        assert not expired["a"] and expired["l.y"] == 0
+        assert first["game_frame"] == start["game_frame"] + 1
+        assert fourth["game_frame"] == start["game_frame"] + 4
+        assert fourth["held"] and fourth["parked"]
+        for reply in (first, fourth, status, state, game.read()):
+            assert reply["frame"] == reply["game_frame"] - reply["game_frame"] // skip
+        assert status["game_frame"] == state["game_frame"] == fourth["game_frame"]
+        pos = game.pos()
+        assert pos["z"] == pytest.approx(4 * 8.46 / 30)
+        game.step(8)
+        assert game.pos() == pos
+        released = game.free_run()
+        assert released["game_frame"] == start["game_frame"] + 12
+        time.sleep(0.05)
+        running = game.state()
+        assert running["game_frame"] > released["game_frame"]
+        assert running["frame"] == running["game_frame"] - running["game_frame"] // skip
+
+
+def test_step_partitions_with_skipped_presents():
+    def play(parts):
+        fake = FakeGame(skip_present_every=3)
+        fake._world_at = 0
+        fake._command("step", "0")
+        fake._command("stick", "l", "0", "1", "12")
+        for n in parts:
+            fake._command("step", str(n))
+        return fake.game_frame, fake.frame, fake.z, fake.sticks
+
+    assert play([12]) == play([1] * 12) == play([5, 7]) == (12, 8, 12 * 8.46 / 30, {})
 
 
 def test_batch_drains_replies_on_error(game):
@@ -143,14 +189,14 @@ def test_step_arguments_and_timeout(game):
             with pytest.raises(ValueError):
                 game.step(bad)
         send.assert_not_called()
-        frame = game.step(0, timeout=3)["frame"]
+        frame = game.step(0, timeout=3)["game_frame"]
         send.assert_called_once_with("step 0", 3)
-        assert game.step(100000)["frame"] == frame + 100000
+        assert game.step(100000)["game_frame"] == frame + 100000
         send.assert_called_with("step 100000", game.config.io_timeout + 100000 * 0.25)
     for bad in ("-1", "+1", "1.5", "100001", "1 2", "off 1", "on"):
         with pytest.raises(GameError, match="Usage: step"):
             game.data(f"step {bad}")
-    assert game.step_status() == dict(frame=frame + 100000, held=True)
+    assert game.step_status() == dict(frame=frame + 100000, game_frame=frame + 100000, held=True)
 
 
 def test_batch_timeout_disconnects(tmp_path):

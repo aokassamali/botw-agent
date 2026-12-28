@@ -92,7 +92,7 @@ class GameConfig:
     time: float | None = None
     gpu: int | None = None
     cpus: str | list[int] | None = None
-    extra_env: dict[str, str] = field(default_factory=dict)
+    extra_env: dict[str, str | None] = field(default_factory=dict)
     vk_driver_files: str = "/etc/vulkan/icd.d/nvidia_icd.json"
     display: bool = True
     wayland_display: str = "wl-botw"
@@ -138,7 +138,11 @@ class GameConfig:
         }.items():
             if value is not None:
                 env[name] = str(value)
-        env.update({k: str(v) for k, v in self.extra_env.items()})
+        for key, value in self.extra_env.items():
+            if value is None:
+                env.pop(key, None)  # also suppress an inherited test switch
+            else:
+                env[key] = str(value)
         return env
 
 
@@ -258,6 +262,47 @@ def _remaining(deadline, operation):
     return seconds
 
 
+@dataclass(frozen=True)
+class ReadyWait:
+    events: tuple[str, ...]
+    frames: int
+
+
+def wait_ready(game, frames=3000, *, initial_quiet=30) -> ReadyWait:
+    """Hold and wait for initial_quiet playable frames, or 30 after seeing an event. Leave held."""
+    if type(frames) is not int or frames <= 0:
+        raise ValueError("frames must be a positive integer")
+    if type(initial_quiet) is not int or initial_quiet <= 0:
+        raise ValueError("initial_quiet must be a positive integer")
+    hold = game.step(0)
+    if not hold.get("held") or not hold.get("parked"):
+        raise GameError(f"Could not hold the game while waiting for input ({hold})")
+    game.release()
+    state = game.state()
+    events = []
+    quiet = 0
+    for elapsed in range(frames + 1):
+        if not isinstance(state.get("event"), str) or "movie" not in state or "game_menu" not in state:
+            raise GameError("Waiting for input requires event, movie and game_menu in state (patch 0004)")
+        event = state["event"]
+        if event and (not events or events[-1] != event):
+            events.append(event)
+        if event or state["movie"] or state["game_menu"]:
+            quiet = 0
+        elif elapsed:
+            quiet += 1
+            if quiet == (30 if events else initial_quiet):
+                return ReadyWait(tuple(events), elapsed)
+        if elapsed == frames:
+            raise GameTimeout(f"Input not ready after {frames} game frames, events {events}, "
+                              f"last event {event!r}, movie={state['movie']}, "
+                              f"game_menu={state['game_menu']}, quiet frames={quiet}")
+        # Sample each frame so a short menu or movie resets the quiet interval.
+        step, state = game.ask_many(["step 1", "state"])
+        if not step.get("held") or not step.get("parked") or step.get("frames") != 1:
+            raise GameError(f"Lost the step hold while waiting for input ({step})")
+
+
 class Game:
     def __init__(self, config: GameConfig):
         self.config = config
@@ -268,6 +313,8 @@ class Game:
         self.save_dir = None
         self.log_path = None
         self.time_to_world = None
+        self.load_wait = None
+        self._from_save = False
         self._started = None
 
     def alive(self):
@@ -278,6 +325,7 @@ class Game:
             raise GameError("Stop this copy before starting it again")
         c = self.config
         self.time_to_world = None
+        self.load_wait = None
         self._started = time.monotonic()
         work = c.scratch_dir / f"copy-{c.port:d}"
         if work.exists():
@@ -289,6 +337,7 @@ class Game:
             self.save_dir.mkdir()
         else:
             shutil.copytree(c.base_save_dir, self.save_dir)
+        self._from_save = any(self.save_dir.glob("save_0/[0-5]/game_data.sav"))
         cmd = c.app_command
         if c.cpus:
             ids = c.cpus if isinstance(c.cpus, str) else ",".join(map(str, c.cpus))
@@ -439,7 +488,11 @@ class Game:
         return results
 
     def step(self, n, *, timeout=None) -> dict:
-        """Enter a hold if running, then advance n frames. Return the final held frame and gate status."""
+        """Run n game frames and park at the next frame boundary. Zero just parks.
+
+        The reply's game_frame counts simulation frames. Its frame counts
+        presents, which can advance by less than n, even by zero.
+        """
         if type(n) is not int or not 0 <= n <= 100000:
             raise ValueError("step must be an integer from 0 to 100000")
         if timeout is None:
@@ -447,9 +500,11 @@ class Game:
         return self.data(f"step {n}", timeout=timeout)
 
     def free_run(self) -> dict:
+        """Resume and return the game_frame and frame counters at release."""
         return self.data("step off")
 
     def step_status(self) -> dict:
+        """Return held and both counters, game_frame and frame."""
         return self.data("step")
 
     def nearby(self, radius, limit=None, *, timeout=None) -> dict:
@@ -502,6 +557,13 @@ class Game:
                 pos = self.pos(timeout=command_timeout())
                 if "x" in pos:
                     self.time_to_world = time.monotonic() - start
+                    # Continue can expose a position well before it accepts input. Older release
+                    # builds lack both the event fields and the step command.
+                    if self._from_save and "event" in self.state():
+                        # Demo025_0 can start up to 48 frames after the first hold.
+                        self.load_wait = wait_ready(self, initial_quiet=120)
+                        pos = self.data("pos")
+                        self.free_run()
                     return pos
 
     def launch(self, timeout=300, connect_timeout=180):
@@ -515,6 +577,12 @@ class Game:
             raise
 
     def state(self):
+        """Runtime state with frame (presents), game_frame and game_menu.
+
+        Patch 0004 adds movie and event. An empty event means idle, "?" means
+        an event is running but the name is unavailable. Patch 0005 adds
+        save_requests (control requests dispatched) and save_writes (all save-file writes).
+        """
         return self.data("state")
 
     def pos(self, *, timeout=None):
@@ -529,8 +597,11 @@ class Game:
     def read(self):
         state = self.state()
         pos = self.pos()
-        return dict(frame=state["frame"], pos=pos, stamina=pos.get("stamina"),
-                    camera=self.camera(), in_world="x" in pos)
+        reading = dict(frame=state["frame"], pos=pos, stamina=pos.get("stamina"),
+                       camera=self.camera(), in_world="x" in pos)
+        if "game_frame" in state:
+            reading["game_frame"] = state["game_frame"]
+        return reading
 
     @staticmethod
     def _button(button):
@@ -545,6 +616,7 @@ class Game:
         return frames
 
     def press(self, button, frames=3):
+        """Press for a duration in game frames, including any without presents."""
         return self.data(f"press {self._button(button)} {self._frames(frames)}")
 
     def hold(self, button):
@@ -554,6 +626,7 @@ class Game:
         return self.data(f"release {self._button(button)}")
 
     def stick(self, side, x, y, frames=None):
+        """Set a stick for a duration in game frames, or until changed."""
         if side not in ("l", "r") or not (-1 <= x <= 1 and -1 <= y <= 1):
             raise ValueError("Expected stick l or r and axes in [-1, 1]")
         duration = "" if frames is None else f" {self._frames(frames)}"

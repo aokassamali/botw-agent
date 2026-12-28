@@ -1,4 +1,4 @@
-"""Check one game at a time. Run with python -m botw.smoke [--check step|surroundings] [--fake]."""
+"""Check one game at a time. Run with python -m botw.smoke [--check step|surroundings|saves] [--fake]."""
 
 import argparse
 import json
@@ -15,7 +15,8 @@ from pathlib import Path
 
 from .fake_game import fake_config
 from .game import Compositor, Game, GameConfig, GameError, GameGone, GameTimeout, group_alive
-from .walk import ARRIVAL, calibrate, walk_to
+from .saves import SavePool, new_game, play_opening, save_now
+from .walk import ARRIVAL, walk_to
 
 
 report = partial(print, flush=True)
@@ -72,9 +73,11 @@ def walk(game):
     frames = round(1.5 * game.config.step)
     before = game.pos()
     game.stick("l", 0, 1, frames)
-    target = game.state()["frame"] + frames
+    state = game.state()
+    counter = "game_frame" if "game_frame" in state else "frame"
+    target = state[counter] + frames
     deadline = time.monotonic() + 15
-    while game.state()["frame"] <= target:
+    while game.state()[counter] <= target:
         if time.monotonic() >= deadline:
             raise GameTimeout("Frame counter stalled during walk")
         time.sleep(0.01)
@@ -84,52 +87,64 @@ def walk(game):
     return distance
 
 
-def _step(game, n, metrics, start=None):
+def _step_counts(game, n, metrics, start=None):
     try:
         reply = game.step(n)
     except GameError as exc:
         if "Unknown command: step" in str(exc):
             raise GameError("This build is unpatched (Unknown command: step)") from exc
         raise
-    return _step_frame(reply, n, metrics, start)
+    return _step_frame(reply, n, metrics, start), reply["frame"]
+
+
+def _step(game, n, metrics, start=None):
+    return _step_counts(game, n, metrics, start)[0]
 
 
 def _step_frame(reply, n, metrics, start):
-    frame = reply["frame"]
+    if "game_frame" not in reply:
+        raise GameError("The step check requires the game_frame counter from patch 0003")
+    frame = reply["game_frame"]
     if reply.get("held") is not True or reply.get("frames") != n:
         raise GameError(f"Unexpected step {n} reply {reply}")
     if start is not None and frame != start + n:
         raise GameError(f"step {n} from frame {start} ended at {frame}, expected {start + n}")
-    if not reply["parked"]:
-        metrics["unparked_frames"].append(frame)
-        report(f"Frame {frame}: guest did not park within 500 ms")
+    if not reply.get("parked"):
+        metrics.setdefault("unparked_frames", []).append(frame)
+        raise GameError(f"Game thread did not park at frame {frame}")
     return frame
 
 
 def _check_hold(game, metrics):
-    metrics["initial_frame"] = game.state()["frame"]
-    held = metrics["held_frame"] = _step(game, 0, metrics)
-    frame = metrics["step20_frame"] = _step(game, 20, metrics, held)
+    metrics["initial_frame"] = game.state().get("game_frame")
+    held, start_present = _step_counts(game, 0, metrics)
+    metrics.update(held_frame=held, held_present=start_present)
+    frame, present = _step_counts(game, 20, metrics, held)
+    metrics.update(step20_frame=frame, step20_present=present)
+    if not 0 <= present - start_present <= 20:
+        raise GameError(f"step 20 moved the present count from {start_present} to {present}")
     state, pos = game.ask_many(["state", "pos"])
-    metrics["state_frame"] = state["frame"]
-    if state["frame"] != frame:
-        raise GameError(f"state after step 20 reported frame {state['frame']}, expected {frame}")
+    metrics["state_frame"] = state["game_frame"]
+    if (state["game_frame"], state["frame"]) != (frame, present):
+        raise GameError(f"state after step 20 disagrees with game frame {frame}, present {present} ({state})")
     xyz = metrics["held_position"] = [pos[k] for k in ("x", "y", "z")]
     start = time.monotonic()
     for i in range(1, 9):
         time.sleep(max(0, start + 0.25 * i - time.monotonic()))
         state, pos = game.ask_many(["state", "pos"])
         current = [pos[k] for k in ("x", "y", "z")]
-        if state["frame"] != frame or current != xyz:
-            raise GameError(f"Hold changed from frame {frame} at {xyz} to {state['frame']} at {current}")
+        if (state["game_frame"], state["frame"], current) != (frame, present, xyz):
+            raise GameError(f"Hold changed from game frame {frame}, present {present} at {xyz} "
+                            f"to {state['game_frame']}, {state['frame']} at {current}")
         metrics["hold_samples"] = i
     metrics["hold_seconds"] = time.monotonic() - start
-    report(f"step 20 advanced {held} to {frame}, frame and position held for {metrics['hold_seconds']:.2f} s")
+    report(f"step 20 advanced game frames {held} to {frame}, presents {start_present} to {present}. "
+           f"Both counters and position held for {metrics['hold_seconds']:.2f} s")
 
     metrics["repeat_frames"] = []
     for _ in range(10):
         frame = _step(game, 1, metrics, frame)
-        observed = game.state()["frame"]
+        observed = game.state()["game_frame"]
         if observed != frame:
             raise GameError(f"state after step 1 reported frame {observed}, expected {frame}")
         metrics["repeat_frames"].append(frame)
@@ -205,12 +220,10 @@ def _stepped_reference(game, metrics):
 
 def _estimate_fps(game):
     state = game.state()
-    fps = state.get("fps")
-    if fps and math.isfinite(fps) and fps > 0:
-        return fps
+    # The reported fps measures presents. Size the sampling interval by simulation speed.
     start = time.monotonic()
     time.sleep(0.25)
-    frames = game.state()["frame"] - state["frame"]
+    frames = game.state()["game_frame"] - state["game_frame"]
     if frames <= 0:
         raise GameError("Cannot estimate free-running frame rate")
     return frames / (time.monotonic() - start)
@@ -387,9 +400,6 @@ def _walk_grid(game, grid, metrics):
     attempts = metrics["attempts"] = []
     comparisons = metrics["comparisons"] = []
     reached = []
-    steering = calibrate(game)
-    report(f"Stick calibration  rotation {math.degrees(steering.rotation):.1f} degrees  "
-           f"handedness {steering.handedness:+d}")
     while len(attempts) < 8 and len(reached) < 3:
         pos = game.pos()
         target = _choose_target(grid, pos, origin, attempts, reached)
@@ -399,7 +409,7 @@ def _walk_grid(game, grid, metrics):
             if target is None:
                 break
         attempts.append(target)
-        pos = walk_to(game, *target, steering)
+        pos = walk_to(game, *target)
         if pos is None:
             report(f"Abandoned target ({target[0]:.3f}, {target[1]:.3f}) after no progress or timeout")
             continue
@@ -430,7 +440,7 @@ def _check_surroundings(game, metrics):
     held = game.step(0)
     if not held["held"] or not held["parked"]:
         raise GameError(f"step 0 did not park both threads ({held})")
-    metrics["held_frame"] = held["frame"]
+    metrics["held_frame"] = held.get("game_frame", held["frame"])
     data = metrics["nearby"] = game.nearby(150)
     _check_nearby(data)
     grid = game.ground(17, 2)
@@ -468,9 +478,10 @@ def stop_game(game, result):
         result.setdefault("pid", proc.pid)
         leftover = proc.poll() is None or group_alive(proc.pid)
         result["leftover_processes"] |= leftover
-        if isinstance(result["step"], dict):
-            result["step"]["launches"].append(dict(pid=proc.pid, time_to_world=game.time_to_world,
-                                                    leftover_processes=leftover))
+        metrics = result.get("saves", result["step"])
+        if isinstance(metrics, dict):
+            metrics["launches"].append(dict(pid=proc.pid, time_to_world=game.time_to_world,
+                                            leftover_processes=leftover))
         if leftover:
             result["errors"].append("game process or group still running")
 
@@ -489,6 +500,81 @@ def _launch(config, args, result):
         yield game
     finally:
         stop_game(game, result)
+
+
+def _check_saves(config, args, result):
+    metrics = result["saves"] = dict(launches=[], timing={}, restores=[], load_waits=[], matches=0)
+    launch_options = dict(timeout=2, connect_timeout=3) if args.fake else {}
+    keep = getattr(args, "keep_pool_entry", None)
+    permanent = SavePool(config.root / "pool")
+    if keep is not None:
+        permanent.check_available(keep)
+
+    @contextmanager
+    def timed(part):
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            elapsed = time.monotonic() - start
+            metrics["timing"][part] = elapsed
+            report(f"{part} took {elapsed:.2f} s")
+
+    @contextmanager
+    def running(game):
+        try:
+            yield game
+        finally:
+            stop_game(game, result)
+        if result["leftover_processes"]:
+            raise GameError("Stopping the saves check because the previous process is still running")
+
+    def position(game):
+        pos = game.data("pos")
+        return {k: pos[k] for k in "xyz"}
+
+    config.scratch_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=config.scratch_dir, prefix="save-check-") as tmp:
+        pool = SavePool(tmp)
+        with timed("New game"):
+            game = new_game(config, **launch_options)
+        with running(game):
+            result["time_to_world"] = game.time_to_world
+            with timed("Opening"):
+                play_opening(game, log=report)
+            with timed("Walk to save point"):
+                # Move clear of the last autosave so restoring that slot would fail the comparison.
+                if walk_to(game, -1030.19, 1806.21) is None:
+                    raise GameError(f"Save point walk blocked at {position(game)}")
+            with timed("Save"):
+                saved = metrics["saved_position"] = position(game)
+                details = metrics["save"] = {}
+                slot = save_now(game, details=details)
+                metrics["slot"] = slot.name
+                if "fallback" in details:
+                    report(f"Used menu fallback after {details['fallback']}")
+                report(f"Saved slot {slot.name} at {saved} by {details['method']} in {details['frames']} game frames")
+            with timed("Pool copy"):
+                entry = pool.add(game, "opening", slot=slot.name)
+
+        for number in range(1, 6):
+            with timed(f"Restore {number}"), running(pool.start(entry.name, config, **launch_options)) as game:
+                wait = game.load_wait
+                metrics["load_waits"].append(dict(events=wait.events, frames=wait.frames))
+                report(f"Restore {number} load events {', '.join(wait.events) or 'none'}, "
+                       f"waited {wait.frames} game frames")
+                actual = position(game)
+                metrics["restores"].append(actual)
+                report(f"Restore {number} at {actual}")
+                if all(abs(actual[k] - saved[k]) <= 0.5 for k in "xyz"):
+                    metrics["matches"] += 1
+                else:
+                    result["errors"].append(f"Restore {number} at {actual} differs from {saved} by over 0.5")
+        if keep is not None and metrics["matches"] == 5:
+            with timed("Keep verified entry"):
+                permanent.copy_from(entry, keep)
+                metrics["kept"] = keep
+                report(f"Kept pool entry {keep}")
 
 
 def run_checks(config, args):
@@ -510,11 +596,15 @@ def run_checks(config, args):
     display = Compositor(config)
     try:
         display.start()
+        if check == "saves":
+            _check_saves(config, args, result)
+            return result
         with _launch(config, args, result) as game:
             if check_step:
                 _check_hold(game, metrics)
                 _check_cuts(game, metrics, result["errors"])
                 metrics["shot_frame"] = _stepped_reference(game, metrics)
+                metrics["shot_present"] = game.step_status()["frame"]
             elif check == "surroundings":
                 result["surroundings"] = {}
                 _check_surroundings(game, result["surroundings"])
@@ -530,7 +620,8 @@ def run_checks(config, args):
                     result["errors"].append("empty screenshot")
             if check_step:
                 status = game.step_status()
-                if not status["held"] or status["frame"] != metrics["shot_frame"]:
+                if (not status["held"] or status["game_frame"] != metrics["shot_frame"]
+                        or status["frame"] != metrics["shot_present"]):
                     result["errors"].append(f"game did not stay held during screenshot ({status})")
         if check_step and not result["leftover_processes"]:
             with _launch(config, args, result) as game:
@@ -583,13 +674,15 @@ def compare_baseline(result, path, tolerance):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", choices=("smoke", "step", "surroundings"), default="smoke")
+    parser.add_argument("--check", choices=("smoke", "step", "surroundings", "saves"), default="smoke")
     parser.add_argument("--build", choices=("release", "ours"), default="release")
     parser.add_argument("--minutes", type=float, default=2)
     parser.add_argument("--warmup", type=float, metavar="SECONDS",
                         help="Wait after world load before sampling (default 10, 0 with --fake)")
     parser.add_argument("--root", type=Path, default=os.getenv("BOTW_GAME_ROOT"))
     parser.add_argument("--save", type=Path, help="Base save directory (default <root>/save-test)")
+    parser.add_argument("--keep-pool-entry", metavar="NAME",
+                        help="Keep the verified save from --check saves in <root>/pool/NAME")
     parser.add_argument("--warp")
     parser.add_argument("--time", type=float, metavar="HOUR")
     parser.add_argument("--weather", type=int)
@@ -608,6 +701,10 @@ def main(argv=None):
                         help="Maximum spread in distance between step cuts (default 0.03 units)")
     parser.add_argument("--fake", action="store_true")
     args = parser.parse_args(argv)
+    if args.keep_pool_entry is not None and args.check != "saves":
+        parser.error("--keep-pool-entry requires --check saves")
+    if args.check == "saves":
+        args.warp = args.time = args.weather = args.save = None
     if not math.isfinite(args.minutes) or args.minutes < 0 or args.step <= 0:
         parser.error("minutes must be nonnegative and step must be positive")
     if args.warmup is None:
@@ -625,6 +722,8 @@ def main(argv=None):
     options = dict(warp=args.warp, time=args.time, weather=args.weather, step=args.step,
                    cpus=args.cpus, gpu=args.gpu)
     if args.fake:
+        if args.check != "saves" and args.save is None and args.warp is None:
+            options["warp"] = "plateau"
         with tempfile.TemporaryDirectory() as tmp:
             config = fake_config(args.root or tmp, port=args.port, base_save_dir=args.save, **options)
             result = run_checks(config, args)
@@ -651,6 +750,9 @@ def main(argv=None):
     leftover = "yes" if result["leftover_processes"] else "no"
     if args.check == "step":
         report(f"Summary: launches {len(result['step']['launches'])}, leftover processes {leftover}")
+    elif args.check == "saves":
+        metrics = result.get("saves", {})
+        report(f"Restored {metrics.get('matches', 0)} of 5 matching positions, leftover processes {leftover}")
     elif args.check == "surroundings":
         metrics = result.get("surroundings", {})
         report(f"Compared {len(metrics.get('comparisons', []))} targets in {len(metrics.get('attempts', []))} "

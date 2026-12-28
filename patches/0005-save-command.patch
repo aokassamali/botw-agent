@@ -1,0 +1,157 @@
+diff --git a/docs/CONTROL.md b/docs/CONTROL.md
+index 509db89..e6d9824 100644
+--- a/docs/CONTROL.md
++++ b/docs/CONTROL.md
+@@ -81,6 +81,7 @@ Most of them rely on addresses found in game version 1.9.0 and are untested on o
+ | `step [<frames 0-100000> \| off]` | Developer socket only. Advance this many game frames and hold. `step 0` just holds, `step off` lets it run again. With no argument show `game_frame`, `frame` and whether the game is held (`held`) |
+ | `nearby <radius> [max]` | Developer socket, while held. List actors within the radius of Link (over 0 to 1000 world units), nearest first, up to `max` (1–256, default 64). See "Surroundings" below |
+ | `ground <n> [spacing] [up] [down]` | Developer socket, while held. Return ground heights on an n by n grid around Link (`n` odd, 1–33). See "Surroundings" below |
++| `save` | While running or held, queue one request for the game's own autosave. Returns `available` immediately. See "Saving" below |
+ | `time [freeze \| unfreeze \| set <0-24> \| <0-24>]` | Show the hour of the day. `set <hour>` or just `<hour>` sets it and keeps the clock running or frozen as it was. `freeze` holds the current hour, `unfreeze` continues from it at the normal speed. It writes both `WM_Time` buffers and lifts the early game 11:00 clock cap, without touching the paraglider quest flag. `SAVAGEWIND_TEST_TIME` still holds its configured hour |
+ | `bloodmoon` | The game's own blood moon (runtime/blood_moon.c, Cheats > Blood moon now): the request waits until play resumes (console and menus closed, no loading screen or cutscene), then the game plays its cutscene and brings back the monsters and materials. An error outside the open world |
+ | `collectibles` | Cheat. The Korok seeds and shrines found, in all of Hyrule and by region, and the towers activated: the counts Collectible hints on the map uses (data: `state`, `koroks`, `shrines_found`, `shrines_cleared`, `towers`). The first call after a load may say `reading` while the game's files and memory are read (`runtime/collectibles.c`) |
+@@ -113,6 +114,17 @@ Most of them rely on addresses found in game version 1.9.0 and are untested on o
+ 
+ To use `goto` with a line from an issue, run it in developer mode: `swctl goto "swr:1 x=... y=... z=... yaw=... pitch=... hour=..."`.
+ 
++### Saving
++
++`save` returns `available: false` when the game version lacks the required sites. Otherwise it returns
++`available: true` and the game thread makes one request per command at its next tick in play with a save
++manager. At a hold, advance with `step` to let that happen. The achievement setting and its retries are
++independent. The game may decline a request, for example during an event or where saving is disabled.
++
++`state` reports `save_requests` (control requests actually made on the game thread) and `save_writes`
++(successful file writes under the save path, from any source) since boot. A single save can involve many
++writes. To check for a new slot or an overwrite, also check that its `game_data.sav` changed and settled.
++
+ ### Surroundings
+ 
+ Send `step 0` first and check that both `held` and `parked` are true. The game's main thread answers these two
+diff --git a/runtime/achievements_autosave.c b/runtime/achievements_autosave.c
+index 5afe1c0..b06d798 100644
+--- a/runtime/achievements_autosave.c
++++ b/runtime/achievements_autosave.c
+@@ -7,6 +7,7 @@
+ 
+ #include "achievements.h"
+ #include "benchmark.h"
++#include "control.h"
+ #include "game_sites.h"
+ #include "hle.h"
+ #include "platform.h"
+@@ -22,8 +23,14 @@ static _Atomic uint64_t want_ns;  // when an unlock asked for a save (0: none)
+ static _Atomic uint64_t saved_ns; // the last save write
+ static uint64_t last_try_ns;      // (the game thread's)
+ static int tries;
++// Developer requests are counted separately from achievement retries. The presenter queues them,
++// the game thread makes them, and the file service sees writes from all sources.
++static _Atomic uint64_t pending_saves, save_requests, save_writes;
+ 
+ RT_ON_RESET(ach_autosave_reset) {
++    atomic_store(&pending_saves, 0);
++    atomic_store(&save_requests, 0);
++    atomic_store(&save_writes, 0);
+     atomic_store(&want_ns, 0);
+     last_try_ns = 0, tries = 0;
+ }
+@@ -34,10 +41,39 @@ void ach_autosave_wanted(void) {
+     LOG("[achievements] autosave asked for (an achievement unlocked)\n");
+ }
+ 
+-void ach_autosave_note_write(void) { atomic_store(&saved_ns, plat_now_ns()); }
++void ach_autosave_note_write(void) {
++    atomic_store(&saved_ns, plat_now_ns());
++    atomic_fetch_add(&save_writes, 1);
++}
++
++bool control_save_request(void) {
++    if (!g_site.autosave_request || !g_site.save_mgr) return false;
++    atomic_fetch_add(&pending_saves, 1);
++    return true;
++}
++
++uint64_t control_save_requests(void) { return atomic_load(&save_requests); }
++uint64_t control_save_writes(void) { return atomic_load(&save_writes); }
++
++static void request_autosave(Cpu *c, uint64_t mgr) {
++    Cpu keep = *c;
++    c->x[0] = mgr, c->x[1] = 0, c->x[2] = 1;
++    guest_call(c, g_site.autosave_request);
++    *c = keep;
++}
+ 
+ // The game thread, once a frame in play (rt_item_tick)
+ void rt_ach_autosave_tick(Cpu *c) {
++    if (atomic_load_explicit(&pending_saves, memory_order_relaxed)) {
++        uint64_t mgr = LD64(g_site.save_mgr);
++        if (mgr) {
++            uint64_t count = atomic_exchange(&pending_saves, 0);
++            for (uint64_t i = 0; i < count; i++) {
++                atomic_fetch_add(&save_requests, 1);
++                request_autosave(c, mgr);
++            }
++        }
++    }
+     uint64_t w = atomic_load_explicit(&want_ns, memory_order_relaxed);
+     if (!w) return;
+     uint64_t now = plat_now_ns();
+@@ -59,10 +95,7 @@ void rt_ach_autosave_tick(Cpu *c) {
+     }
+     uint64_t mgr = LD64(g_site.save_mgr);
+     if (!mgr) return;
+-    Cpu keep = *c;
+-    c->x[0] = mgr, c->x[1] = 0, c->x[2] = 1;
+-    guest_call(c, g_site.autosave_request);
+-    *c = keep;
++    request_autosave(c, mgr);
+     tries++, last_try_ns = now;
+     LOG("[achievements] autosave requested (%d)\n", tries);
+ }
+diff --git a/runtime/control.h b/runtime/control.h
+index bd74c29..ff52fc9 100644
+--- a/runtime/control.h
++++ b/runtime/control.h
+@@ -59,6 +59,10 @@ void control_interrupt(void);  // wake both sides of a step for reboot or shutdo
+ void control_step_gate(void);  // the main thread, at the start of rt_vfr_update
+ void control_step(int argc, char **argv, ControlReply *r);  // the socket's step command (registered with the developer commands)
+ void control_surroundings(int argc, char **argv, ControlReply *r);  // nearby and ground, only at a hold
++// The game's own autosave, dispatched on the game thread (achievements_autosave.c).
++bool control_save_request(void);
++uint64_t control_save_requests(void);
++uint64_t control_save_writes(void);
+ 
+ // The game's commands (state, pos, camera, time, shot, ...), registered by control_init() through this.
+ void control_game_init(void);
+diff --git a/runtime/control_game.c b/runtime/control_game.c
+index eab9859..a6a3dbd 100644
+--- a/runtime/control_game.c
++++ b/runtime/control_game.c
+@@ -66,11 +66,19 @@ static void cmd_state(int argc, char **argv, ControlReply *r) {
+     framepace_event_name(event);
+     control_field_str(r, "event", event);
+     control_field_bool(r, "movie", framepace_movie_playing());
++    control_field_int(r, "save_requests", (int64_t)control_save_requests());
++    control_field_int(r, "save_writes", (int64_t)control_save_writes());
+     extern bool framepace_menu_ui(void), menu_is_open(void);
+     control_field_bool(r, "game_menu", framepace_menu_ui());  // (the pause menu, the map, the inventory: a game menu is up)
+     control_field_bool(r, "overlay_menu", menu_is_open());     // (Savage Wind's F1 menu)
+ }
+ 
++static void cmd_save(int argc, char **argv, ControlReply *r) {
++    (void)argv;
++    if (argc != 1) { control_fail(r, "Usage: save"); return; }
++    control_field_bool(r, "available", control_save_request());
++}
++
+ // ---- time [freeze | unfreeze | set <0-24> | <0-24>]: with no argument just the hour; a bare number is the same as set
+ static void cmd_time(int argc, char **argv, ControlReply *r) {
+     static const char *usage = "Usage: time [freeze | unfreeze | set <0-24> | <0-24>]";
+@@ -523,6 +531,7 @@ void control_game_init(void) {
+         {"step", "[<frames 0-100000> | off]", "Advance this many game frames then hold, resume (off) or show status (socket only)", control_step, 0},
+         {"nearby", "<radius> [max]", "List the nearest actors around Link while held (socket only)", control_surroundings, 0},
+         {"ground", "<n> [spacing] [up] [down]", "Sample ground heights around Link while held (socket only)", control_surroundings, 0},
++        {"save", "", "Ask the game for an autosave on its next tick in play", cmd_save, 0},
+         {"time", "[freeze | unfreeze | set <0-24> | <0-24>]", "Show or change the hour of the day", cmd_time, 0},
+         {"shot", "<file>", "Save a screenshot as PNG", cmd_shot, 0},
+         {"goto", "<x> <y> <z> | <swr:1 line> | <place>", "Go to coordinates, a place from pos or report, or a shrine, Korok, tower, stable, village by number or name", cmd_goto, 0},

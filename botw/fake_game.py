@@ -30,6 +30,13 @@ def _height(x, z):
     return slope + (8.0 if x >= WALL_X else 0.0)
 
 
+def _motion(yaw, right, forward):
+    """Horizontal displacement along the camera's right and forward vectors."""
+    angle = math.radians(yaw)
+    return (forward * math.sin(angle) - right * math.cos(angle),
+            forward * math.cos(angle) + right * math.sin(angle))
+
+
 def _integer(s, maximum):
     if not s.isascii() or not s.isdigit():
         raise ValueError
@@ -62,6 +69,10 @@ def fake_config(root, *, port=None, extra_env=None, **options):
         # Some offline runners forbid even a loopback listener.
         stdio = True
         env["BOTW_FAKE_STDIO"] = "1"
+    # Existing movement checks use the practice scene. An explicit empty save with no warp
+    # (as used by new_game) starts in the cave.
+    if "base_save_dir" not in options:
+        options.setdefault("warp", "plateau")
     defaults = dict(press_interval=0.02, poll_interval=0.01, io_timeout=1, stop_timeout=0.5)
     return GameConfig(
         root=root, app_command=[sys.executable, "-m", "botw.fake_game", "run"],
@@ -80,21 +91,234 @@ def _png():
             + chunk(b"IDAT", zlib.compress(b"\0\x38\x86\x52")) + chunk(b"IEND", b""))
 
 
+class _Story:
+    """Small frame-driven cave and System menu. All slot contents are synthetic."""
+
+    STAND = (-1124.96, 237.27, 1903.15)
+    TERMINAL = (-1096.05, 235.27, 1879.34)
+
+    def __init__(self, game, broken, miss_once):
+        self.game = game
+        self.broken = broken
+        self.misses = set(miss_once.split(","))
+        self.phase = "stand"
+        self.facing = (0, 1)
+        self.previous = set()
+        self.menu = ""
+        self.cooldown = self.writing = self.sequence = 0
+        self.event = "Demo102_0"
+        self.load_event_at = None
+        self.wait, self.taps = 42, 0
+        self.gap = 0
+        self.climbing = 0
+        self.profile = game.save_dir / "save_0"
+        if game.warp:
+            self.phase, self.event = "practice", ""
+            return
+        game.x, game.y, game.z = -1130.14, 237.38, 1914.19
+        for slot in self.profile.glob("[0-5]/game_data.sav"):
+            try:
+                record = json.loads(slot.read_text(encoding="utf-8"))
+            except (UnicodeError, ValueError):
+                continue
+            if not isinstance(record, dict) or record.get("fake_sequence", 0) <= self.sequence:
+                continue
+            self.sequence = record["fake_sequence"]
+            game.x, game.y, game.z = record["position"]
+            game.hour, self.phase = record["hour"], record["phase"]
+            self.event, self.wait = "Demo025_0", 199
+        if self.sequence and self.broken == "restore":
+            game.x += 2
+
+    def fail(self, stage):
+        if stage in self.misses:
+            self.misses.remove(stage)
+            return True
+        return self.broken == stage
+
+    def _write(self, partial=False, manual=False):
+        g = self.game
+        # Slot 2 is reused by the manual menu. Rotate the others for autosaves.
+        slot = self.profile / str(2 if manual else (0, 1, 3, 4, 5)[self.sequence % 5])
+        slot.mkdir(parents=True, exist_ok=True)
+        data = slot / "game_data.sav"
+        if partial:
+            data.write_text("{", encoding="utf-8")
+            g.save_writes += 1
+            return
+        self.sequence += 1
+        record = dict(fake_sequence=self.sequence, position=[g.x, g.y, g.z], hour=g.hour, phase=self.phase)
+        data.write_text(json.dumps(record), encoding="utf-8")
+        g.save_writes += 1
+        for filename in ("caption.sav", "caption.jpg"):
+            (slot / filename).write_text("fake", encoding="utf-8")
+        (self.profile / "option.sav").write_text("fake", encoding="utf-8")
+        (self.profile / "tracker").mkdir(exist_ok=True)
+
+    def actors(self):
+        yield "Obj_DRStoneStand", self.STAND
+        if self.broken != "first_door":
+            yield "Obj_StartPointShutter", (-1118.54, 237.44, 1900.10)
+        if self.phase != "stand":
+            if self.broken != "slate":
+                yield "Item_Conductor", (self.game.x, self.game.y + 0.5, self.game.z)
+            yield "FldObj_Terminal_A_01", self.TERMINAL
+            if self.broken != "second_door":
+                yield "Obj_StartPointShutter_B", (-1096.76, 235.37, 1873.20)
+
+    def _facing(self, target):
+        dx, dz = target[0] - self.game.x, target[2] - self.game.z
+        d = math.hypot(dx, dz)
+        return 0.15 < d < 1.8 and dz < 0 and (dx * self.facing[0] + dz * self.facing[1]) > 0.9 * d
+
+    def _dialogue(self, pressed):
+        g = self.game
+        if self.event == "Demo025_0" and self.broken == "ready":
+            return
+        if self.wait:
+            self.wait -= 1
+            return
+        if self.taps:
+            if "a" not in pressed or self.broken == "dialogue":
+                return
+            self.taps -= 1
+            self.wait = 6
+            return
+        event, self.event = self.event, ""
+        if event == "Demo102_0":
+            if self.broken == "start":
+                g.x += 10
+            self._write()
+        elif event == "Obj_DRStone_A_01":
+            self.phase = "terminal"
+            g.yaw = 35
+        elif event == "Demo701_0":
+            self.phase = "stairs"
+            g.x, g.y, g.z = -1099.6, 235.4, 1877.1
+            g.yaw = 138
+        elif event == "SDemo_D-6" and self.broken != "second_event":
+            self.gap = 8
+        elif event in ("SDemo_D-6", "Demo318_0"):
+            self.phase = "outside"
+            g.x, g.y, g.z = -1024.44, 252.64, 1799.84
+            self._write()
+
+    def _menu(self, pressed):
+        if self.cooldown:
+            self.cooldown -= 1
+            return
+        if "plus" in pressed and not self.menu and not self.fail("menu"):
+            self.menu = "inventory"
+        elif "r" in pressed and self.menu == "inventory":
+            self.menu = "system"
+        elif "a" in pressed and self.menu == "system":
+            self.menu = "cancel"
+        elif "up" in pressed and self.menu == "cancel":
+            self.menu = "confirm"
+        elif "a" in pressed and self.menu == "confirm":
+            self.menu = "saving"
+            if not self.fail("save"):
+                self.writing = 24
+        elif ("a" in pressed and self.menu == "cancel") or "b" in pressed:
+            self.menu = "" if self.menu in ("inventory", "system") else "system"
+        else:
+            return
+        self.cooldown = 200
+
+    def height(self, x, z):
+        if self.phase == "outside":
+            return 252.64 + 0.14 * (x + 1024.44)
+        if z > 1877:
+            return 237.38 - min(2.1, max(0, 1900 - z) * 0.10)
+        if z >= 1845.3:
+            return 235.4 + 5.9 * (1877 - z) / 31.7
+        return 245.3 + (1845.3 - z) * 0.15
+
+    def tick(self, frame):
+        g = self.game
+        active = {key for key, end in g.buttons.items() if frame <= end}
+        pressed = active - self.previous
+        self.previous = active
+        if frame == self.load_event_at:
+            self.event, self.load_event_at = "Demo025_0", None
+            return
+        if self.event:
+            self._dialogue(pressed)
+            return
+        if self.gap:
+            self.gap -= 1
+            if not self.gap:
+                self.event, self.wait, self.taps = "Demo318_0", 20, 4
+            return
+        if g.pending_saves and not self.menu:
+            g.save_requests += g.pending_saves
+            g.pending_saves = 0
+            if not g.ignore_save_request and not self.fail("save"):
+                self.writing = 24
+        if self.writing:
+            self.writing -= 1
+            manual = self.menu == "saving"
+            if self.writing in (16, 0):
+                self._write(partial=bool(self.writing), manual=manual)
+            if not self.writing and manual:
+                self.menu = "saved"
+        if self.menu or "plus" in pressed or self.cooldown:
+            self._menu(pressed)
+            return
+        if self.phase == "practice":
+            return  # The practice scene has its own movement and ground.
+        if "a" in pressed:
+            if self.phase == "stand" and self._facing(self.STAND) and not self.fail("stand"):
+                self.event, self.wait, self.taps = "Obj_DRStone_A_01", 12, 6
+                return
+            if self.phase == "terminal" and self._facing(self.TERMINAL) and not self.fail("terminal"):
+                self.event, self.wait, self.taps = "Demo701_0", 24, 9
+                return
+        lx, ly, end = g.sticks.get("l", (0, 0, 0))
+        if frame > end or not (lx or ly) or (self.phase == "outside" and self.broken == "movement"):
+            self.climbing = 0
+            return
+        dx, dz = _motion(g.yaw, lx, ly)
+        self.facing = dx / math.hypot(dx, dz), dz / math.hypot(dx, dz)
+        speed = 8.46 / (1.5 * g.step)
+        x, z = g.x + speed * dx, g.z + speed * dz
+        if self.phase == "stairs" and z < (1860 if self.broken == "stairs" else 1845.3):
+            if "x" in pressed and dz < -0.4 and not self.fail("wall"):
+                self.climbing = 1
+            if self.climbing and dz < 0:
+                self.climbing += 1
+                g.y = 241.3 + self.climbing / 4
+                if self.climbing >= 16:
+                    self.phase = "top"
+            return
+        g.x, g.y, g.z = x, self.height(x, z), z
+        if self.phase == "top" and z <= 1817 and self.broken != "exit":
+            self.event = "Demo318_0" if self.broken == "first_event" else "SDemo_D-6"
+            self.wait, self.taps = 18, 2
+            self.phase = "exiting"
+
+
 class FakeGame:
-    """Serve one client at a time. All durations except input counts are seconds."""
+    """Serve one client at a time. fps sets game speed in updates per second.
+
+    BOTW_FAKE_SKIP_PRESENT_EVERY=k drops the present on game frames k, 2k, ...
+    without changing simulation speed or the duration of scripted input.
+    BOTW_FAKE_LOAD_EVENT_DELAY=k starts Demo025_0 k game frames after the first hold.
+    """
 
     def __init__(
         self, *, port=0, step=20, data_dir=".", save_dir=None, warp=None, hour=10.0,
         fps=120, load_time=0.04, shot_delay=0.03, never_world=False,
         hang_after=None, ignore_exit=False, exit_after=None, no_shot=False, no_listen=False,
-        no_step=False, step_speed_scale=1.0, late_settle=False,
-        no_enemy=False, ground_offset=0.0, mirror_stick=False,
+        no_step=False, step_speed_scale=1.0, late_settle=False, skip_present_every=0,
+        no_enemy=False, ground_offset=0.0, corridor=False, broken="", miss_once="",
+        no_save_command=False, no_save_sites=False, ignore_save_request=False, load_event_delay=0,
     ):
         self.port = port
         self.step = step
         self.data_dir = Path(data_dir)
         self.save_dir = Path(save_dir) if save_dir else None
-        self.warp = warp or "plateau"
+        self.warp = warp
         self.hour = float(hour)
         self.fps = float(fps)
         self.load_time = load_time
@@ -110,18 +334,32 @@ class FakeGame:
         self.late_settle = late_settle
         self.no_enemy = no_enemy
         self.ground_offset = ground_offset
-        self.mirror_stick = mirror_stick
+        self.corridor = corridor
+        self.no_save_command = no_save_command
+        self.no_save_sites = no_save_sites
+        self.ignore_save_request = ignore_save_request
+        self.pending_saves = self.save_requests = self.save_writes = 0
         self._late_until = 0.0
         self.commands = 0
+        self.skip_present_every = skip_present_every
         self.frame = 0
+        self.game_frame = 0
         self.held = False
-        self._base_frame = 0
+        self._base_game_frame = 0
         self.x = self.y = self.z = 0.0
         self.yaw = self.pitch = 0.0
         self.buttons = {}
         self.sticks = {}
         self.settings = {"vsync": "on", "fps": "60"}
+        self.story = _Story(self, broken, miss_once) if self.save_dir else None
+        self.load_event_delay = 0
+        if self.story and self.story.event == "Demo025_0" and load_event_delay > 0:
+            self.story.event = ""
+            self.load_event_delay = load_event_delay
+        self._start = time.monotonic()
         self._world_at = math.inf
+        if self.story and self.story.event == "Demo102_0" and not self.never_world:
+            self._world_at = self._start + self.load_time
         self._shots = []
         self._done = threading.Event()
         self._thread = None
@@ -140,23 +378,34 @@ class FakeGame:
             hour=env.get("SAVAGEWIND_TEST_TIME", 10),
             fps=env.get("BOTW_FAKE_FPS", 120),
             load_time=float(env.get("BOTW_FAKE_LOAD_TIME", 0.04)),
+            load_event_delay=int(env.get("BOTW_FAKE_LOAD_EVENT_DELAY", 0)),
             never_world=env.get("BOTW_FAKE_NEVER_WORLD") == "1",
             hang_after=int(hang_after) if hang_after else None,
             ignore_exit=env.get("BOTW_FAKE_IGNORE_EXIT") == "1",
             exit_after=float(exit_after) if exit_after else None,
             no_shot=env.get("BOTW_FAKE_NO_SHOT") == "1",
             no_listen=env.get("BOTW_FAKE_NO_LISTEN") == "1",
+            skip_present_every=int(env.get("BOTW_FAKE_SKIP_PRESENT_EVERY", 0)),
             no_step=env.get("BOTW_FAKE_NO_STEP") == "1",
             step_speed_scale=float(env.get("BOTW_FAKE_STEP_SPEED_SCALE", 1)),
             late_settle=env.get("BOTW_FAKE_LATE_SETTLE") == "1",
+            broken=env.get("BOTW_FAKE_BREAK_STAGE", ""),
+            miss_once=env.get("BOTW_FAKE_MISS_ONCE", ""),
             no_enemy=env.get("BOTW_FAKE_NO_ENEMY") == "1",
             ground_offset=float(env.get("BOTW_FAKE_GROUND_OFFSET", 0)),
-            mirror_stick=env.get("BOTW_FAKE_MIRROR_STICK") == "1",
+            corridor=env.get("BOTW_FAKE_CORRIDOR") == "1",
+            no_save_command=env.get("BOTW_FAKE_NO_SAVE_COMMAND") == "1",
+            no_save_sites=env.get("BOTW_FAKE_NO_SAVE_SITES") == "1",
+            ignore_save_request=env.get("BOTW_FAKE_IGNORE_SAVE_REQUEST") == "1",
         )
 
     @property
     def hung(self):
         return self.hang_after is not None and self.commands >= self.hang_after
+
+    @property
+    def in_story(self):
+        return self.story is not None and self.story.phase != "practice"
 
     def _tick(self):
         now = time.monotonic()
@@ -165,19 +414,28 @@ class FakeGame:
         if self.hung:
             return
         if not self.held:
-            target = self._base_frame + int((now - self._base_time) * self.fps)
-            self._advance(target - self.frame, now)
+            target = self._base_game_frame + int((now - self._base_time) * self.fps)
+            self._advance(target - self.game_frame, now)
         # Screenshot writes take real time even while the frame clock is stopped.
         while self._shots and self._shots[0][0] <= now:
             _, path = self._shots.pop(0)
             path.write_bytes(_png())
 
     def _advance(self, count, now):
-        previous = self.frame
-        self.frame += count
-        if now >= self._world_at and "l" in self.sticks:
+        previous = self.game_frame
+        self.game_frame += count
+        k = self.skip_present_every
+        skipped = self.game_frame // k - previous // k if k > 0 else 0
+        self.frame += count - skipped
+        scripted = self.story and (self.in_story or self.story.event or self.story.load_event_at
+                                   or self.story.menu or self.story.cooldown
+                                   or self.story.writing or self.pending_saves or "plus" in self.buttons)
+        if scripted and now >= self._world_at:
+            for frame in range(previous + 1, self.game_frame + 1):
+                self.story.tick(frame)
+        elif now >= self._world_at and "l" in self.sticks:
             x, y, end = self.sticks["l"]
-            frames = min(self.frame, end) - previous
+            frames = min(self.game_frame, end) - previous
             # Compute from the stick's starting point so the result is identical
             # whether the clock advances one frame or many frames per tick.
             if self.held:
@@ -186,36 +444,42 @@ class FakeGame:
                 self._free_frames += frames
             moved = self._free_frames + self._stepped_frames * self.step_speed_scale
             distance = moved * 8.46 / (1.5 * self.step)
-            if self.mirror_stick:
-                x = -x
-            angle = math.radians(self.yaw)
-            dx = x * math.cos(angle) + y * math.sin(angle)
-            dz = y * math.cos(angle) - x * math.sin(angle)
-            self.x = min(self._stick_origin[0] + dx * distance, WALL_X - 0.01)
+            dx, dz = _motion(self.yaw, x, y)
+            # A narrow corridor constrains Link to its axis until he passes the end of the walls.
+            sideways = distance
+            if self.corridor and self._stick_origin[1] < 10:
+                sideways = max(0, distance - (10 - self._stick_origin[1]) / dz) if dz > 0 else 0
+            self.x = min(self._stick_origin[0] + dx * sideways, WALL_X - 0.01)
             self.z = self._stick_origin[1] + dz * distance
             self.y = _height(self.x, self.z)
-        self.sticks = {k: s for k, s in self.sticks.items() if s[2] > self.frame}
-        self.buttons = {k: end for k, end in self.buttons.items() if end > self.frame}
+        self.sticks = {k: s for k, s in self.sticks.items() if s[2] > self.game_frame}
+        self.buttons = {k: end for k, end in self.buttons.items() if end > self.game_frame}
+
+    def _queued(self, name, **fields):
+        return dict(queued=name, frame=self.frame, apply_frame=self.game_frame + 1, **fields)
 
     def _step(self, args):
         if self.no_step:
             raise ValueError("Unknown command: step")
         if not args:
-            return dict(frame=self.frame, held=self.held)
+            return dict(frame=self.frame, game_frame=self.game_frame, held=self.held)
         if args == ("off",):
             self._late_until = 0.0
             if self.held:
                 # Resume at this frame without catching up on time spent held.
-                self._base_frame = self.frame
+                self._base_game_frame = self.game_frame
                 self._base_time = time.monotonic()
                 self.held = False
-            return dict(frame=self.frame, held=False)
+            return dict(frame=self.frame, game_frame=self.game_frame, held=False)
         usage = "Usage: step [<frames 0-100000> | off]"
         if len(args) != 1 or not args[0].isascii() or not args[0].isdigit():
             raise ValueError(usage)
         count = int(args[0])
         if count > 100000:
             raise ValueError(usage)
+        if self.load_event_delay:
+            self.story.load_event_at = self.game_frame + self.load_event_delay
+            self.load_event_delay = 0
         self.held = True
         now = time.monotonic()
         self._late_until = 0.0
@@ -227,7 +491,7 @@ class FakeGame:
             self._advance(1, now)
         else:
             self._advance(count, now)
-        return dict(frame=self.frame, frames=count, held=True, parked=True)
+        return dict(frame=self.frame, game_frame=self.game_frame, frames=count, held=True, parked=True)
 
     def _centre(self):
         if not self.held or time.monotonic() < self._late_until:
@@ -248,10 +512,13 @@ class FakeGame:
         except ValueError:
             raise ValueError("Usage: nearby <radius> [max]") from None
         actors = []
-        for actor_id, (name, x, z, life) in enumerate(ACTORS, 1):
+        if self.in_story:
+            entries = ((name, x, y, z, None) for name, (x, y, z) in self.story.actors())
+        else:
+            entries = ((name, x, _height(x, z), z, life) for name, x, z, life in ACTORS)
+        for actor_id, (name, x, y, z, life) in enumerate(entries, 1):
             if self.no_enemy and name.startswith("Enemy_"):
                 continue
-            y = _height(x, z)
             dist = math.dist((self.x, self.y, self.z), (x, y, z))
             if dist <= radius:
                 actor = dict(name=name, id=actor_id, x=x, y=round(y, 3), z=z, dist=dist)
@@ -282,7 +549,7 @@ class FakeGame:
             z = self.z + (j - n // 2) * spacing
             for i in range(n):
                 x = self.x + (i - n // 2) * spacing
-                h = _height(x, z)
+                h = self.story.height(x, z) if self.in_story else _height(x, z)
                 heights.append(round(h + self.ground_offset, 3) if self.y - down <= h <= self.y + up else None)
         micros = (time.perf_counter_ns() - start) // 1000
         return dict(centre, n=n, spacing=spacing, up=up, down=down, heights=heights, micros=micros)
@@ -294,15 +561,27 @@ class FakeGame:
             return {"version": "fake", "os": "Linux", "arch": "x86-64"}
         if name == "step":
             return self._step(args)
+        if name == "save" and not self.no_save_command:
+            if args:
+                raise ValueError("Usage: save")
+            available = self.story is not None and not self.no_save_sites
+            if available:
+                self.pending_saves += 1
+            return dict(available=available)
         if name == "nearby":
             return self._nearby(args)
         if name == "ground":
             return self._ground(args)
         if name == "state":
             now = time.monotonic()
-            return dict(frame=self.frame, uptime_s=now - self._start, fps=self.fps,
-                        hour=self.hour, hour_held=False, game_menu=now < self._world_at,
-                        overlay_menu=False)
+            k = self.skip_present_every
+            fps = self.fps * (1 - 1 / k) if k > 0 else self.fps
+            event = self.story.event if self.story and now >= self._world_at else ""
+            return dict(frame=self.frame, game_frame=self.game_frame, uptime_s=now - self._start, fps=fps,
+                        hour=self.hour, hour_held=False,
+                        game_menu=now < self._world_at or bool(self.story and self.story.menu),
+                        save_requests=self.save_requests, save_writes=self.save_writes,
+                        event=event, movie=event == "Demo102_0", overlay_menu=False)
         if name == "time":
             return dict(hour=self.hour, hour_held=False)
         if name == "pos":
@@ -341,20 +620,25 @@ class FakeGame:
             key, value = args
             self.settings[key] = value
         elif name == "press":
-            self.buttons[args[0]] = self.frame + (int(args[1]) if len(args) > 1 else 3)
+            frames = int(args[1]) if len(args) > 1 else 3
+            self.buttons[args[0]] = self.game_frame + frames
             if args[0] == "a" and not self.never_world and self._world_at == math.inf:
                 self._world_at = time.monotonic() + self.load_time
+            return self._queued(name, button=args[0], frames=frames)
         elif name == "hold":
             self.buttons[args[0]] = math.inf
+            return self._queued(name, button=args[0])
         elif name == "release":
             if not args or args[0] == "all":
                 self.sticks.clear()
                 self.buttons.clear()
             else:
                 self.buttons.pop(args[0], None)
+            return self._queued(name, button=args[0] if args else "all")
         elif name == "stick":
             side, x, y, *duration = args
-            end = self.frame + int(duration[0]) if duration else math.inf
+            frames = int(duration[0]) if duration else 0
+            end = self.game_frame + frames if duration else math.inf
             x, y = float(x), float(y)
             if not duration and x == y == 0:
                 self.sticks.pop(side, None)
@@ -363,6 +647,7 @@ class FakeGame:
                     self._stick_origin = self.x, self.z
                     self._stepped_frames = self._free_frames = 0
                 self.sticks[side] = (x, y, end)
+            return self._queued(name, stick=side, x=x, y=y, frames=frames)
         elif name == "look":
             if args == ("status",):
                 return dict(state="idle", mode="stick", yaw=self.yaw, pitch=self.pitch)

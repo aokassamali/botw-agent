@@ -1,0 +1,71 @@
+diff --git a/docs/CONTROL.md b/docs/CONTROL.md
+index 01aa602..509db89 100644
+--- a/docs/CONTROL.md
++++ b/docs/CONTROL.md
+@@ -67,7 +67,7 @@ A normal start offers only the player safe commands below, with no socket. Text
+ | `pos` | Link's position (x, y, z) and stamina, and `place`, a line like `swr:1 x=-1234.56 y=250.00 z=789.01 yaw=90.0 pitch=-10.0 hour=18.50`, to say where a bug is. Yaw and pitch work in any AA mode, the hour when known. An error before a save is loaded |
+ | `camera` | where the world camera is (`x y z`) and which way it looks (`dx dy dz`, unit vector; `yaw` and `pitch` in degrees: yaw 0 looks along +z and 90 along +x, pitch positive looks up). Read only, works in any AA mode: it uses the renderer's TAA view matrix when there is one, otherwise the game's stored camera. The stored camera reports its stored eye position, which can differ from the drawn one by about two metres; the direction is the same. An error before a world is loaded |
+ | `get [key]` | the current settings, or one; keys are `Settings` field names, plus `window_size`, `fps` (`fps_limit`), `left_stick_deadzone` and `right_stick_deadzone`. Enum values use lowercase names; values are the configured ones (environment overrides and hardware fallbacks still apply). Read only |
+-| `state` | game frame (`game_frame`), present count (`frame`), uptime, presents per second over the last second and the hour of the day (left out before a world exists) |
++| `state` | game frame (`game_frame`), present count (`frame`), uptime, presents per second over the last second and the hour of the day (left out before a world exists). Also reports `game_menu` (pause menu, map or inventory), `movie` (video playing) and `event` (active event name, e.g. `Demo102_0`, `?` if unreadable, empty string if none). Works in free play and at a hold |
+ | `exit` | end the game: the console closes the window the normal way, the socket exits at once |
+ 
+ ## Developer commands
+diff --git a/runtime/control_game.c b/runtime/control_game.c
+index 809afc4..eab9859 100644
+--- a/runtime/control_game.c
++++ b/runtime/control_game.c
+@@ -62,6 +62,10 @@ static void cmd_state(int argc, char **argv, ControlReply *r) {
+     float hour = test_warp_hour(&held);
+     if (hour >= 0) control_field_num(r, "hour", hour);  // (left out before the world exists)
+     control_field_bool(r, "hour_held", held);
++    char event[32];
++    framepace_event_name(event);
++    control_field_str(r, "event", event);
++    control_field_bool(r, "movie", framepace_movie_playing());
+     extern bool framepace_menu_ui(void), menu_is_open(void);
+     control_field_bool(r, "game_menu", framepace_menu_ui());  // (the pause menu, the map, the inventory: a game menu is up)
+     control_field_bool(r, "overlay_menu", menu_is_open());     // (Savage Wind's F1 menu)
+diff --git a/runtime/framepace.h b/runtime/framepace.h
+index 6dc2c6e..c969413 100644
+--- a/runtime/framepace.h
++++ b/runtime/framepace.h
+@@ -14,6 +14,8 @@ uint64_t framepace_period_ns(void);
+ bool framepace_on(void);
+ // An event is running: a cutscene, a talk, an item fanfare (the game's event manager has an active event)
+ bool framepace_in_event(void);
++void framepace_event_name(char name[32]);  // "" when idle, "?" for an active event without a readable name
++bool framepace_movie_playing(void);
+ // A MessageDialog layout is still drawable, including its closing animation.
+ bool framepace_dialogue_ui(void);
+ // The start screen or one of its menus is up (a 16:9 layout over pictures of its own)
+diff --git a/runtime/hle/framepace.c b/runtime/hle/framepace.c
+index 7fa1e95..929dc95 100644
+--- a/runtime/hle/framepace.c
++++ b/runtime/hle/framepace.c
+@@ -102,13 +102,24 @@ static const char *event_name(void) {
+     uint64_t ev = evt ? *(uint64_t *)(uintptr_t)(evt + 0x1d2b8) : 0;
+     if (!ev) return "";
+     uint64_t s = *(uint64_t *)(uintptr_t)(ev + 0x68), top = HEAP_BASE + kernel_heap_size();
+-    if (s < HEAP_BASE || s + 32 > top) return "";
++    if (s < HEAP_BASE || s > top - 32) return "";
+     const char *p = (const char *)(uintptr_t)s;
+     size_t n = 0;
+     while (n < 32 && p[n] >= 0x20 && p[n] < 0x7f) n++;
+     return n && n < 32 && !p[n] ? p : "";
+ }
+ 
++// Copy the bounded name for the presenter. The event can change while state runs in free play.
++void framepace_event_name(char name[32]) {
++    if (!g_site.event_mgr || !in_event()) { name[0] = 0; return; }
++    snprintf(name, 32, "%.31s", event_name());
++    if (!name[0]) strcpy(name, "?");
++}
++
++bool framepace_movie_playing(void) {
++    return __atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0;
++}
++
+ // Events held at the console's 30 fps whatever the chosen rate: a wait in them can miss its moment at another rate.
+ //   Master Kohga's entrance in the Yiga Clan hideout froze after "The strong! The burly!!" (#196, #455, #533): the picture
+ //   went on, the cutscene never finished. The hideout's EventTag starts Electric_Relic<WaitStable>, which calls the demo

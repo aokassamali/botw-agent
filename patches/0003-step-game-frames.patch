@@ -1,0 +1,1147 @@
+diff --git a/Makefile b/Makefile
+index 923b323..d82ccba 100644
+--- a/Makefile
++++ b/Makefile
+@@ -931,9 +931,9 @@ test-game-dir: $(B)/test_game_dir
+ .PHONY: test-game-file-size test-file-size-cache test-dlc-check
+ 
+ # the command layer of the control endpoint (who may run what, the queue, the text)
+-$(B)/test_control: tools/test_control.c runtime/control.c runtime/control.h runtime/control_surroundings.c runtime/control_surroundings.h
++$(B)/test_control: tools/test_control.c runtime/control_input.c runtime/control.c runtime/control.h runtime/control_surroundings.c runtime/control_surroundings.h
+ 	@mkdir -p $(B)
+-	$(CC) -O1 -g -Wall $(OSFLAGS) -Iruntime -o $@ tools/test_control.c -lpthread -lm \
++	$(CC) -O1 -g -Wall $(OSFLAGS) -Iruntime -o $@ tools/test_control.c runtime/control_input.c -lpthread -lm \
+ 	    $(if $(filter windows,$(PLATFORM)),-lws2_32)
+ 
+ test-control: $(B)/test_control
+diff --git a/docs/CONTROL.md b/docs/CONTROL.md
+index d938bc8..01aa602 100644
+--- a/docs/CONTROL.md
++++ b/docs/CONTROL.md
+@@ -67,7 +67,7 @@ A normal start offers only the player safe commands below, with no socket. Text
+ | `pos` | Link's position (x, y, z) and stamina, and `place`, a line like `swr:1 x=-1234.56 y=250.00 z=789.01 yaw=90.0 pitch=-10.0 hour=18.50`, to say where a bug is. Yaw and pitch work in any AA mode, the hour when known. An error before a save is loaded |
+ | `camera` | where the world camera is (`x y z`) and which way it looks (`dx dy dz`, unit vector; `yaw` and `pitch` in degrees: yaw 0 looks along +z and 90 along +x, pitch positive looks up). Read only, works in any AA mode: it uses the renderer's TAA view matrix when there is one, otherwise the game's stored camera. The stored camera reports its stored eye position, which can differ from the drawn one by about two metres; the direction is the same. An error before a world is loaded |
+ | `get [key]` | the current settings, or one; keys are `Settings` field names, plus `window_size`, `fps` (`fps_limit`), `left_stick_deadzone` and `right_stick_deadzone`. Enum values use lowercase names; values are the configured ones (environment overrides and hardware fallbacks still apply). Read only |
+-| `state` | frame number, uptime, fps over the last second and the hour of the day (left out before a world exists) |
++| `state` | game frame (`game_frame`), present count (`frame`), uptime, presents per second over the last second and the hour of the day (left out before a world exists) |
+ | `exit` | end the game: the console closes the window the normal way, the socket exits at once |
+ 
+ ## Developer commands
+@@ -78,7 +78,7 @@ Most of them rely on addresses found in game version 1.9.0 and are untested on o
+ | command | what it does |
+ |---|---|
+ | `ping` | Check that the game answers (data: `pong` = true) |
+-| `step [<frames 0-100000> \| off]` | Developer socket only. Hold the game, advance this many frames and hold again. `step 0` just holds, `step off` lets it run again. With no argument show the present count (`frame`) and whether the game is held (`held`) |
++| `step [<frames 0-100000> \| off]` | Developer socket only. Advance this many game frames and hold. `step 0` just holds, `step off` lets it run again. With no argument show `game_frame`, `frame` and whether the game is held (`held`) |
+ | `nearby <radius> [max]` | Developer socket, while held. List actors within the radius of Link (over 0 to 1000 world units), nearest first, up to `max` (1–256, default 64). See "Surroundings" below |
+ | `ground <n> [spacing] [up] [down]` | Developer socket, while held. Return ground heights on an n by n grid around Link (`n` odd, 1–33). See "Surroundings" below |
+ | `time [freeze \| unfreeze \| set <0-24> \| <0-24>]` | Show the hour of the day. `set <hour>` or just `<hour>` sets it and keeps the clock running or frozen as it was. `freeze` holds the current hour, `unfreeze` continues from it at the normal speed. It writes both `WM_Time` buffers and lifts the early game 11:00 clock cap, without touching the paraglider quest flag. `SAVAGEWIND_TEST_TIME` still holds its configured hour |
+@@ -109,7 +109,7 @@ Most of them rely on addresses found in game version 1.9.0 and are untested on o
+ | `mem path <root> <target> [depth=1..6] [window=16..65528]` | Find how to reach `target` from the object at `root`, as pointer offsets. Poll `mem path status`. Heap addresses move between runs but layouts do not, so a chain found once keeps working |
+ | `give <actor, part of a name or its pinyin> [count]` | Put an item in the pouch through the game's own item get, on the next frame in play. Not an exact actor: the items whose name, actor or pinyin has that text in them; one is given, several are listed. The pinyin is what the overlay's Search uses, so `give luyu` finds 鲈鱼 in a Chinese game. What went in the pouch is in the log (`[items] <actor>: value <n>, <added> of <asked>`): weapons, bows and shields stop when the player has no free slot |
+ | `chest <actor>` | Put an item in a reward chest near Link, as an achievement reward with no room in the pouch gets, on the next frame in play (testing where the chests go). The log says where it was made (`[items] <actor> in a chest at x y z: made`) |
+-| `press <button> [frames]`, `hold <button>`, `release [<button>\|all]`, `stick <l\|r> <x> <y> [frames]`, `input` | Scripted controller input, merged with the real one. Buttons: a b x y l r zl zr plus minus up down left right lstick rstick. Sticks run from -1 to 1, positive y is up |
++| `press <button> [frames]`, `hold <button>`, `release [<button>\|all]`, `stick <l\|r> <x> <y> [frames]`, `input` | Scripted controller input, merged with the real one. Durations count game frames. Buttons: a b x y l r zl zr plus minus up down left right lstick rstick. Sticks run from -1 to 1, positive y is up |
+ 
+ To use `goto` with a line from an issue, run it in developer mode: `swctl goto "swr:1 x=... y=... z=... yaw=... pitch=... hour=..."`.
+ 
+@@ -224,18 +224,25 @@ A command that gives no data answers `{"ok":true,"data":{}}`. Commands run betwe
+ except for the two surroundings queries handled by the parked main thread.
+ Normally a reply can take up to one frame. Unknown commands answer an error that says so.
+ 
+-From free running, entering a hold lets one or two more frames through while the game's main thread and the presenter
+-reach their frame boundaries. Use the `frame` in the `step 0` reply as the starting count. From a hold, `step 4`
+-lets both threads advance four frames and answers only once the presenter is held again. Later commands wait too,
+-so `step 4`, `pos` and `camera` can go in one write. Only `exit` can interrupt a step.
+-
+-A reply might be `{"ok":true,"data":{"frame":125,"frames":4,"held":true,"parked":true}}`. `parked` means the main
+-thread has finished its simulation and stopped at the next VFR update. If it takes over half a second to stop, or
+-the main thread misses the request to enter a hold for a second, `parked` is false and the position may still change.
+-
+-While held the socket keeps answering commands, including `shot`. Set the buttons and sticks before the next step.
+-Closing the connection leaves the game held. Reconnect to step again, resume with `step off` (answers with `frame`
+-and `held` false) or end the game with `exit`.
++The `game_frame` in `step` and `state` counts the game's updates (VFR). The `frame` field still counts presents.
++A game frame can finish without presenting an image, so the present count can advance by fewer than `frames`.
++From free running, the presenter takes the command at a present. `step 0` stops the main thread at its next VFR.
++`step 4` lets four updates run and stops at the following VFR. From a hold it does the same, starting immediately.
++
++A reply might be `{"ok":true,"data":{"frame":125,"game_frame":130,"frames":4,"held":true,"parked":true}}`.
++The main thread is parked and the queue has finished work submitted before it stopped. Later commands wait for
++that reply, so `step 4`, `pos` and `camera` can go in one write. While held the queue keeps answering commands,
++including `shot` (the last presented image). Closing the connection leaves the game held. Reconnect to step again,
++resume with `step off` (both counts and `held` false) or end the game with `exit`.
++
++`press` and `stick` count game frames too. Set them while held to start with the first update of the next step.
++For instance, `press a 4` followed by `step 4` uses up the whole press. `apply_frame` for buttons and sticks is the
++first game frame affected. `input` shows what is scheduled for the next update. `look` and `fly` still run at presents.
++
++Stepping needs the NVN queue thread and `replay off` (both defaults). From free running the first VFR must
++arrive within one second. A positive step has 8 seconds plus 0.25 seconds per game frame from acceptance to
++finish. A timeout answers with an error, releases the gate and lets the socket serve more commands even if
++there are no presents. Exit and reboot can interrupt a step.
+ 
+ Always there: `help` (data: `commands`, a list of `{"name","args","help"}`) and `exit` (ends the game; no data).
+ 
+diff --git a/runtime/control.c b/runtime/control.c
+index c9e31f9..47ecc1c 100644
+--- a/runtime/control.c
++++ b/runtime/control.c
+@@ -25,6 +25,7 @@
+ #include "achievements.h"
+ #include "control.h"
+ #include "control_surroundings.h"
++#include "framepace.h"
+ #include "kernel.h"
+ 
+ enum { MAX_COMMANDS = 128, MAX_CLIENTS = 4, MAX_LINE = 4096, MAX_PENDING = 64, MAX_JSON = 1024 * 1024 };
+@@ -90,7 +91,8 @@ static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t queue_ready = PTHREAD_COND_INITIALIZER;
+ static pthread_cond_t gate_changed = PTHREAD_COND_INITIALIZER;
+-static bool exit_queued;
++static bool exit_queued, console_ready;
++static _Atomic bool gate_on, recovering;  // after a step timeout the queue must answer even without more presents
+ static Request *requests, *requests_tail, *finished, *finished_tail;
+ static _Atomic bool enabled, queued;  // enabled: developer mode (see control_enabled); the socket is up when listener is set
+ static bool dev_mode, initialized;
+@@ -317,6 +319,7 @@ static bool enqueue(int slot, const char *error) {
+         exit_queued = true;
+         pthread_cond_broadcast(&gate_changed);  // (interrupt a long step or the wait for the main thread)
+     }
++    if (recovering || exit_queued) nvn_queue_control(0);  // these commands cannot depend on a fresh present
+     pthread_cond_signal(&queue_ready);
+     pthread_mutex_unlock(&queue_lock);
+     return true;
+@@ -325,7 +328,7 @@ static bool enqueue(int slot, const char *error) {
+ bool control_enabled(void) { return dev_mode; }
+ bool control_endpoint_on(void) { return enabled || companion_listening; }
+ 
+-// Run one command (on the frame hook). console: the caller is the in-game console, not the socket.
++// Run one command on the presenter. console: the caller is the in-game console, not the socket.
+ static void execute(int argc, char **argv, bool console, ControlReply *r) {
+     ControlFn fn = NULL;
+     pthread_mutex_lock(&registry_lock);
+@@ -482,7 +485,7 @@ static char *reply_lines(ControlReply *r) {
+     return out.s;
+ }
+ 
+-// ---- the console's queue: lines in from the UI thread, results out; commands run in control_frame()
++// ---- the console's queue: lines in from the UI thread, results out; commands run on the presenter
+ typedef struct Line { struct Line *next; char *text; ControlConsoleResult result; } Line;
+ static pthread_mutex_t console_lock = PTHREAD_MUTEX_INITIALIZER;
+ static Line *console_in, *console_in_tail, *console_out, *console_out_tail;
+@@ -527,6 +530,12 @@ bool control_console_submit(const char *line) {
+     }
+     pthread_mutex_unlock(&console_lock);
+     if (!room) { free(q->text); free(q); }
++    else {
++        pthread_mutex_lock(&queue_lock);
++        console_ready = true;
++        pthread_cond_signal(&queue_ready);
++        pthread_mutex_unlock(&queue_lock);
++    }
+     return room;
+ }
+ static void console_pump(void) {
+@@ -592,9 +601,8 @@ static void assists_frame(void) {
+ 
+ // ---- step. Only the presenter touches step, including the rest of the deferred request's batch (it must still run
+ // before newer requests). The main thread's gate and the socket's exit_queued share queue_lock.
+-static struct { Request *request; uint64_t enter_by, until, frames; bool held; } step;
+-static struct { uint64_t left; bool entering, parked; } gate;
+-static _Atomic bool gate_on;
++static struct { Request *request; uint64_t frames; bool held; } step;
++static struct { uint64_t left, deadline, run_by; bool parked, notify; } gate;
+ extern uint64_t renderer_present_count(void);
+ 
+ // One presenter, one parked main thread. While the latter has the slot, parked is false, so even after a timeout
+@@ -617,16 +625,20 @@ bool control_query_cancelled(void) {
+ void control_step_gate(void) {
+     if (!atomic_load_explicit(&gate_on, memory_order_relaxed)) return;
+     pthread_mutex_lock(&queue_lock);
+-    bool wait = gate_on && !gate.entering && !gate.left;
++    bool wait = gate_on && !gate.left;
+     if (wait) {
+         pthread_mutex_unlock(&queue_lock);
+         kernel_host_work_begin();  // give up the guest core before reporting parked, take it back outside the lock
+         pthread_mutex_lock(&queue_lock);
+-        while (gate_on && !gate.entering && !gate.left) {
++        while (gate_on && !gate.left) {
+             gate.parked = true;
++            if (gate.notify) {
++                gate.notify = false;
++                nvn_queue_control(0);  // replace the timer, once per step (never for a surroundings query)
++            }
+             pthread_cond_broadcast(&gate_changed);
+             pthread_cond_wait(&gate_changed, &queue_lock);
+-            if (query.pending && !exit_queued && !g_rt_unwind) {
++            if (query.pending && gate_on && !exit_queued && !g_rt_unwind) {
+                 gate.parked = false;
+                 pthread_mutex_unlock(&queue_lock);
+                 kernel_host_work_end();
+@@ -642,10 +654,12 @@ void control_step_gate(void) {
+         }
+     }
+     if (gate_on) {
+-        // On entry let this call through: the main thread may need a present to return before it can record another
+-        // frame. Now the presenter can hold on its next frame and we will stop at the next VFR.
+-        if (gate.entering) gate.entering = false;
+-        else gate.left--;
++        gate.left--;
++        if (gate.run_by && !exit_queued) {  // first VFR from free running: replace the short entry deadline
++            gate.deadline = gate.run_by;
++            gate.run_by = 0;
++            nvn_queue_control(gate.deadline);
++        }
+     }
+     pthread_mutex_unlock(&queue_lock);
+     if (wait) kernel_host_work_end();
+@@ -660,68 +674,43 @@ static struct timespec deadline_ms(int ms) {
+     return ts;
+ }
+ 
+-// With queue_lock held. Publish both budgets together after the input changes made during the hold. The guest can
+-// read them as soon as we wake it, before the next present publishes input. Zero here means free running.
+-static void step_release(uint64_t frame, uint64_t n) {
+-    control_input_publish(frame + 1);
+-    step.held = false;
+-    step.until = frame + n;
+-    gate.parked = gate.entering = false;  // the next hold needs a fresh arrival, even if it beats the guest to the lock
+-    gate.left = n;
+-    gate_on = n != 0;
++// queue_lock held. Clearing the gate also withdraws a step whose VFR never arrived.
++static void release_gate(void) {
++    gate_on = false;
++    gate.left = gate.run_by = gate.deadline = 0;
++    gate.parked = gate.notify = false;
+     pthread_cond_broadcast(&gate_changed);
+ }
+ 
+ static void step_off(void) {
+-    if (!gate_on) return;
+     pthread_mutex_lock(&queue_lock);
+-    step_release(renderer_present_count(), 0);
++    step.held = false;
++    release_gate();
+     pthread_mutex_unlock(&queue_lock);
+ }
+ 
+-static void step_reply(ControlReply *r, uint64_t frame, uint64_t frames, bool parked) {
+-    control_field_int(r, "frame", (int64_t)frame);
+-    control_field_int(r, "frames", (int64_t)frames);
+-    control_field_bool(r, "held", true);
+-    control_field_bool(r, "parked", parked);
++void control_interrupt(void) {
++    pthread_mutex_lock(&queue_lock);
++    recovering = false;
++    if (gate_on) {
++        if (gate.notify) nvn_queue_control(0);  // interrupt a pending step even if no more frames will run
++        release_gate();
++        query.cancelled = true;
++        pthread_cond_broadcast(&queue_ready);
++    }
++    pthread_mutex_unlock(&queue_lock);
+ }
+ 
+-// At the present where we want to hold. A missing VFR (e.g. during a load) must not tie up the command socket.
+-static bool step_settle(void) {
+-    if (!gate.parked) {
+-        struct timespec deadline = deadline_ms(500);
+-        while (!gate.parked && !exit_queued)
+-            if (pthread_cond_timedwait(&gate_changed, &queue_lock, &deadline)) break;
+-    }
+-    gate.left = 0;
+-    return gate.parked;
++static void step_counts(ControlReply *r) {
++    control_field_int(r, "frame", (int64_t)renderer_present_count());
++    control_field_int(r, "game_frame", (int64_t)framepace_game_frame());
+ }
+ 
+-// From free running we first need a common starting point for the two counts. Until the main thread has seen the
+-// request at VFR the presenter keeps going, even for step 0. A positive step then runs from that first hold.
+-static bool step_done(uint64_t frame, ControlReply *r) {
+-    pthread_mutex_lock(&queue_lock);
+-    bool entering = step.enter_by != 0;
+-    bool running = entering ? gate.entering && plat_now_ns() < step.enter_by : frame < step.until;
+-    if (running && !exit_queued) {
+-        pthread_mutex_unlock(&queue_lock);
+-        return false;
+-    }
+-    step.held = true;
+-    bool timed_out = gate.entering;
+-    gate.entering = false;
+-    bool parked = !timed_out && step_settle();
+-    bool exiting = exit_queued;
+-    if (entering && !timed_out && !exiting && step.frames) {
+-        step.enter_by = 0;
+-        step_release(frame, step.frames);
+-        pthread_mutex_unlock(&queue_lock);
+-        return false;
+-    }
+-    pthread_mutex_unlock(&queue_lock);
+-    if (exiting) control_fail(r, "step: interrupted by exit");
+-    else step_reply(r, frame, step.frames, parked);
+-    return true;
++static void step_reply(ControlReply *r, uint64_t frames) {
++    step_counts(r);
++    control_field_int(r, "frames", (int64_t)frames);
++    control_field_bool(r, "held", true);
++    control_field_bool(r, "parked", true);
+ }
+ 
+ void control_step(int argc, char **argv, ControlReply *r) {
+@@ -729,10 +718,9 @@ void control_step(int argc, char **argv, ControlReply *r) {
+     if (step.request) { control_fail(r, "step: already in progress"); return; }
+     static const char *usage = "Usage: step [<frames 0-100000> | off]";
+     if (argc > 2) { control_fail(r, "%s", usage); return; }
+-    uint64_t frame = renderer_present_count();
+     if (argc == 1 || !strcmp(argv[1], "off")) {
++        step_counts(r);  // while still stopped
+         if (argc == 2) step_off();
+-        control_field_int(r, "frame", (int64_t)frame);
+         control_field_bool(r, "held", step.held);
+         return;
+     }
+@@ -741,16 +729,20 @@ void control_step(int argc, char **argv, ControlReply *r) {
+     if (*argv[1] < '0' || *argv[1] > '9' || *end || n > 100000) { control_fail(r, "%s", usage); return; }
+     pthread_mutex_lock(&queue_lock);
+     if (exit_queued || g_rt_unwind) control_fail(r, "step: interrupted by exit");
+-    else if (step.held && !n) step_reply(r, frame, 0, step_settle());
++    else if (step.held && !n && gate.parked) step_reply(r, 0);
+     else {
+-        step.request = r->request;
+-        step.frames = n;
+-        step.enter_by = 0;
+-        if (step.held) step_release(frame, n);
++        uint64_t now = plat_now_ns(), run_by = now + 8000000000ull + n * 250000000ull;
++        uint64_t deadline = step.held && n ? run_by : now + 1000000000ull;
++        if (!nvn_queue_control(deadline)) control_fail(r, "step: needs the NVN queue thread with replay off");
+         else {
+-            step.enter_by = plat_now_ns() + 1000000000;
+-            gate.entering = true;
+-            gate_on = true;
++            step.request = r->request;
++            step.frames = gate.left = n;
++            gate.deadline = deadline;
++            gate.run_by = !step.held && n ? run_by : 0;
++            step.held = gate.parked = false;
++            recovering = false;
++            gate.notify = gate_on = true;
++            pthread_cond_broadcast(&gate_changed);
+         }
+     }
+     pthread_mutex_unlock(&queue_lock);
+@@ -812,7 +804,7 @@ void control_surroundings(int argc, char **argv, ControlReply *r) {
+         query.cancelled = false;
+         query.pending = true;
+         pthread_cond_broadcast(&gate_changed);
+-        while (query.pending && !exit_queued && !g_rt_unwind)
++        while (query.pending && gate_on && !exit_queued && !g_rt_unwind)
+             if (pthread_cond_timedwait(&gate_changed, &queue_lock, &deadline)) break;
+         if (query.pending) {
+             query.pending = false;  // withdraw it if the main thread hasn't picked it up
+@@ -839,17 +831,29 @@ static void finish(Request *q, ControlReply *r) {
+     pthread_mutex_unlock(&queue_lock);
+ }
+ 
+-static Request *take_requests(void) {
+-    pthread_mutex_lock(&queue_lock);
+-    if (step.held && !requests) {
+-        struct timespec ts = deadline_ms(50);
+-        pthread_cond_timedwait(&queue_ready, &queue_lock, &ts);
++static void dispatch_requests(Request *batch) {
++    while (batch) {
++        Request *q = batch;
++        batch = q->next;
++        ControlReply r = {.request = q};
++        if (q->error) control_fail(&r, "%s", q->error);
++        else if (g_rt_unwind && strcmp(q->argv[0], "exit")) control_fail(&r, "interrupted by reboot");
++        else execute(q->argc, q->argv, false, &r);
++        if (step.request == q) return;  // q retains the rest of this batch, ahead of later arrivals
++        finish(q, &r);
+     }
++}
++
++static void pump_requests(Request *deferred) {
++    console_pump();
++    if (deferred) dispatch_requests(deferred);
++    if (step.request || !queued) return;
++    pthread_mutex_lock(&queue_lock);
+     Request *batch = requests;
+     requests = requests_tail = NULL;
+     queued = false;
+     pthread_mutex_unlock(&queue_lock);
+-    return batch;
++    dispatch_requests(batch);
+ }
+ 
+ void control_frame(uint64_t frame) {
+@@ -859,31 +863,57 @@ void control_frame(uint64_t frame) {
+     assists_frame();
+     if (!dev_mode && bench_active()) control_tp_frame(frame);
+     if (dev_mode) control_game_frame(frame);
++    recovering = false;
++    if (!step.request) pump_requests(NULL);
++}
++
++// Outside a present, on the same NVN queue thread. A timeout can already have left the queue when
++// VFR replaces it: in that case the new deadline or the FIFO marker owns completion.
++void control_queue_run(bool timeout) {
+     Request *batch = NULL;
+     if (step.request) {
+         ControlReply r = {0};
+-        if (!step_done(frame, &r)) return;
++        pthread_mutex_lock(&queue_lock);
++        if (exit_queued || !gate_on || g_rt_unwind) {
++            control_fail(&r, "step: interrupted by exit or reboot");
++            release_gate();
++        } else if (!timeout && gate.parked) {
++            step.held = true;
++            step_reply(&r, step.frames);
++        } else if (timeout && !gate.parked && plat_now_ns() >= gate.deadline) {
++            control_fail(&r, "step: timed out waiting for the game thread");
++            release_gate();
++            recovering = true;
++        } else {
++            pthread_mutex_unlock(&queue_lock);
++            return;  // superseded wake
++        }
++        pthread_mutex_unlock(&queue_lock);
+         batch = step.request->next;
+         finish(step.request, &r);
+         step.request = NULL;
++    } else if (!queued) return;
++
++    for (;;) {
++#ifndef SW_METAL
++        extern void gpu_lock(void), gpu_unlock(void);  // same renderer protection as in a present (e.g. shot)
++        gpu_lock();
++#endif
++        pump_requests(batch);
++#ifndef SW_METAL
++        gpu_unlock();
++#endif
++        batch = NULL;
++        if (!step.held) return;
++        // Wait without the GPU lock or the NVN queue lock. Socket, console and shutdown all signal us.
++        pthread_mutex_lock(&queue_lock);
++        while (gate_on && !requests && !console_ready)
++            pthread_cond_wait(&queue_ready, &queue_lock);
++        console_ready = false;
++        if (!gate_on) step.held = false;
++        pthread_mutex_unlock(&queue_lock);
++        if (!step.held) return;
+     }
+-    do {
+-        console_pump();
+-        if (!batch) {
+-            if (!step.held && !queued) return;
+-            batch = take_requests();
+-        }
+-        while (batch) {
+-            Request *q = batch;
+-            batch = q->next;
+-            ControlReply r = {.request = q};
+-            if (q->error) control_fail(&r, "%s", q->error);
+-            else execute(q->argc, q->argv, false, &r);
+-            if (step.request == q) return;  // (the answer, and q->next, wait for both threads)
+-            finish(q, &r);
+-        }
+-        if (g_rt_unwind) step_off();  // reboot must also release a hold if a guest call unwound
+-    } while (step.held);
+ }
+ 
+ static void disconnect(int slot) {
+@@ -973,7 +1003,7 @@ static void *serve(void *arg) {
+         pthread_mutex_lock(&queue_lock);
+         Request *batch = finished;
+         finished = finished_tail = NULL;
+-        // A step can be stuck without another present to run the queued exit. Keep the usual one second escape.
++        // Keep the one second escape even if the queue thread itself is stuck in a renderer call.
+         if (exit_queued && gate_on && !exit_deadline) exit_deadline = plat_now_ns() + 1000000000;
+         pthread_mutex_unlock(&queue_lock);
+         while (batch) {
+diff --git a/runtime/control.h b/runtime/control.h
+index 4fe78bc..bd74c29 100644
+--- a/runtime/control.h
++++ b/runtime/control.h
+@@ -2,8 +2,8 @@
+ // scripts, AI agents; off unless SAVAGEWIND_CONTROL=<port> is set) runs all of them; the player safe ones (CONTROL_PLAYER)
+ // are also what a normal start offers a player. Protocol and command list: docs/CONTROL.md.
+ //
+-// Threads: the server thread only reads lines and queues them. Commands run in control_frame() on the presenter,
+-// once per presented frame and while held. The game's main thread stops separately in control_step_gate(),
++// Threads: the server thread only reads lines and queues them. Commands run on the presenter in control_frame()
++// at a present or in control_queue_run() at a hold. The game's main thread stops separately in control_step_gate(),
+ // where it handles nearby and ground without advancing a frame.
+ #pragma once
+ #include <stdbool.h>
+@@ -51,8 +51,11 @@ void control_init(void);
+ // socket is already up or the port can't be used. Closing it again takes a restart.
+ #define CONTROL_COMPANION_PORT 7777u
+ bool control_companion_start(unsigned port);
+-// Once per presented frame: run the queued commands. A step holds here, still taking commands, after its last present.
++// At a present. While stepping only the per-present hooks run here.
+ void control_frame(uint64_t frame);
++bool nvn_queue_control(uint64_t deadline);  // schedule a queue callback at a monotonic ns deadline, or at the FIFO tail (0)
++void control_queue_run(bool timeout);  // NVN queue thread, outside a present
++void control_interrupt(void);  // wake both sides of a step for reboot or shutdown
+ void control_step_gate(void);  // the main thread, at the start of rt_vfr_update
+ void control_step(int argc, char **argv, ControlReply *r);  // the socket's step command (registered with the developer commands)
+ void control_surroundings(int argc, char **argv, ControlReply *r);  // nearby and ground, only at a hold
+@@ -65,17 +68,17 @@ void control_game_frame(uint64_t frame);
+ // Called by control_frame() every frame: Link's place into savagewind.log every 30 s while he moves ("[place] swr:1 ...").
+ void control_place_frame(void);
+ 
+-// Live input hook: frame publication on the presenter; apply may run on guest threads.
++// Live input: the presenter drives look/fly, VFR publishes buttons and sticks, guest threads poll.
+ // A NULL lx requests buttons only. Otherwise all four axis pointers must be valid.
+ void control_input_frame(uint64_t frame);
+-void control_input_publish(uint64_t frame);  // buttons and sticks alone, also just before a hold ends
++void control_input_publish(uint64_t game_frame);
+ bool control_enabled(void);      // developer mode (SAVAGEWIND_CONTROL=<port> or SAVAGEWIND_DEV=1): the commands that are not player safe
+ bool control_endpoint_on(void);  // is the socket server listening (SAVAGEWIND_CONTROL or SAVAGEWIND_COMPANION)?
+ void control_fly_wheel(float notches);  // mouse wheel while flying: faster / slower
+ bool control_fly_toggle(void);   // fly mode on/off (the hotkey, bound as bind_key_fly); false when it could not turn on
+ void control_input_apply(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry);
+ 
+-// ---- a front end that is not the socket (the in-game console): lines go in from its thread, run in control_frame()
++// ---- a front end that is not the socket (the in-game console): lines go in from its thread, run on the presenter
+ typedef struct {
+     char *text;     // what to print: lines separated by \n, no trailing newline (malloc; free with control_console_free)
+     char *copy;     // for the clipboard, or NULL (malloc)
+diff --git a/runtime/control_game.c b/runtime/control_game.c
+index 3c59eb3..809afc4 100644
+--- a/runtime/control_game.c
++++ b/runtime/control_game.c
+@@ -7,6 +7,7 @@
+ #include <sys/stat.h>
+ 
+ #include "control.h"
++#include "framepace.h"
+ #include "benchmark.h"
+ #include "game_flags.h"
+ #include "control_cells.h"
+@@ -54,6 +55,7 @@ void control_game_frame(uint64_t frame) {
+ static void cmd_state(int argc, char **argv, ControlReply *r) {
+     (void)argc; (void)argv;
+     control_field_int(r, "frame", (int64_t)renderer_present_count());
++    control_field_int(r, "game_frame", (int64_t)framepace_game_frame());
+     control_field_num(r, "uptime_s", boot_ns ? (double)(plat_now_ns() - boot_ns) / 1e9 : 0);
+     if (fps_now >= 0) control_field_num(r, "fps", fps_now);
+     bool held = false;
+@@ -514,7 +516,7 @@ void control_game_init(void) {
+     bench_control_init();
+     if (!control_enabled()) return;
+     static const ControlCmd dev[] = {
+-        {"step", "[<frames 0-100000> | off]", "Present this many more frames then hold, resume (off) or show status (socket only)", control_step, 0},
++        {"step", "[<frames 0-100000> | off]", "Advance this many game frames then hold, resume (off) or show status (socket only)", control_step, 0},
+         {"nearby", "<radius> [max]", "List the nearest actors around Link while held (socket only)", control_surroundings, 0},
+         {"ground", "<n> [spacing] [up] [down]", "Sample ground heights around Link while held (socket only)", control_surroundings, 0},
+         {"time", "[freeze | unfreeze | set <0-24> | <0-24>]", "Show or change the hour of the day", cmd_time, 0},
+diff --git a/runtime/control_input.c b/runtime/control_input.c
+index 4d58618..59a972a 100644
+--- a/runtime/control_input.c
++++ b/runtime/control_input.c
+@@ -1,8 +1,9 @@
+-// Live test input. Commands and frame publication have one writer (the presenter).
++// Live test input. The presenter edits the schedule. VFR publishes it once per game frame.
+ #include "control.h"
+ #include "control_cells.h"
+ #include <errno.h>
+ #include <math.h>
++#include <pthread.h>
+ #include <stdatomic.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -16,6 +17,7 @@ static const char *const names[] = {
+     "a", "b", "x", "y", "lstick", "rstick", "l", "r", "zl", "zr",
+     "plus", "minus", "left", "up", "right", "down"
+ };
++static pthread_mutex_t input_lock = PTHREAD_MUTEX_INITIALIZER;
+ static uint64_t until[16];
+ static bool held[16];
+ static struct { int32_t x, y; uint64_t until; bool held; } sticks[2];
+@@ -40,10 +42,10 @@ static int button(const char *s, ControlReply *r) {
+     control_fail(r, "Invalid button; valid: a b x y l r zl zr plus minus up down left right lstick rstick");
+     return -1;
+ }
+-static void queued(ControlReply *r, const char *what) {
++static void queued(ControlReply *r, const char *what, uint64_t apply) {
+     control_field_str(r, "queued", what);
+     control_field_int(r, "frame", (int64_t)renderer_present_count());
+-    control_field_int(r, "apply_frame", (int64_t)(renderer_present_count() + 1));
++    control_field_int(r, "apply_frame", (int64_t)apply);
+ }
+ static void cmd_button(int argc, char **argv, ControlReply *r) {
+     bool hold = !strcmp(argv[0], "hold");
+@@ -53,24 +55,31 @@ static void cmd_button(int argc, char **argv, ControlReply *r) {
+     int i = button(argv[1], r);
+     uint64_t n = 3;
+     if (i < 0 || (argc == 3 && !duration(argv[2], &n, r))) return;
++    pthread_mutex_lock(&input_lock);
++    uint64_t apply = published_frame + 1;
+     held[i] = hold;
+-    until[i] = hold ? 0 : renderer_present_count() + 1 + n;
+-    queued(r, argv[0]);
++    until[i] = hold ? 0 : apply + n;
++    pthread_mutex_unlock(&input_lock);
++    queued(r, argv[0], apply);
+     control_field_str(r, "button", names[i]);
+     if (!hold) control_field_int(r, "frames", (int64_t)n);
+ }
+ static void cmd_release(int argc, char **argv, ControlReply *r) {
+     if (argc > 2) { control_fail(r, "Usage: release [<button> | all]"); return; }
+-    if (argc == 1 || !strcmp(argv[1], "all")) {
++    bool all = argc == 1 || !strcmp(argv[1], "all");
++    int i = all ? 0 : button(argv[1], r);
++    if (i < 0) return;
++    pthread_mutex_lock(&input_lock);
++    uint64_t apply = published_frame + 1;
++    if (all) {
+         memset(held, 0, sizeof held); memset(until, 0, sizeof until);
+         memset(sticks, 0, sizeof sticks);
+         if (look.state == LOOK_RUN) look.state = LOOK_IDLE;
+     } else {
+-        int i = button(argv[1], r);
+-        if (i < 0) return;
+         held[i] = false; until[i] = 0;
+     }
+-    queued(r, "release");
++    pthread_mutex_unlock(&input_lock);
++    queued(r, "release", apply);
+     control_field_str(r, "button", argc == 1 ? "all" : argv[1]);
+ }
+ static void cmd_stick(int argc, char **argv, ControlReply *r) {
+@@ -88,10 +97,13 @@ static void cmd_stick(int argc, char **argv, ControlReply *r) {
+     if (argc == 5 && !duration(argv[4], &n, r)) return;
+     int i = !strcmp(argv[1], "r");
+     if (i && look.state == LOOK_RUN) look.state = LOOK_IDLE;
++    pthread_mutex_lock(&input_lock);
++    uint64_t apply = published_frame + 1;
+     sticks[i].x = (int32_t)(v[0] * 32767); sticks[i].y = (int32_t)(v[1] * 32767);
+     sticks[i].held = argc == 4 && (v[0] != 0 || v[1] != 0);
+-    sticks[i].until = n ? renderer_present_count() + 1 + n : 0;
+-    queued(r, "stick"); control_field_str(r, "stick", argv[1]);
++    sticks[i].until = n ? apply + n : 0;
++    pthread_mutex_unlock(&input_lock);
++    queued(r, "stick", apply); control_field_str(r, "stick", argv[1]);
+     control_field_num(r, "x", v[0]); control_field_num(r, "y", v[1]);
+     control_field_int(r, "frames", (int64_t)n);
+ }
+@@ -120,7 +132,9 @@ static bool look_angles(double *yaw, double *pitch) {
+ }
+ static void look_end(int state) {
+     look.state = state;
++    pthread_mutex_lock(&input_lock);
+     sticks[1].x = sticks[1].y = 0; sticks[1].held = false; sticks[1].until = 0;
++    pthread_mutex_unlock(&input_lock);
+ }
+ static void look_snap_step(uint64_t frame) {
+     double e[3], t[3], cur[2];
+@@ -164,9 +178,11 @@ static void look_step(uint64_t frame) {
+     look.have_last = true;
+     look.ok = inside ? look.ok + 1 : 0;
+     if (look.ok >= LOOK_SETTLE) { look_end(LOOK_DONE); return; }
++    pthread_mutex_lock(&input_lock);
+     sticks[1].x = (int32_t)(-u[0] * 32767);   // right lowers yaw
+     sticks[1].y = (int32_t)(u[1] * 32767);    // up raises pitch
+     sticks[1].held = true; sticks[1].until = 0;
++    pthread_mutex_unlock(&input_lock);
+ }
+ static bool angle_arg(const char *s, int a, ControlReply *r) {
+     if (!strcmp(s, "keep")) { look.use[a] = false; return true; }
+@@ -196,7 +212,7 @@ static void cmd_look(int argc, char **argv, ControlReply *r) {
+     if (look.use[1] && (look.target[1] > 89 || look.target[1] < -89)) { control_fail(r, "Pitch must be from -89 to 89"); return; }
+     look.snap = snap; look.settle = 0;
+     look.state = LOOK_RUN; look.have_last = false; look.ok = 0; look.start = renderer_present_count();
+-    queued(r, "look");
++    queued(r, "look", renderer_present_count() + 1);
+     look_fields(r);
+ }
+ 
+@@ -217,26 +233,31 @@ bool control_look_start(bool use_yaw, double yaw, bool use_pitch, double pitch,
+ 
+ bool control_look_active(void) { return look.state == LOOK_RUN; }
+ 
+-// Called even when no script exists. Expiry uses presented frames, never script time or poll count.
++// Camera and fly still run on the presenter.
+ void control_input_frame(uint64_t frame) {
+     extern bool bench_active(void);
+     if (!atomic_load_explicit(&enabled, memory_order_relaxed) && !bench_active()) return;
+     if (look.state == LOOK_RUN) look_step(frame);
+     control_fly_frame(frame);
+-    if (!atomic_load_explicit(&enabled, memory_order_relaxed)) return;
+-    control_input_publish(frame);
+ }
+-void control_input_publish(uint64_t frame) {
++
++// Under input_lock. A command racing VFR always schedules k whole frames from the next publication.
++static uint64_t buttons_at(uint64_t frame) {
+     uint64_t b = 0;
+     for (int i = 0; i < 16; i++) if (held[i] || frame < until[i]) b |= 1ull << i;
+-    atomic_store(&buttons, b);
+-    for (int i = 0; i < 2; i++) {
+-        bool active = sticks[i].held || frame < sticks[i].until;
+-        uint64_t a = active ? (uint16_t)sticks[i].x | ((uint64_t)(uint16_t)sticks[i].y << 16) |
+-                     ((uint64_t)sticks[i].held << 32) : 0;
+-        atomic_store(&axes[i], a);
+-    }
++    return b;
++}
++static uint64_t axes_at(int i, uint64_t frame) {
++    if (!sticks[i].held && frame >= sticks[i].until) return 0;
++    return (uint16_t)sticks[i].x | ((uint64_t)(uint16_t)sticks[i].y << 16) | ((uint64_t)sticks[i].held << 32);
++}
++void control_input_publish(uint64_t frame) {
++    if (!atomic_load_explicit(&enabled, memory_order_relaxed)) return;
++    pthread_mutex_lock(&input_lock);
+     published_frame = frame;
++    atomic_store(&buttons, buttons_at(frame));
++    for (int i = 0; i < 2; i++) atomic_store(&axes[i], axes_at(i, frame));
++    pthread_mutex_unlock(&input_lock);
+ }
+ static int32_t clamp(int32_t v) { return v > 32767 ? 32767 : v < -32767 ? -32767 : v; }
+ void control_input_apply(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
+@@ -267,12 +288,15 @@ void control_input_apply(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int
+ static void cmd_input(int argc, char **argv, ControlReply *r) {
+     (void)argv;
+     if (argc != 1) { control_fail(r, "Usage: input"); return; }
+-    control_field_int(r, "frame", (int64_t)published_frame);
+-    uint64_t b = atomic_load(&buttons);
++    control_field_int(r, "frame", (int64_t)renderer_present_count());
++    pthread_mutex_lock(&input_lock);
++    uint64_t next = published_frame + 1, b = buttons_at(next);
++    uint64_t stick[2] = {axes_at(0, next), axes_at(1, next)};
++    pthread_mutex_unlock(&input_lock);
+     for (int i = 0; i < 16; i++) control_field_bool(r, names[i], (b >> i) & 1);
+     const char *keys[][3] = {{"l.x", "l.y", "l.held"}, {"r.x", "r.y", "r.held"}};
+     for (int i = 0; i < 2; i++) {
+-        uint64_t a = atomic_load(&axes[i]);
++        uint64_t a = stick[i];
+         control_field_num(r, keys[i][0], (int16_t)a / 32767.0);
+         control_field_num(r, keys[i][1], (int16_t)(a >> 16) / 32767.0);
+         control_field_bool(r, keys[i][2], a >> 32);
+@@ -285,7 +309,7 @@ void control_input_init(void) {
+         {"release", "[<button>|all]", "Release a button, or all input", cmd_release},
+         {"stick", "<l|r> <x> <y> [frames]", "Move a stick (axes -1 to 1)", cmd_stick},
+         {"look", "<yaw> <pitch> | status | stop", "Turn the camera to a yaw and pitch in degrees (either may be keep)", cmd_look},
+-        {"input", "", "Show the input currently applied", cmd_input},
++        {"input", "", "Show the input scheduled for the next game frame", cmd_input},
+     };
+     control_register(cmds, sizeof cmds / sizeof *cmds);
+     atomic_store(&enabled, true);
+diff --git a/runtime/hle/framepace.c b/runtime/hle/framepace.c
+index 4d3f55e..7fa1e95 100644
+--- a/runtime/hle/framepace.c
++++ b/runtime/hle/framepace.c
+@@ -722,7 +722,8 @@ uint64_t framepace_shown_frame(void) { return __atomic_load_n(&shown_frames, __A
+ 
+ void rt_vfr_update(uint64_t vfr) {
+     control_step_gate();
+-    __atomic_fetch_add(&game_frames, 1, __ATOMIC_RELAXED);
++    uint64_t game_frame = __atomic_add_fetch(&game_frames, 1, __ATOMIC_RELAXED);
++    control_input_publish(game_frame);
+     gamelib_sync();
+     {
+         extern uint64_t renderer_present_count(void);
+diff --git a/runtime/kernel.c b/runtime/kernel.c
+index b61843d..8473daf 100644
+--- a/runtime/kernel.c
++++ b/runtime/kernel.c
+@@ -7,6 +7,7 @@
+ #include <unistd.h>
+ 
+ #include "codemods.h"
++#include "control.h"
+ #include "benchopt.h"
+ #include "hle.h"
+ #include "kernel.h"
+@@ -1499,6 +1500,7 @@ void kernel_stop_threads(void (*idle)(void)) {
+     g_no_reap = true;  // (the threads are joined and freed below and in kernel_reset)
+     kunlock();
+     g_rt_unwind = 1;
++    control_interrupt();
+     uint64_t t0 = plat_now_ns(), logged = t0;
+     for (;;) {
+         int live = 0;
+diff --git a/runtime/nvn/objects.c b/runtime/nvn/objects.c
+index 0ae1738..06b7249 100644
+--- a/runtime/nvn/objects.c
++++ b/runtime/nvn/objects.c
+@@ -6,6 +6,7 @@
+ #include <string.h>
+ #include <time.h>
+ 
++#include "../control.h"
+ #include "../framepace.h"
+ #include "../game_sites.h"
+ #include "../kernel.h"
+@@ -296,12 +297,33 @@ static void replay_note(const QOp *o) {
+         g_replay_want = 0;
+     }
+     while (g_replay_want) {
++        if (q_stopping || g_rt_unwind) { g_replay_want = 0; break; }
+         for (int i = 0; i < g_replay_n; i++) qop_run(&g_replay_ops[i]);
+         g_replay_frames++;
+     }
+     g_replay_n = 0;
+ }
+ 
++// A single control request can be outstanding. Its timeout is replaced when VFR parks, with a marker
++// *after* the operations already submitted (including a present in progress). Keeping the marker beside
++// the ring means neither the queue thread nor VFR ever has to wait for ring space to post it.
++static struct { bool pending, running; uint64_t after, deadline; } q_control;
++bool nvn_queue_control(uint64_t deadline) {
++    pthread_mutex_lock(&g_q_lock);
++    // Frozen replay stays inside a present and cannot service a timer until replay is switched off.
++    bool ok = q_started && !q_stopping && (!deadline || !nvn_replay_on());
++    if (ok) {
++        q_control.pending = true;
++        q_control.after = deadline ? g_q_done : g_q_put;  // check the timer between ops, even with a backlog
++        q_control.deadline = deadline;
++        pthread_cond_signal(&g_q_work);
++    }
++    pthread_mutex_unlock(&g_q_lock);
++    return ok;
++}
++
++static void q_cond_timedwait(pthread_cond_t *cv, uint64_t ns);
++
+ static void *queue_thread(void *arg) {
+     (void)arg;
+     prof_thread_name("nvn-queue");
+@@ -311,8 +333,28 @@ static void *queue_thread(void *arg) {
+     control_prof_thread("render");
+     pthread_mutex_lock(&g_q_lock);
+     for (;;) {
+-        while (g_q_done == g_q_put && !atomic_load_explicit(&q_stopping, memory_order_acquire)) pthread_cond_wait(&g_q_work, &g_q_lock);
+         if (atomic_load_explicit(&q_stopping, memory_order_acquire)) break;  // (exit) window gone; the rest go unrun
++        if (q_control.pending && g_q_done >= q_control.after) {
++            uint64_t by = q_control.deadline, now = plat_now_ns();
++            if (now >= by) {
++                q_control.pending = false;
++                q_control.running = true;
++                pthread_mutex_unlock(&g_q_lock);  // control can post the next deadline, or wait for socket input
++                control_queue_run(by != 0);
++                pthread_mutex_lock(&g_q_lock);
++                q_control.running = false;
++                pthread_cond_broadcast(&g_q_progress);
++                continue;
++            }
++            if (g_q_done == g_q_put) {
++                q_cond_timedwait(&g_q_work, by - now);
++                continue;
++            }
++        }
++        if (g_q_done == g_q_put) {
++            pthread_cond_wait(&g_q_work, &g_q_lock);
++            continue;
++        }
+         QOp o = g_q[g_q_done % QCAP];
+         pthread_mutex_unlock(&g_q_lock);
+         if (o.op == QOP_EXEC) TL("queue: exec %llx", (unsigned long long)o.a);
+@@ -377,7 +419,16 @@ static void queue_wait(uint64_t k) {
+     queue_block(q_reached, k);
+     pthread_mutex_unlock(&g_q_lock);
+ }
+-void nvn_queue_idle(void) { if (async_exec()) queue_wait(~0ull); }  // (runtime/main.c reboot: guest threads stopped)
++void nvn_queue_idle(void) {
++    if (!async_exec()) return;
++    queue_wait(~0ull);
++    if (g_rt_unwind) {  // reboot: the interrupted step must leave the queue before the renderer is reset
++        pthread_mutex_lock(&g_q_lock);
++        while ((q_control.pending || q_control.running) && !q_stopping)
++            pthread_cond_wait(&g_q_progress, &g_q_lock);
++        pthread_mutex_unlock(&g_q_lock);
++    }
++}
+ 
+ static void q_cond_timedwait(pthread_cond_t *cv, uint64_t ns) {  // (g_q_lock held)
+     struct timespec ts;
+@@ -393,6 +444,7 @@ void nvn_queue_stop(void) {
+     if (!async_exec() || !atomic_load_explicit(&q_started, memory_order_acquire)) return;  // SAVAGEWIND_ASYNC_EXEC=0, or no submit ever ran
+     if (atomic_load_explicit(&q_exited, memory_order_acquire)) return;
+     atomic_store_explicit(&q_stopping, true, memory_order_release);
++    control_interrupt();
+     pthread_mutex_lock(&g_q_lock);
+     pthread_cond_broadcast(&g_q_work);
+     pthread_cond_broadcast(&g_q_progress);  // (queue_block waiters let go too, not just the thread)
+diff --git a/tools/test_control.c b/tools/test_control.c
+index b4393e0..f17e5d6 100644
+--- a/tools/test_control.c
++++ b/tools/test_control.c
+@@ -14,17 +14,41 @@
+ 
+ // ---- stubs for what control.c takes from the rest of the runtime
+ volatile int g_rt_unwind;
+-static uint64_t present;
++static uint64_t present, now_offset;
++static _Atomic uint64_t game_frame;
++static bool gpu_held;
++void gpu_lock(void) { if (gpu_held) abort(); gpu_held = true; }
++void gpu_unlock(void) { if (!gpu_held) abort(); gpu_held = false; }
++uint64_t framepace_game_frame(void) { return game_frame; }
++
++// Stand in for the NVN queue. The controller posts under queue_lock. The test chooses when to
++// finish an in-flight present and can advance the monotonic clock straight to a queued deadline.
++static uint64_t wake_at;
++static bool wake_pending, queue_available = true;
++static pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
++bool nvn_queue_control(uint64_t deadline) {
++    if (!queue_available) return false;
++    wake_at = deadline;
++    wake_pending = true;
++    pthread_cond_signal(&wake);
++    return true;
++}
+ static _Thread_local bool have_core;
+ uint64_t plat_now_ns(void) {
+     struct timespec ts;
+     clock_gettime(CLOCK_MONOTONIC, &ts);
+-    return ts.tv_sec * 1000000000ull + ts.tv_nsec;
++    return ts.tv_sec * 1000000000ull + ts.tv_nsec + now_offset;
+ }
+ uint64_t renderer_present_count(void) { return present; }
+ void kernel_host_work_begin(void) { if (!have_core) abort(); have_core = false; }
+ void kernel_host_work_end(void) { if (have_core) abort(); have_core = true; }
+-void control_input_publish(uint64_t frame) { (void)frame; }
++void control_input_init(void);
++bool bench_taps_a(void) { return false; }
++void control_fly_input(uint64_t *b, int32_t *x, int32_t *y) {}
++void control_fly_frame(uint64_t frame) {}
++bool control_camera_angles(double *yaw, double *pitch) { return false; }
++bool control_cell_camera_angles(double e[3], double t[3], double *y, double *p) { return false; }
++const ControlCell control_cell_camera_eye, control_cell_camera_pitch;
+ uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+ void rt_log_capped(void) {}
+ void rt_fatal(const char *fmt, ...) { (void)fmt; abort(); }
+@@ -59,6 +83,7 @@ static void cmd_lines(int argc, char **argv, ControlReply *r) {
+     control_text(r, "second %d", 2);
+ }
+ static void cmd_echo(int argc, char **argv, ControlReply *r) {
++    if (step.held && !gpu_held) abort();
+     for (int i = 1; i < argc; i++) { char k[16]; snprintf(k, sizeof k, "a%d", i); control_field_str(r, k, argv[i]); }
+     control_field_int(r, "argc", argc);
+ }
+@@ -173,21 +198,184 @@ void guest_call(Cpu *c, uint64_t addr) {
+     c->sp = c->x[7] = 0;  // check that every call sets sp and the gate restores the whole CPU
+ }
+ 
++static uint64_t button_polls, stick_polls;
++static void simulate_frame(void) {
++    control_input_publish(++game_frame);
++    // Two polls in each frame. Neither polls nor presents consume input.
++    for (int k = 0; k < 2; k++) {
++        uint64_t b = 0;
++        int32_t lx = 0, ly = 0, rx = 0, ry = 0;
++        control_input_apply(&b, &lx, &ly, &rx, &ry);
++        unsigned bit = 2 * ((unsigned)game_frame - 1) + k;
++        if (bit < 64 && (b & 1)) button_polls |= 1ull << bit;
++        if (bit < 64 && ly == 32767) stick_polls |= 1ull << bit;
++    }
++}
+ static void *simulate(void *arg) {
+     have_core = true;
+-    do control_step_gate(); while (gate_on);
+-    if (!have_core) abort();
++    while (gate_on) {
++        control_step_gate();
++        if (!have_core) abort();
++        if (gate_on) simulate_frame();
++    }
+     return NULL;
+ }
++
++static void run_marker(void) {
++    struct timespec by = deadline_ms(3000);
++    pthread_mutex_lock(&queue_lock);
++    while (!wake_pending || wake_at)
++        if (pthread_cond_timedwait(&wake, &queue_lock, &by)) abort();
++    wake_pending = false;
++    pthread_mutex_unlock(&queue_lock);
++    control_queue_run(false);
++}
+ static void run_batch(void) {
+     present = 1;
+-    control_frame(present);  // through the first step 0
+-    control_step_gate();  // entry
++    game_frame = button_polls = stick_polls = 0;
++    control_input_publish(0);
++    control_frame(present);  // the only present, accepting the first step
++    pthread_t thread;
++    if (pthread_create(&thread, NULL, simulate, NULL)) abort();
++    do run_marker(); while (step.request);
++    pthread_join(thread, NULL);
++    CHECK(!query.pending && !gate_on && !step.held && !gate.left && !gpu_held);
++}
++
++static void test_game_frames(void) {
++    control_input_init();
++    send_line("step 0");
++    send_line("press a 4");
++    send_line("stick l 0 1 4");
++    send_line("step 4");
++    send_line("input");
++    send_line("step 1");
++    send_line("step off");
++    run_batch();
++    reply_has("\"game_frame\":0,\"frames\":0");
++    reply_has("\"apply_frame\":1");
++    reply_has("\"apply_frame\":1");
++    reply_has("\"frame\":1,\"game_frame\":4,\"frames\":4,\"held\":true,\"parked\":true");
++    reply_has("\"a\":false");
++    reply_has("\"frame\":1,\"game_frame\":5");
++    reply_has("\"held\":false");
++    CHECK(button_polls == 0xff && stick_polls == 0xff);
++
++    // A positive step from free running. Two presents before the next VFR and a present that
++    // was already in flight when the main thread parked must all return without answering it.
++    send_line("press a 1");
++    send_line("stick l 0 1 1");
++    send_line("step 1");
++    send_line("echo first");
++    control_frame(++present);
++    reply_has("\"apply_frame\":6");
++    reply_has("\"apply_frame\":6");
++    for (int k = 0; k < 2; k++) {
++        control_input_frame(++present);
++        control_frame(present);
++    }
++    CHECK(!finished && gate.left == 1);
++    send_line("echo second");
++    send_line("step off");
+     pthread_t thread;
+     if (pthread_create(&thread, NULL, simulate, NULL)) abort();
+-    do control_frame(++present); while (step.request);
++    pthread_mutex_lock(&queue_lock);
++    struct timespec by = deadline_ms(3000);
++    while (!gate.parked)
++        if (pthread_cond_timedwait(&gate_changed, &queue_lock, &by)) abort();
++    pthread_mutex_unlock(&queue_lock);
++    control_frame(++present);
++    control_queue_run(true);  // a stale entry timer lost the race to the FIFO marker
++    CHECK(!finished && game_frame == 6);
++    run_marker();
+     pthread_join(thread, NULL);
+-    CHECK(!query.pending && !gate_on && !step.held && !gate.left);
++    reply_has("\"frame\":5,\"game_frame\":6,\"frames\":1");
++    reply_has("first");
++    reply_has("second");
++    reply_has("\"held\":false");
++    CHECK(!inflight && !gate_on);
++    simulate_frame();
++    CHECK(button_polls == 0xcff && stick_polls == 0xcff);  // active on frame 6 only, after frames 1..4
++}
++
++static void *one_frame(void *arg) {
++    have_core = true;
++    control_step_gate();
++    if (!have_core) abort();
++    simulate_frame();
++    return NULL;
++}
++
++static void expire_step(void) {
++    CHECK(wake_pending && wake_at);
++    now_offset += wake_at - plat_now_ns() + 1;
++    wake_pending = false;
++    control_queue_run(true);
++    reply_has("timed out");
++    CHECK(!gate_on && !step.held && !step.request);
++}
++
++static void test_step_interrupts(void) {
++    queue_available = false;
++    send_line("step 1");
++    control_frame(++present);
++    reply_has("needs the NVN queue thread");
++    CHECK(!step.request && !gate_on);
++    queue_available = true;
++
++    // No more presents. Miss the first VFR, or get through one frame and then stall in a load.
++    for (int running = 0; running < 2; running++) {
++        send_line(running ? "step 20" : "step 0");
++        send_line("echo after");
++        uint64_t start = plat_now_ns();
++        control_frame(++present);
++        CHECK(wake_pending && wake_at >= start + 1000000000ull && wake_at <= plat_now_ns() + 1000000000ull);
++        if (running) {
++            control_step_gate();
++            simulate_frame();
++            CHECK(gate.left == 19 && wake_at >= start + 13000000000ull);
++            control_queue_run(true);  // stale entry timer
++            CHECK(!finished);
++        }
++        expire_step();
++        reply_has("after");
++        send_line("step");
++        run_marker();  // a newly arrived command can still run without a present
++        reply_has("\"held\":false");
++    }
++
++    // Starting at a hold has the longer budget immediately. Stall just before the final park.
++    send_line("step 0");
++    send_line("step 1");
++    control_frame(++present);
++    pthread_t thread;
++    if (pthread_create(&thread, NULL, one_frame, NULL)) abort();
++    uint64_t start = plat_now_ns();
++    run_marker();
++    pthread_join(thread, NULL);
++    reply_has("\"parked\":true");
++    CHECK(!finished && !gate.left && wake_at >= start + 8250000000ull);
++    expire_step();
++
++    send_line("step 12");
++    control_frame(++present);
++    g_rt_unwind = 1;
++    control_interrupt();
++    run_marker();
++    reply_has("reboot");
++    CHECK(!step.request && !gate_on);
++    g_rt_unwind = 0;
++
++    send_line("step 100000");
++    send_line("echo ordered");
++    control_frame(++present);
++    send_line("exit");
++    run_marker();
++    reply_has("interrupted by exit");
++    reply_has("ordered");
++    reply_has("\"ok\":true");
++    CHECK(!step.request && !gate_on && !inflight);
++    exit_queued = false;
+ }
+ static void held_reply(const char *line, const char *expected) {
+     send_line("step 0");
+@@ -233,12 +421,12 @@ static void test_surroundings(void) {
+     send_line("nearby 5");
+     send_line("step off");
+     run_batch();
+-    reply_has("\"frame\":2,\"frames\":0,\"held\":true,\"parked\":true");
++    reply_has("\"frame\":1,\"game_frame\":0,\"frames\":0,\"held\":true,\"parked\":true");
+     reply_has("\"total\":2,\"count\":1,\"actors\":[{\"name\":\"Item_\\\"Test\",\"id\":3,\"x\":0.000,\"y\":12.000,\"z\":0.000,\"dist\":2.000}]");
+     reply_has("unsupported game version");
+     CHECK(!ray_calls);
+-    reply_has("\"frame\":2,\"held\":true");
+-    reply_has("\"frame\":4,\"frames\":2,\"held\":true,\"parked\":true");
++    reply_has("\"frame\":1,\"game_frame\":0,\"held\":true");
++    reply_has("\"frame\":1,\"game_frame\":2,\"frames\":2,\"held\":true,\"parked\":true");
+     reply_has("\"dist\":5.000,\"life\":13}");
+     reply_has("\"held\":false");
+ 
+@@ -428,7 +616,11 @@ int main(int argc, char **argv) {
+         CHECK(!control_console_submit(huge));
+     }
+ 
+-    if (dev) test_surroundings();
++    if (dev) {
++        test_game_frames();
++        test_step_interrupts();
++        test_surroundings();
++    }
+     printf("%s: %d checks, %d failed\n", dev ? "dev" : companion ? "companion" : "player", checks, failures);
+     return failures ? 1 : 0;
+ }

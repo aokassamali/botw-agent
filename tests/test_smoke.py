@@ -229,6 +229,36 @@ def test_step_check(tmp_path, capsys, monkeypatch):
     assert output.splitlines()[-1] == "STEP PASS"
 
 
+def test_step_skipped_presents(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("BOTW_FAKE_SKIP_PRESENT_EVERY", "2")
+    result = run_smoke(tmp_path, "--fake", "--check", "step", "--warmup", "0")
+    assert result["passed"], result["errors"]
+    step = result["step"]
+    assert step["step20_frame"] - step["held_frame"] == 20
+    assert step["step20_present"] - step["held_present"] == 10
+    assert step["pairs"] and all(p["passed"] for p in step["pairs"])
+    assert capsys.readouterr().out.splitlines()[-1] == "STEP PASS"
+
+
+@pytest.mark.parametrize("advance, drift, message", [
+    (21, False, "present count"),
+    (19, True, "Hold changed"),
+])
+def test_hold_checks_presents(advance, drift, message):
+    game = Mock()
+    game.state.return_value = dict(game_frame=100, frame=50)
+    game.step.side_effect = [
+        dict(game_frame=100, frame=50, frames=0, held=True, parked=True),
+        dict(game_frame=120, frame=50 + advance, frames=20, held=True, parked=True),
+    ]
+    pos = dict(x=1, y=2, z=3)
+    game.ask_many.side_effect = [
+        (dict(game_frame=120, frame=50 + advance + delta), pos) for delta in (0, int(drift))
+    ]
+    with patch.object(smoke.time, "sleep"), pytest.raises(smoke.GameError, match=message):
+        smoke._check_hold(game, {})
+
+
 def test_step_unpatched(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("BOTW_FAKE_NO_STEP", "1")
     result = run_smoke(tmp_path, "--fake", "--check", "step")
@@ -297,11 +327,11 @@ def test_step_different_start(tmp_path, monkeypatch):
 
 def test_step_reference_checks_each_frame_and_releases_stick():
     game = Mock()
-    game.step.return_value = dict(frame=17, frames=0, held=True, parked=True)
+    game.step.return_value = dict(frame=9, game_frame=17, frames=0, held=True, parked=True)
     game.data.return_value = dict(x=3, y=4, z=5)
     game.ask_many.side_effect = [
-        [dict(frame=18, frames=1, held=True, parked=True), dict(x=6, y=8, z=9)],
-        [dict(frame=20, frames=1, held=True, parked=True), dict(x=8, y=9, z=10)],
+        [dict(frame=9, game_frame=18, frames=1, held=True, parked=True), dict(x=6, y=8, z=9)],
+        [dict(frame=9, game_frame=20, frames=1, held=True, parked=True), dict(x=8, y=9, z=10)],
     ]
     metrics = {}
     with pytest.raises(smoke.GameError, match="ended at 20, expected 19"):
@@ -311,9 +341,10 @@ def test_step_reference_checks_each_frame_and_releases_stick():
     game.free_run.assert_not_called()
 
 
-def test_step_fps_estimate_without_reported_fps():
+@pytest.mark.parametrize("reported", [{}, {"fps": 100}])
+def test_step_fps_estimate_uses_game_frames(reported):
     game = Mock()
-    game.state.side_effect = [{"frame": 100}, {"frame": 180}]
+    game.state.side_effect = [dict(frame=50, game_frame=100, **reported), dict(frame=75, game_frame=180)]
     with patch.object(smoke, "time") as clock:
         clock.monotonic.side_effect = [10, 10.25]
         assert smoke._estimate_fps(game) == 320
@@ -322,7 +353,7 @@ def test_step_fps_estimate_without_reported_fps():
 
 def free_run_fixture(ks, distances, fps=100):
     game = Mock()
-    game.step.side_effect = [dict(frame=1000 + k, frames=0, held=True, parked=True) for k in [0, *ks]]
+    game.step.side_effect = [dict(frame=9, game_frame=1000 + k, frames=0, held=True, parked=True) for k in [0, *ks]]
     game.data.side_effect = [dict(x=0, y=0, z=d) for d in [0, *distances]]
     metrics = dict(stepped_start_position=[0, 0, 0], d_step=list(range(81)), speed_tolerance=0.01,
                    estimated_fps=fps)

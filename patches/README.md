@@ -14,6 +14,20 @@ hold the game's main thread can list actors around Link with `nearby` and
 sample a grid of ground heights with `ground` without advancing a frame.
 The ray calls are guarded by five function hashes for game version 1.9.0.
 
+`0003-step-game-frames.patch` applies after 0002. It makes `step`, `press` and
+`stick` count game frames. The queue can serve a hold even when a frame skips
+its present. Both `step` and `state` report `game_frame` alongside the existing
+present count, `frame`.
+
+`0004-state-event.patch` applies after 0003. It adds the active event name
+(`event`) and video playback flag (`movie`) to `state`, both while running and
+at a hold. An empty name means no event, and `?` means the name is unreadable.
+
+`0005-save-command.patch` applies after 0004. The developer command `save`
+queues one autosave request for the game thread, whether running or held.
+`state` counts requests made and save-file writes seen. The game decides
+whether it can save.
+
 The port is https://github.com/Revivedx/SavageWindRecomp, copyright (c) 2026
 Revivedx and the Savage Wind Recomp contributors and (c) 2026 Peiikai, under
 the MIT licence in its `LICENSE` file. The patch and the lines of the port it
