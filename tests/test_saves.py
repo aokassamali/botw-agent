@@ -10,7 +10,8 @@ import pytest
 from botw import saves, smoke
 from botw.fake_game import FakeGame, fake_config
 from botw.game import Game, GameError, GameTimeout, group_alive
-from botw.saves import SavePool, advance_event, new_game, play_opening, save_now, wait_ready
+from botw.saves import (SavePool, advance_event, autosave, continue_after_death, new_game, play_opening,
+                        reload, save_now, wait_ready)
 
 
 @contextmanager
@@ -23,7 +24,10 @@ def running(game):
 
 
 def cave(tmp_path, **env):
-    return new_game(fake_config(tmp_path, extra_env=env))
+    """Start on the first frame of the opening movie for tests that expect it in progress."""
+    game = new_game(fake_config(tmp_path, extra_env=env))
+    game.step(60)
+    return game
 
 
 def xyz(game):
@@ -43,9 +47,12 @@ def test_new_game_ignores_base_and_all_scene_overrides(tmp_path, monkeypatch):
         env = game.config.environment(game.save_dir)
         for switch in ("WARP", "TIME", "WEATHER"):
             assert f"SAVAGEWIND_TEST_{switch}" not in env
+        game.step(59)
+        assert not game.state()["event"] and not game.nearby(50)["actors"]
+        game.step(1)
         assert game.state()["movie"] is True
         assert game.state()["event"] == "Demo102_0"
-        game.step(0)
+        assert not game.nearby(50)["actors"]
         assert not game.state()["game_menu"]
         assert advance_event(game) == ["Demo102_0"]
         assert xyz(game) == saves.START
@@ -62,6 +69,32 @@ def test_empty_base_starts_automatically(tmp_path):
         game.connect(timeout=2)
         assert xyz(game) == saves.START  # no title-screen A press
         assert not list(base.iterdir())
+
+
+def test_cave_start_waits_for_late_opening_and_pedestal(tmp_path):
+    with running(new_game(fake_config(tmp_path))) as game:
+        start = game.step(0)["game_frame"]
+        assert xyz(game) == saves.START and not game.state()["event"]
+        assert game.nearby(50)["actors"] == []
+
+        def log(message):
+            if message.startswith("Cave start completed"):
+                assert game.state()["game_frame"] > start + 60
+                assert not game.state()["event"]
+                assert "Obj_DRStoneStand" in {a["name"] for a in game.nearby(50)["actors"]}
+
+        play_opening(game, log=log)
+        assert xyz(game)[1] > 249
+
+
+def test_idle_cave_start_requires_pedestal_after_full_wait(tmp_path):
+    with running(cave(tmp_path)) as game:
+        advance_event(game)
+        start = game.step_status()["game_frame"]
+        with patch.object(game, "nearby", return_value={"actors": []}), pytest.raises(
+                GameError, match="Cave start failed.*Missing Obj_DRStoneStand"):
+            play_opening(game)
+        assert game.step_status()["game_frame"] == start + 600
 
 
 @pytest.mark.parametrize("miss_once", ["", "stand,terminal,wall,save"])
@@ -136,7 +169,7 @@ def test_misplaced_actor_fails_before_interaction(tmp_path):
     with running(cave(tmp_path)) as game:
         with patch.object(game, "nearby", return_value={
             "actors": [dict(name="Obj_DRStoneStand", x=0, y=0, z=0)]
-        }), pytest.raises(GameError, match="Pedestal failed.*Obj_DRStoneStand.*saw"):
+        }), pytest.raises(GameError, match="Cave start failed.*Obj_DRStoneStand.*saw"):
             play_opening(game)
 
 
@@ -163,7 +196,7 @@ def test_event_budget_and_quiet_interval():
 
 def test_fake_requires_facing_dialogue_presses_and_stick_plus_x(tmp_path):
     fake = FakeGame(save_dir=tmp_path, load_time=0)
-    fake._command("step", "100")
+    fake._command("step", "120")
     fake.x, fake.z = -1125.5, 1904.0
 
     def press(key):
@@ -223,6 +256,16 @@ def test_wait_ready_restarts_quiet_interval_on_each_busy_frame():
     waited = wait_ready(game, frames=97)
     assert waited.events == ("Load", "?") and waited.frames == 97
     game.press.assert_not_called()
+
+
+def test_wait_ready_does_not_count_quiet_frames_while_loading():
+    game = Mock()
+    game.step.return_value = dict(held=True, parked=True, frames=0)
+    quiet = dict(event="", movie=False, game_menu=False)
+    game.state.return_value = quiet
+    game.ask_many.side_effect = [(dict(held=True, parked=True, frames=1), dict(quiet, loading=n == 100))
+                                 for n in range(1, 221)]
+    assert wait_ready(game, initial_quiet=120).frames == 220
 
 
 def test_save_waits_through_event_and_quiet_frames(tmp_path):
@@ -328,6 +371,152 @@ def test_direct_request_retries_then_succeeds_without_menu(tmp_path):
         assert slot.name == "1"
         assert info == {"method": "request", "frames": 30 + 600 + 70}
         assert game.state()["save_requests"] == 2
+
+
+def test_autosave_flag_and_temporary_save_request(tmp_path):
+    with running(Game(fake_config(tmp_path))) as game:
+        game.start()
+        game.connect(timeout=2)
+        assert game.data("autosave off") == {"found": False}
+        game.enter_world(timeout=2)
+        assert game.data("autosave") == {"found": True, "enabled": True}
+        assert not game.ask("autosave yes")["ok"] and not game.ask("autosave on off")["ok"]
+        assert autosave(game, False) is False
+        game.step(0)
+        assert game.data("save")["available"]
+        game.step(100)
+        assert game.state()["save_requests"] == 1 and not saves._slots(game)
+        assert save_now(game, method="request").name == "0"
+        assert game.state()["save_requests"] == 2 and autosave(game) is False
+        assert save_now(game, method="menu").name == "2"
+        assert autosave(game) is False
+        assert autosave(game, True) and autosave(game)
+
+
+def test_autosave_restored_even_on_failure_or_menu_fallback(tmp_path):
+    with Game(fake_config(tmp_path, extra_env={"BOTW_FAKE_IGNORE_SAVE_REQUEST": "1"})) as game:
+        game.step(0)
+        autosave(game, False)
+        with pytest.raises(GameError, match="two requests"):
+            save_now(game, method="request", timeout_frames=80)
+        assert autosave(game) is False
+        assert save_now(game, timeout_frames=80).name == "2"
+        assert autosave(game) is False
+    with Game(fake_config(tmp_path, extra_env={"BOTW_FAKE_NO_AUTOSAVE_COMMAND": "1"})) as game:
+        assert autosave(game) is None
+        assert save_now(game, method="request").name == "0"
+
+
+@pytest.mark.parametrize("miss", [False, True])
+def test_menu_reload_retries_and_returns_ready(tmp_path, miss):
+    config = fake_config(tmp_path, extra_env={"BOTW_FAKE_MISS_ONCE": "reload" if miss else ""})
+    with Game(config) as game:
+        game.step(0)
+        game.stick("l", 0, 1, 5)
+        game.step(5)
+        save_now(game)
+        saved = xyz(game)
+        game.hold("a")
+        game.stick("l", 0, 1)
+        game.step(10)
+        assert xyz(game) != saved
+        with patch("time.sleep", side_effect=AssertionError), patch.object(game, "_send", wraps=game._send) as send:
+            reload(game)
+        commands = [c.args[0] for c in send.call_args_list]
+        assert commands.count("press plus 4") == 1 + miss
+        assert ("press b 4" in commands) == miss
+        inputs = [c for c in commands if c.startswith(("press ", "stick "))]
+        assert inputs[-7:] == ["press plus 4", "press r 4", "stick l 0 -1 8", "press a 4",
+                               "press a 4", "press up 4", "press a 4"]
+        start = commands.index("press r 4")
+        assert commands[start + 1:commands.index("stick l 0 -1 8")].count("step 240") == 2
+        assert xyz(game) == saved and game.step_status()["held"]
+        assert not game.state()["event"] and not game.state()["game_menu"]
+        assert not game.data("input")["a"] and not game.data("input")["l.held"]
+        game.stick("l", 0, 1, 4)
+        game.step(4)
+        assert xyz(game) != saved
+
+
+@pytest.mark.parametrize("mistake", ["dpad", "cancel"])
+def test_load_menu_requires_stick_and_confirmation(tmp_path, mistake):
+    with Game(fake_config(tmp_path)) as game:
+        game.step(0)
+        save_now(game)
+        game.stick("l", 0, 1, 8)
+        game.step(8)
+        before = xyz(game)
+        saves._menu_press(game, "plus")
+        saves._menu_press(game, "r")
+        game.step(240)
+        if mistake == "dpad":
+            saves._menu_press(game, "down")
+        else:
+            game.stick("l", 0, -1, 8)
+            game.step(240)
+        for key in (("a", "a", "up", "a") if mistake == "dpad" else ("a", "a", "a")):
+            saves._menu_press(game, key)
+        game.step(1800)
+        assert game.state()["game_menu"] and xyz(game) == before
+        saves._close_menu(game)
+
+
+def test_silent_reload_failure_closes_menu_and_raises(tmp_path):
+    with Game(fake_config(tmp_path, extra_env={"BOTW_FAKE_BREAK_STAGE": "reload"})) as game:
+        game.step(0)
+        with patch.object(game, "press", wraps=game.press) as press, pytest.raises(GameError, match="two attempts"):
+            reload(game)
+        assert [c.args[0] for c in press.call_args_list].count("plus") == 2
+        assert game.step_status()["held"] and not game.state()["game_menu"]
+
+
+def test_reload_can_be_verified_by_position_without_a_visible_event(tmp_path):
+    with Game(fake_config(tmp_path)) as game:
+        game.step(0)
+        start = xyz(game)
+        game.stick("l", 0, 1, 8)
+        game.step(8)
+        original = game.state
+        with patch.object(game, "state", side_effect=lambda: dict(original(), event="")):
+            reload(game)
+        assert xyz(game) == start and not game.state()["event"]
+
+
+def test_continue_only_from_game_over_and_after_animation(tmp_path):
+    with Game(fake_config(tmp_path, extra_env={"BOTW_FAKE_DIE_AFTER_FRAMES": "8"})) as game:
+        game.step(0)
+        with pytest.raises(GameError, match="Demo006_0"):
+            continue_after_death(game)
+        start = xyz(game)
+        for _ in range(3):
+            game.stick("l", 0, 1)
+            game.hold("a")
+            game.step(8)
+            assert game.state()["event"] == "Demo006_0" and game.state()["life"] == 0
+            first = game.step_status()["game_frame"]
+            with patch("time.sleep", side_effect=AssertionError), patch.object(game, "press", wraps=game.press) as press:
+                continue_after_death(game)
+            assert press.call_count >= 33 and all(c.args == ("a", 4) for c in press.call_args_list)
+            assert 3000 <= game.step_status()["game_frame"] - first < 3600
+            assert game.state()["life"] == 12 and not game.state()["event"] and xyz(game) == start
+            assert game.step_status()["held"] and not game.data("input")["a"]
+
+
+def test_continue_keeps_tapping_if_game_over_outlasts_the_event(tmp_path):
+    with Game(fake_config(tmp_path, extra_env={"BOTW_FAKE_DIE_AFTER_FRAMES": "4"})) as game:
+        game.step(4)
+        original = game.state
+        first = original()["game_frame"]
+
+        def state():
+            current = original()
+            if current["event"] == "Demo006_0" and current["game_frame"] > first:
+                current.update(event="", game_menu=True)
+            return current
+
+        with patch.object(game, "state", state):
+            continue_after_death(game)
+        assert game.state()["life"] == 12 and not game.state()["event"]
 
 
 @pytest.mark.parametrize("missing", ["counter", "file"])
@@ -486,7 +675,7 @@ def test_pool_copy_metadata_replace_restore_and_remove(tmp_path):
     assert pool.names() == []
     config = fake_config(tmp_path, warp="stable", weather=0, time=7)
     with running(new_game(config)) as game:
-        game.step(0)
+        game.step(60)
         advance_event(game)
         saved = save_now(game)
         marker = Path("save_0/tracker/test-marker")

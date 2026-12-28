@@ -28,6 +28,15 @@ queues one autosave request for the game thread, whether running or held.
 `state` counts requests made and save-file writes seen. The game decides
 whether it can save.
 
+`0006-link-life.patch` applies after 0005. It adds `title` and `loading` to
+`state` for world entry, and reports Link's `life` and `max_life` in quarter
+hearts once the game thread has read them this boot.
+
+`0007-autosave-switch.patch` applies after 0006. The developer command
+`autosave [on|off]` reads or changes the same in-memory flag the benchmark
+uses. Turning it off after each load keeps the starting save newest for
+in-place resets. Turn it on for direct `save` requests.
+
 The port is https://github.com/Revivedx/SavageWindRecomp, copyright (c) 2026
 Revivedx and the Savage Wind Recomp contributors and (c) 2026 Peiikai, under
 the MIT licence in its `LICENSE` file. The patch and the lines of the port it

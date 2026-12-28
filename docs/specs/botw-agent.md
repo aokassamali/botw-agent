@@ -1,6 +1,6 @@
 # BotW agent: teach a model to play, then let a language model decide
 
-Status: approved 2026-12-27. M1 to M5 done; see Milestones.
+Status: approved 2026-12-27. M1 to M6 done; see Milestones.
 
 ## Goal
 
@@ -378,13 +378,15 @@ running cutscene or event.
 ### M6. Many copies as one environment
 
 `vec_env.py`: reset, step and observe across copies; episode ends on death,
-success or time; the supervisor.
+success or time; the supervisor. Episodes reset by reloading the start save
+in place, with a process restart as the fallback.
 
 - Offline check: `pytest tests/test_vec_env.py` passes, including a copy that
   hangs, a copy that dies in the game and a copy whose process is killed.
-- Live check (box): `python -m botw.smoke --copies 3 --minutes 5` under
-  random input ends with every failure recovered and prints total frames per
-  second.
+- Live check (box): `python -m botw.smoke --build ours --copies 3 --minutes 5`
+  under random input ends with every failure recovered and prints total
+  frames per second. The check kills one copy, freezes another and leaves a
+  third on a quarter heart.
 
 ### M7. State, events, recording and measures
 
@@ -876,6 +878,52 @@ patches: `0003-step-game-frames.patch`, `0004-state-event.patch` and
   none), `movie`, `game_menu`, `save_requests` and `save_writes`. The event
   name is what later milestones use to know that the game has taken control
   away from the player.
+
+Many copies as one environment for M6 (2026-12-28, on box C). Two more
+patches: `0006-link-life.patch` and `0007-autosave-switch.patch`.
+
+- `botw/vec_env.py` runs N copies, each with its own port and save folder,
+  on one shared display. One `step` sends every copy its action, lets each
+  run 4 game frames and reads each one's state, all in one write per copy,
+  so the copies compute at the same time.
+- An episode ends on death, success (a rule the caller supplies) or time.
+  The supervisor ends it as "lost" when the copy hangs (no answer in 10
+  seconds), crashes or cannot be restarted; lost episodes are marked so
+  nothing learns from them. The other copies keep stepping while one resets.
+- Death is read from the game: Link's life reaches 0 and the event
+  `Demo006_0` starts, then a Game Over screen waits for ever. (Asad's
+  finished save revives Link once through Mipha's Grace; the new-game save
+  does not.)
+- Launching from a save took 38 to 40 seconds because our script pressed A
+  and then waited in long fixed steps. `state` now says whether the title or
+  a loading screen is up, and the script follows that: 15 to 16 seconds.
+- Resetting without a restart, measured: Load from the pause menu takes 6.6
+  seconds with one copy and about 8 with three (Plus, R, left stick down, A,
+  A, Up, A; the confirm box starts on Cancel). Continue after a death takes
+  10.5 and 12 (the Game Over animation alone is about 6.5). A process restart
+  takes 18. All three put Link exactly on the start save.
+- Both reloads load the newest save, and the game autosaves by itself, so the
+  environment switches the game's own autosave off after every load
+  (`autosave off`, patch 0007) and `save_now` turns it on only for its save.
+- Check result: 3 copies, 5 minutes of random input. The killed copy and the
+  frozen copy were detected and back in the world after 18 seconds each; the
+  copy left on a quarter heart died and was detected; 50 episodes ended (32
+  deaths, 16 on time, 2 lost); nothing was left running.
+- Speed in that run: 106 game frames a second in total, but only a third of
+  the time was spent playing. Random input walks Link off the cliff beside
+  the start within seconds, and every death costs a 12-second reset. While
+  playing, the three copies together ran about 300 game frames a second.
+- What this means for training (M10 and M11): with episodes of 30 to 120 game
+  seconds, an 8-second reload is still a large share of the time. Two things
+  to try there: moving Link back with the port's `goto` (no load at all; fine
+  for movement practice, where the world does not need restoring), and
+  finding the game's own load call so the three seconds of menu presses go
+  away.
+- A new game must not be touched until its opening cutscene has started. The
+  faster entry reached the first hold about 60 game frames before it, and the
+  opening script then found an empty room. The script now waits for it.
+- The box has 32 processor threads and 94 GB of memory visible; three copies
+  did not need pinning.
 
 The control socket offers more than the docs list (full list saved in
 `~/savagewind-linux/cloud-results/control-commands.txt`):

@@ -215,16 +215,23 @@ def play_opening(game: Game, log=None):
             raise GameError(f"{name} failed — {exc}") from exc
 
     with stage("Cave start"):
-        # The automatic intro may already have ended by the first hold.
+        # The cave position can appear before the intro starts. A slow launch can also
+        # miss the whole intro, so accept an idle start only after 600 quiet frames.
         game.release()
         event = _state(game)["event"]
+        for _ in range(600):
+            if event:
+                break
+            _step(game, 1)
+            event = _state(game)["event"]
         if event not in ("", "Demo102_0", "?"):
             raise GameError(f"Expected Demo102_0 or an idle start, saw {event!r}")
-        advance_event(game)
+        if event:
+            advance_event(game)
         _expect(game.pos(), START, 3)
+        stand = _actor(game, "Obj_DRStoneStand", STAND)
 
     with stage("Pedestal"):
-        stand = _actor(game, "Obj_DRStoneStand", STAND)
         _actor(game, "Obj_StartPointShutter", (-1118.54, 237.44, 1900.10))
         _interact(game, (-1126.3, 1905.0), stand, 6, "Obj_DRStone_A_01", log)
         _actor(game, "Item_Conductor", _xyz(game.pos()), 5)
@@ -255,6 +262,8 @@ def play_opening(game: Game, log=None):
 
 # Menus can advance VFR twice per present. Allow the full transition between button edges.
 MENU_FRAMES = 240
+DEATH_EVENT = "Demo006_0"
+LOAD_EVENTS = ("Demo025_0", "Demo025_2")
 
 
 def _menu_press(game, button):
@@ -270,6 +279,93 @@ def _close_menu(game):
         _menu_press(game, "b")
     if _state(game)["game_menu"]:
         raise GameError("Save menu still open after eight B presses")
+
+
+def _wait_for_load(game, before, *, death=False):
+    """Step through the transition in strides, then check every frame before returning control."""
+    seen = False
+    budget = 6000 if death else 3600
+    for elapsed in range(0, budget, 60):
+        state = _state(game)
+        event = state["event"]
+        seen = seen or event in LOAD_EVENTS
+        loading = state.get("loading") or state.get("title")
+        if not (loading or event or state["movie"] or state["game_menu"]) and state.get("life", 1) > 0:
+            pos = game.pos()
+            if pos and (seen or (before is not None and math.dist(_xyz(pos), before) > 0.25)):
+                wait_ready(game, initial_quiet=120)
+                state = _state(game)
+                if state.get("life", 1) <= 0 or not game.pos():
+                    raise GameError(f"Load ended without a playable Link ({state})")
+                return True
+        if not seen and not loading:
+            if death and event in (DEATH_EVENT, ""):
+                # The screen may outlast the death event. Keep tapping through its animation.
+                game.press("a", 4)
+            elif not death and state["game_menu"] and elapsed >= 2 * MENU_FRAMES:
+                break  # Still in the dialog two transitions after confirming.
+        _step(game, 60)
+    if seen:
+        raise GameTimeout(f"Load did not finish in {budget} game frames ({state})")
+    return False
+
+
+def reload(game: Game):
+    """Load the newest slot through System > Load. Return held and ready for input."""
+    for _ in range(2):
+        wait_ready(game)
+        before = _xyz(game.pos())
+        if _menu_press(game, "plus") and _menu_press(game, "r"):
+            _step(game, MENU_FRAMES)
+            game.stick("l", 0, -1, 8)
+            _step(game, MENU_FRAMES)
+            if all(_menu_press(game, key) for key in ("a", "a", "up")):
+                game.press("a", 4)
+                # Watch the first transition as well. Demo025_2 can start immediately.
+                if _wait_for_load(game, before):
+                    return
+        _close_menu(game)
+    raise GameError("Reload failed after two attempts — no load event or position change")
+
+
+def continue_after_death(game: Game):
+    """Accept Continue when the Game Over animation finishes. Leave the new world held."""
+    _step(game, 0)
+    event = _state(game)["event"]
+    if event != DEATH_EVENT:
+        raise GameError(f"Continue requires {DEATH_EVENT}, saw {event!r}")
+    game.release()
+    pos = game.pos()
+    if not _wait_for_load(game, _xyz(pos) if pos else None, death=True):
+        raise GameTimeout("Continue failed — no load after 6000 game frames")
+
+
+def autosave(game: Game, enabled: bool | None = None) -> bool | None:
+    """Read the in-memory switch, or set and verify it. Older builds may lack the query."""
+    command = "autosave" if enabled is None else ("autosave on" if enabled else "autosave off")
+    reply = game.ask(command)
+    if not reply.get("ok"):
+        error = reply.get("error", "")
+        if enabled is None and "unknown command" in error.lower():
+            return None
+        raise GameError(f"{command} failed — {error}")
+    data = reply["data"]
+    value = data.get("enabled") if data["found"] else None
+    if enabled is not None and value is not enabled:
+        raise GameError(f"Could not set {command} ({data})")
+    return value
+
+
+@contextmanager
+def _allow_save_request(game):
+    restore = autosave(game) is False
+    if restore:
+        autosave(game, True)
+    try:
+        yield
+    finally:
+        if restore:
+            autosave(game, False)
 
 
 def _slots(game):
@@ -369,7 +465,8 @@ def save_now(game: Game, timeout_frames=600, *, method="auto", details=None) -> 
         start = game.step_status()["game_frame"] - ready.frames
     if method != "menu":
         try:
-            slot = _request_save(game, timeout_frames)
+            with _allow_save_request(game):
+                slot = _request_save(game, timeout_frames)
             method = "request"
         except _RequestFailed as exc:
             if method == "request":

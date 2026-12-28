@@ -287,7 +287,7 @@ def wait_ready(game, frames=3000, *, initial_quiet=30) -> ReadyWait:
         event = state["event"]
         if event and (not events or events[-1] != event):
             events.append(event)
-        if event or state["movie"] or state["game_menu"]:
+        if event or state["movie"] or state["game_menu"] or state.get("loading") or state.get("title"):
             quiet = 0
         elif elapsed:
             quiet += 1
@@ -438,39 +438,89 @@ class Game:
 
     def ask_many(self, lines, *, timeout=None) -> list[dict]:
         """Send one batch and collect its replies in order under a single deadline."""
-        if isinstance(lines, str):
-            raise ValueError("Expected a sequence of commands")
-        lines = list(lines)
-        if not lines:
-            return []
-        for line in lines:
-            if not isinstance(line, str) or not line.strip() or "\n" in line or "\r" in line:
-                raise ValueError("Expected one nonempty command per line")
-        self._check_process()
-        if self._reader is None:
-            raise GameGone("Control connection is closed")
         wait = self.config.io_timeout if timeout is None else timeout
-        deadline = time.monotonic() + wait
-        replies = []
-        try:
-            self._send("\n".join(lines), wait)
-            # A read may contain several replies. Drain the whole batch before reporting
-            # any command error so the next ask() always gets its own reply.
-            while len(replies) < len(lines):
-                replies.extend(self._receive(deadline).splitlines())
-        except (TimeoutError, GameTimeout) as exc:
-            self._disconnect()
-            raise GameTimeout(f"No reply to {lines[len(replies)]!r}") from exc
-        except GameGone:
-            self._disconnect()
-            raise
-        except OSError as exc:
-            self._disconnect()
-            raise GameGone("Control connection lost") from exc
-        if len(replies) != len(lines):
-            self._disconnect()
-            raise GameError("Unexpected extra control replies")
+        result = self.ask_all({self: lines}, timeout=wait)[self]
+        if isinstance(result, GameError):
+            raise result
+        return result
 
+    @staticmethod
+    def ask_all(batches, *, timeout):
+        """Send one batch per game before reading any. Return replies or GameError keyed by game.
+
+        All games share a deadline. Drain entire batches before decoding, including after
+        command errors. A partial line on one connection cannot stall another connection.
+        """
+        lines = {}
+        for game, commands in batches.items():
+            if isinstance(commands, str):
+                raise ValueError("Expected a sequence of commands")
+            lines[game] = list(commands)
+            for line in lines[game]:
+                if not isinstance(line, str) or not line.strip() or "\n" in line or "\r" in line:
+                    raise ValueError("Expected one nonempty command per line")
+
+        deadline = time.monotonic() + timeout
+        results, pending, buffers = {}, {}, {}
+
+        def fail(game, error):
+            pending.pop(game._reader, None)
+            game._disconnect()
+            results[game] = error
+
+        for game, commands in lines.items():
+            if not commands:
+                results[game] = []
+                continue
+            try:
+                game._check_process()
+                if game._reader is None:
+                    raise GameGone("Control connection is closed")
+                game._send("\n".join(commands), timeout)
+                pending[game._reader] = game
+                buffers[game] = bytearray()
+            except TimeoutError:
+                fail(game, GameTimeout("Timed out sending control commands"))
+            except (GameGone, OSError) as exc:
+                fail(game, GameGone(str(exc)))
+
+        while pending:
+            wait = deadline - time.monotonic()
+            ready = select.select(list(pending), [], [], wait)[0] if wait > 0 else []
+            if not ready:
+                for game in list(pending.values()):
+                    if game.proc is not None and not game.alive():
+                        fail(game, GameGone("Game exited while waiting for batch replies"))
+                    else:
+                        fail(game, GameTimeout("Timed out waiting for batch replies"))
+                break
+            for reader in ready:
+                game = pending[reader]
+                try:
+                    chunk = os.read(reader.fileno(), 65536)
+                except OSError as exc:
+                    fail(game, GameGone(str(exc)))
+                    continue
+                if not chunk:
+                    fail(game, GameGone("Control connection closed"))
+                    continue
+                buf = buffers[game]
+                buf.extend(chunk)
+                if buf.count(b"\n") < len(lines[game]):
+                    continue
+                del pending[reader]
+                replies = buf.splitlines()
+                if len(replies) != len(lines[game]):
+                    fail(game, GameError("Unexpected extra control replies"))
+                    continue
+                try:
+                    results[game] = Game._decode_many(lines[game], replies)
+                except GameError as exc:
+                    results[game] = exc
+        return results
+
+    @staticmethod
+    def _decode_many(lines, replies):
         results = []
         for line, raw in zip(lines, replies):
             try:
@@ -480,7 +530,10 @@ class Game:
             if not isinstance(reply, dict):
                 raise GameError(f"Expected an object in reply to {line!r}")
             if not reply.get("ok"):
-                raise GameError(f"{line!r} failed: {reply.get('error', reply)}")
+                error = reply.get("error", reply)
+                if line.startswith("step ") and "timed out" in str(error):
+                    raise GameTimeout(str(error))
+                raise GameError(f"{line!r} failed: {error}")
             data = reply.get("data", {})
             if not isinstance(data, dict):
                 raise GameError(f"Expected an object in data for {line!r}")
@@ -548,27 +601,46 @@ class Game:
 
         self.data("set vsync off", timeout=command_timeout())
         self.data("set fps 360", timeout=command_timeout())
-        while True:
-            for _ in range(3):
-                self.data("press a 8", timeout=command_timeout())
-                time.sleep(min(self.config.press_interval, remaining()))
-            for _ in range(20):
-                time.sleep(min(self.config.poll_interval, remaining()))
-                pos = self.pos(timeout=command_timeout())
-                if "x" in pos:
-                    self.time_to_world = time.monotonic() - start
-                    # Continue can expose a position well before it accepts input. Older release
-                    # builds lack both the event fields and the step command.
-                    if self._from_save and "event" in self.state():
-                        # Demo025_0 can start up to 48 frames after the first hold.
-                        self.load_wait = wait_ready(self, initial_quiet=120)
-                        pos = self.data("pos")
-                        self.free_run()
-                    return pos
+        state = self.data("state", timeout=command_timeout())
+        if "title" in state and "loading" in state:
+            next_press = 0
+            while True:
+                if state["title"] and not state["loading"]:
+                    if time.monotonic() >= next_press:
+                        self.data("press a 4", timeout=command_timeout())
+                        next_press = time.monotonic() + 0.5
+                else:
+                    pos = self.pos(timeout=command_timeout())
+                    if "x" in pos:
+                        break
+                time.sleep(min(0.25, remaining()))
+                state = self.data("state", timeout=command_timeout())
+        else:
+            # Release builds have no title/loading indicators.
+            pos = {}
+            while "x" not in pos:
+                for _ in range(3):
+                    self.data("press a 8", timeout=command_timeout())
+                    time.sleep(min(self.config.press_interval, remaining()))
+                for _ in range(20):
+                    time.sleep(min(self.config.poll_interval, remaining()))
+                    pos = self.pos(timeout=command_timeout())
+                    if "x" in pos:
+                        break
 
-    def launch(self, timeout=300, connect_timeout=180):
+        self.time_to_world = time.monotonic() - start
+        if self._from_save and "event" in state:
+            # Demo025_0 can start up to 48 frames after the first hold.
+            self.load_wait = wait_ready(self, initial_quiet=120)
+            pos = self.data("pos")
+            self.free_run()
+        return pos
+
+    def launch(self, timeout=300, connect_timeout=180, *, on_start=None):
         try:
             self.start()
+            if on_start is not None:
+                on_start(self)
             self.connect(connect_timeout)
             self.enter_world(timeout)
             return self
@@ -582,6 +654,7 @@ class Game:
         Patch 0004 adds movie and event. An empty event means idle, "?" means
         an event is running but the name is unavailable. Patch 0005 adds
         save_requests (control requests dispatched) and save_writes (all save-file writes).
+        Patch 0006 adds title, loading, and life/max_life in quarter hearts when known.
         """
         return self.data("state")
 
@@ -671,9 +744,9 @@ class Game:
             self.proc.stdout.close()
         self._reader = None
 
-    def stop(self):
+    def stop(self, *, force=False):
         try:
-            if self._reader is not None:
+            if not force and self._reader is not None:
                 with suppress(OSError, ValueError, subprocess.TimeoutExpired):
                     self._send("exit", min(1, self.config.stop_timeout))
                     if self.proc is not None:

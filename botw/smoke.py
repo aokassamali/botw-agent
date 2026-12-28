@@ -1,14 +1,17 @@
-"""Check one game at a time. Run with python -m botw.smoke [--check step|surroundings|saves] [--fake]."""
+"""Check a single game or run a supervised group with --copies N."""
 
 import argparse
 import json
 import math
 import os
+import random
 import shlex
+import signal
 import tempfile
 import time
 from collections import Counter
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import replace
 from functools import partial
 from itertools import pairwise
 from pathlib import Path
@@ -16,6 +19,7 @@ from pathlib import Path
 from .fake_game import fake_config
 from .game import Compositor, Game, GameConfig, GameError, GameGone, GameTimeout, group_alive
 from .saves import SavePool, new_game, play_opening, save_now
+from .vec_env import Action, Start, VecEnv
 from .walk import ARRIVAL, walk_to
 
 
@@ -577,6 +581,150 @@ def _check_saves(config, args, result):
                 report(f"Kept pool entry {keep}")
 
 
+def _random_action(rng):
+    def stick():
+        angle = rng.uniform(-math.pi, math.pi)
+        radius = math.sqrt(rng.random())
+        return radius * math.cos(angle), radius * math.sin(angle)
+
+    buttons = rng.sample(("a", "b", "x", "y", "zl", "zr", "l", "r"), rng.randrange(3))
+    return Action(stick(), stick(), frozenset(buttons))
+
+
+def _report_copies(stats, injections, elapsed):
+    report(f"{elapsed:.1f} s  total {stats['fps']:.1f} game frames/s  episodes {stats['episodes']}  "
+           f"restarts {stats['restarts']}  failed launches {stats['launch_failures']}")
+    resets = []
+    for kind in ("reload", "continue", "restart"):
+        times = [r["seconds"] for r in stats["reset_times"] if r["kind"] == kind]
+        average = sum(times) / len(times) if times else 0
+        resets.append(f"{kind} {len(times)} (avg {average:.2f}s)")
+    report("  Resets  " + "  ".join(resets))
+    if stats["seconds"]:
+        report(f"  Wall time averaged across copies  stepping {stats['stepping_seconds'] / stats['seconds']:.1%}  "
+               f"resetting {stats['reset_seconds'] / stats['seconds']:.1%}")
+    for copy in stats["copies"]:
+        times = ", ".join(f"{r['cause']} {r['seconds']:.2f}s" for r in copy["restart_times"])
+        report(f"  Copy {copy['index']}  {copy['fps']:.1f} game frames/s  episodes {copy['episodes']}  "
+               f"restarts {copy['restarts']}  times {times or 'none'}")
+    for cause, check in injections.items():
+        if cause == "life":
+            status = f"death followed {check['death']}"
+        else:
+            status = f"detected {check['detected']}, recovered {check['recovered']}"
+        report(f"  Copy {check['index']}  {cause}  {status}" if "pid" in check else f"  {cause} pending")
+
+
+def _run_copies(env, args, result):
+    env.reset()
+    initial = env.stats()["copies"]
+    report("Time to world  " + "  ".join(f"copy {c['index']} {c['time_to_world']:.2f}s" for c in initial))
+    duration = args.minutes * 60
+    interval = min(60, duration / 5) if args.fake else 60
+    injections = result["injections"] = {}
+    if not args.no_inject:
+        for i, cause in enumerate(("crash", "hang", "life")[:args.copies]):
+            injections[cause] = dict(index=i, detected=False, recovered=False, death=False)
+
+    def inject(elapsed):
+        for cause, check in injections.items():
+            i = check["index"]
+            if "pid" in check or elapsed < (i + 1) * interval:
+                continue
+            game = env.games[i]
+            if game is None:
+                continue  # A normal episode reset is still running.
+            check.update(pid=game.pid, episode=env.stats()["copies"][i]["episode"], at=elapsed)
+            if cause == "life":
+                game.data("life 1")
+            else:
+                os.killpg(game.pid, signal.SIGKILL if cause == "crash" else signal.SIGSTOP)
+            report(f"Injected {cause} on copy {i} at {elapsed:.1f} s")
+
+    def track(results):
+        for cause, check in injections.items():
+            if "pid" not in check:
+                continue
+            r = results[check["index"]]
+            if r.info["episode"] == check["episode"]:
+                if cause == "life":
+                    check["death"] |= r.reason == "death"
+                elif r.reason == "lost" and r.info["cause"] == cause:
+                    check["detected"] = True
+            elif check["detected"] and r.ready:
+                check["recovered"] = True
+
+    rngs = [random.Random(args.seed + i) for i in range(args.copies)]
+    actions = [Action()] * args.copies
+    left = [0] * args.copies
+    start = time.monotonic()
+    next_report = 60
+    while (elapsed := time.monotonic() - start) < duration:
+        if elapsed >= next_report:
+            _report_copies(env.stats(), injections, elapsed)
+            next_report += 60
+        inject(elapsed)
+        for i, rng in enumerate(rngs):
+            if not left[i]:
+                actions[i] = _random_action(rng)
+                left[i] = rng.randint(1, 10)
+        results = env.step(actions)
+        track(results)
+        for i, r in enumerate(results):
+            if r.done:
+                left[i] = 0
+            elif r.ready:
+                left[i] -= 1
+        if not any(r.ready for r in results):
+            time.sleep(0.01)
+
+    # An injection may have come due during a reset. Give it a ready game before the final check.
+    env.wait_ready()
+    inject(time.monotonic() - start)
+    # Finish pending resets and require an actual step from each replacement.
+    for _ in range(2):
+        results = env.step([Action()] * args.copies, wait=True)
+        track(results)
+        if all(r.ready for r in results):
+            env.wait_ready()  # Even this probe can end a short episode.
+            break
+    else:
+        result["errors"].append("Not every copy was stepping at the end")
+    for cause, check in injections.items():
+        if cause != "life" and not check["recovered"]:
+            result["errors"].append(f"Missing recovery from injected {cause} on copy {check['index']}")
+    result["copies"] = env.stats()
+    _report_copies(result["copies"], injections, time.monotonic() - start)
+
+
+def _check_copies(config, args, result):
+    base = any(v is not None for v in (args.warp, args.time, args.weather, args.save))
+    entry = None if base else (args.start or "plateau-start")
+    result.update(seed=args.seed, start=entry, episode_frames=args.episode_frames)
+    env = VecEnv(config, copies=args.copies, start=Start(pool_entry=entry), episode_frames=args.episode_frames,
+                 cpus_per_copy=args.cpus_per_copy, step_timeout=0.25 if args.fake else 10,
+                 launch_timeout=3 if args.fake else 300)
+    try:
+        with ExitStack() as stack:
+            if args.fake and entry == "plateau-start" and entry not in env.pool.names():
+                # Give a standalone fake check its own temporary practice save.
+                env.pool = SavePool(stack.enter_context(tempfile.TemporaryDirectory()))
+                seed = Game(replace(config, base_save_dir=None, warp="plateau"))
+                seed.launch(timeout=3, connect_timeout=3)
+                try:
+                    save_now(seed)
+                    env.pool.add(seed, entry)
+                finally:
+                    seed.stop()
+            stack.enter_context(env)
+            _run_copies(env, args, result)
+    finally:
+        env.close()
+        result["leftover_processes"] = bool(env.leftover_processes)
+        if env.leftover_processes:
+            result["errors"].append(f"Leftover process groups {env.leftover_processes}")
+
+
 def run_checks(config, args):
     build = getattr(args, "build", "release")
     result = dict(build=build, step=config.step, warp=config.warp, time=config.time,
@@ -591,6 +739,15 @@ def run_checks(config, args):
     report(f"Build: {build}  Command: {shlex.join(config.app_command)}")
     if not args.fake and not Path(config.app_command[0]).is_file():
         result["errors"].append(f"Launcher not found: {config.app_command[0]}")
+        return result
+
+    if check == "copies":
+        try:
+            _check_copies(config, args, result)
+        except KeyboardInterrupt:
+            result["errors"].append("interrupted")
+        except Exception as exc:
+            result["errors"].append(f"{type(exc).__name__}: {exc}")
         return result
 
     display = Compositor(config)
@@ -676,7 +833,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", choices=("smoke", "step", "surroundings", "saves"), default="smoke")
     parser.add_argument("--build", choices=("release", "ours"), default="release")
-    parser.add_argument("--minutes", type=float, default=2)
+    parser.add_argument("--minutes", type=float, help="Duration in minutes (default 5 with --copies, else 2)")
+    parser.add_argument("--copies", type=int, help="Run a supervised group of N games")
+    parser.add_argument("--episode-frames", type=int, help="Game frames per episode in --copies (default 1200)")
+    parser.add_argument("--cpus-per-copy", type=int, help="Assign this many CPUs per game in --copies")
+    parser.add_argument("--start", help="Pool entry for --copies (default plateau-start)")
+    parser.add_argument("--seed", type=int, default=0, help="Random action seed for --copies")
+    parser.add_argument("--no-inject", action="store_true", help="Skip failure injection in --copies")
     parser.add_argument("--warmup", type=float, metavar="SECONDS",
                         help="Wait after world load before sampling (default 10, 0 with --fake)")
     parser.add_argument("--root", type=Path, default=os.getenv("BOTW_GAME_ROOT"))
@@ -701,6 +864,20 @@ def main(argv=None):
                         help="Maximum spread in distance between step cuts (default 0.03 units)")
     parser.add_argument("--fake", action="store_true")
     args = parser.parse_args(argv)
+    if args.minutes is None:
+        args.minutes = 5 if args.copies is not None else 2
+    if args.copies is not None:
+        if args.copies < 1 or args.check != "smoke":
+            parser.error("--copies requires a positive number and cannot be combined with --check")
+        if args.episode_frames is None:
+            args.episode_frames = 1200
+        if args.episode_frames < 1:
+            parser.error("--episode-frames must be positive")
+        if args.start is not None and any(v is not None for v in (args.warp, args.time, args.weather, args.save)):
+            parser.error("Choose --start or a base-save scene")
+        args.check = "copies"
+    elif args.start is not None or args.no_inject or args.cpus_per_copy is not None or args.episode_frames is not None:
+        parser.error("--start, --no-inject, --episode-frames and --cpus-per-copy require --copies")
     if args.keep_pool_entry is not None and args.check != "saves":
         parser.error("--keep-pool-entry requires --check saves")
     if args.check == "saves":
@@ -748,7 +925,9 @@ def main(argv=None):
     walk_value = "n/a" if result["walk_distance"] is None else f"{result['walk_distance']} units"
     world = "n/a" if result["time_to_world"] is None else f"{result['time_to_world']} s"
     leftover = "yes" if result["leftover_processes"] else "no"
-    if args.check == "step":
+    if args.check == "copies":
+        report(f"Summary: {args.copies} copies, leftover processes {leftover}")
+    elif args.check == "step":
         report(f"Summary: launches {len(result['step']['launches'])}, leftover processes {leftover}")
     elif args.check == "saves":
         metrics = result.get("saves", {})

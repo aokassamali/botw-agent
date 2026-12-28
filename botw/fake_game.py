@@ -101,34 +101,69 @@ class _Story:
         self.game = game
         self.broken = broken
         self.misses = set(miss_once.split(","))
-        self.phase = "stand"
+        self.phase = "opening"
         self.facing = (0, 1)
         self.previous = set()
         self.menu = ""
         self.cooldown = self.writing = self.sequence = 0
-        self.event = "Demo102_0"
+        self.loading = 0
+        self.load_record = None
+        self.event = ""
         self.load_event_at = None
-        self.wait, self.taps = 42, 0
+        self.wait, self.taps = 60, 0
         self.gap = 0
         self.climbing = 0
         self.profile = game.save_dir / "save_0"
+        self.practice_start = None
+        record = self._newest()
         if game.warp:
             self.phase, self.event = "practice", ""
-            return
-        game.x, game.y, game.z = -1130.14, 237.38, 1914.19
+            # A synthetic warped scene can start without any files on disk.
+            self.sequence = record["fake_sequence"] if record else 0
+            self.practice_start = dict(fake_sequence=self.sequence, position=[game.x, game.y, game.z],
+                                       hour=game.hour, phase=self.phase)
+        elif record:
+            self._restore(record)
+        else:
+            game.x, game.y, game.z = -1130.14, 237.38, 1914.19
+
+    def _newest(self):
+        newest = self.practice_start
         for slot in self.profile.glob("[0-5]/game_data.sav"):
             try:
                 record = json.loads(slot.read_text(encoding="utf-8"))
             except (UnicodeError, ValueError):
                 continue
-            if not isinstance(record, dict) or record.get("fake_sequence", 0) <= self.sequence:
+            if not isinstance(record, dict) or record.get("fake_sequence", 0) <= 0:
                 continue
-            self.sequence = record["fake_sequence"]
-            game.x, game.y, game.z = record["position"]
-            game.hour, self.phase = record["hour"], record["phase"]
-            self.event, self.wait = "Demo025_0", 199
-        if self.sequence and self.broken == "restore":
-            game.x += 2
+            if not newest or record["fake_sequence"] > newest["fake_sequence"]:
+                newest = record
+        return newest
+
+    def _restore(self, record):
+        g = self.game
+        self.sequence = record["fake_sequence"]
+        g.x, g.y, g.z = record["position"]
+        g.hour, self.phase = record["hour"], record["phase"]
+        g.yaw = g.pitch = 0
+        g.life = g.max_life
+        g.autosave = True  # Loading restores the option, even if switched off in memory.
+        g.play_frames = 0
+        g._restoring = True
+        self.event, self.wait, self.taps = "Demo025_0", 199, 0
+        self.cooldown = self.climbing = self.gap = 0
+        if self.broken == "restore":
+            g.x += 2
+
+    def _load(self, death=False):
+        if self.fail("continue" if death else "reload"):
+            return
+        self.load_record = self._newest()
+        if not self.load_record:
+            return
+        self.menu = ""
+        self.event = "" if death else "Demo025_2"
+        self.loading = 900 if death else 1200
 
     def fail(self, stage):
         if stage in self.misses:
@@ -156,6 +191,8 @@ class _Story:
         (self.profile / "tracker").mkdir(exist_ok=True)
 
     def actors(self):
+        if self.phase == "opening":
+            return
         yield "Obj_DRStoneStand", self.STAND
         if self.broken != "first_door":
             yield "Obj_StartPointShutter", (-1118.54, 237.44, 1900.10)
@@ -178,6 +215,10 @@ class _Story:
         if self.wait:
             self.wait -= 1
             return
+        if self.event == "Demo006_0":
+            if "a" in pressed:
+                self._load(death=True)
+            return
         if self.taps:
             if "a" not in pressed or self.broken == "dialogue":
                 return
@@ -186,9 +227,11 @@ class _Story:
             return
         event, self.event = self.event, ""
         if event == "Demo102_0":
+            self.phase = "stand"
             if self.broken == "start":
                 g.x += 10
-            self._write()
+            if g.autosave:
+                self._write()
         elif event == "Obj_DRStone_A_01":
             self.phase = "terminal"
             g.yaw = 35
@@ -201,16 +244,30 @@ class _Story:
         elif event in ("SDemo_D-6", "Demo318_0"):
             self.phase = "outside"
             g.x, g.y, g.z = -1024.44, 252.64, 1799.84
-            self._write()
+            if g.autosave:
+                self._write()
 
-    def _menu(self, pressed):
+    def _menu(self, pressed, frame):
         if self.cooldown:
             self.cooldown -= 1
             return
+        _, y, end = self.game.sticks.get("l", (0, 0, 0))
         if "plus" in pressed and not self.menu and not self.fail("menu"):
             self.menu = "inventory"
         elif "r" in pressed and self.menu == "inventory":
             self.menu = "system"
+        elif self.menu == "system" and frame <= end and y < -0.5:
+            self.menu = "load"
+        elif "a" in pressed and self.menu == "load":
+            self.menu = "slots"
+        elif "a" in pressed and self.menu == "slots":
+            self.menu = "load_cancel"
+        elif "up" in pressed and self.menu == "load_cancel":
+            self.menu = "load_confirm"
+        elif "a" in pressed and self.menu == "load_confirm":
+            self._load()
+        elif "a" in pressed and self.menu == "load_cancel":
+            self.menu = "slots"
         elif "a" in pressed and self.menu == "system":
             self.menu = "cancel"
         elif "up" in pressed and self.menu == "cancel":
@@ -239,11 +296,25 @@ class _Story:
         active = {key for key, end in g.buttons.items() if frame <= end}
         pressed = active - self.previous
         self.previous = active
+        if self.loading:
+            self.loading -= 1
+            if not self.loading:
+                self._restore(self.load_record)
+                self.load_record = None
+                self.wait = 299
+            return
         if frame == self.load_event_at:
             self.event, self.load_event_at = "Demo025_0", None
             return
         if self.event:
             self._dialogue(pressed)
+            return
+        if self.phase == "opening":
+            # The position is visible before the intro starts. Count from the first hold.
+            if g.held:
+                self.wait -= 1
+                if not self.wait:
+                    self.event, self.wait = "Demo102_0", 42
             return
         if self.gap:
             self.gap -= 1
@@ -253,7 +324,7 @@ class _Story:
         if g.pending_saves and not self.menu:
             g.save_requests += g.pending_saves
             g.pending_saves = 0
-            if not g.ignore_save_request and not self.fail("save"):
+            if g.autosave and not g.ignore_save_request and not self.fail("save"):
                 self.writing = 24
         if self.writing:
             self.writing -= 1
@@ -263,7 +334,7 @@ class _Story:
             if not self.writing and manual:
                 self.menu = "saved"
         if self.menu or "plus" in pressed or self.cooldown:
-            self._menu(pressed)
+            self._menu(pressed, frame)
             return
         if self.phase == "practice":
             return  # The practice scene has its own movement and ground.
@@ -304,6 +375,10 @@ class FakeGame:
     BOTW_FAKE_SKIP_PRESENT_EVERY=k drops the present on game frames k, 2k, ...
     without changing simulation speed or the duration of scripted input.
     BOTW_FAKE_LOAD_EVENT_DELAY=k starts Demo025_0 k game frames after the first hold.
+    BOTW_FAKE_HANG_AFTER_FRAMES and BOTW_FAKE_DIE_AFTER_FRAMES count stepped play
+    after loading. BOTW_FAKE_FAIL_RESTART_ONCE exits on the first attempt at episode 1.
+    BOTW_FAKE_AUTOSAVE_AFTER_FRAMES writes a slot during play when the switch is on.
+    Use BOTW_FAKE_MISS_ONCE=reload or BOTW_FAKE_BREAK_STAGE=reload to drop loads.
     """
 
     def __init__(
@@ -313,6 +388,8 @@ class FakeGame:
         no_step=False, step_speed_scale=1.0, late_settle=False, skip_present_every=0,
         no_enemy=False, ground_offset=0.0, corridor=False, broken="", miss_once="",
         no_save_command=False, no_save_sites=False, ignore_save_request=False, load_event_delay=0,
+        legacy_state=False, hang_after_frames=0, die_after_frames=0, death_event_only=False,
+        autosave_after_frames=0, no_autosave_command=False,
     ):
         self.port = port
         self.step = step
@@ -325,6 +402,16 @@ class FakeGame:
         self.shot_delay = shot_delay
         self.never_world = never_world
         self.hang_after = hang_after
+        self.legacy_state = legacy_state
+        self.hang_after_frames = hang_after_frames
+        self.die_after_frames = die_after_frames
+        self.death_event_only = death_event_only
+        self.autosave = True
+        self.autosave_after_frames = autosave_after_frames
+        self.no_autosave_command = no_autosave_command
+        self.play_frames = 0
+        self.life = self.max_life = 12
+        self.next_life = None
         self.ignore_exit = ignore_exit
         self.exit_after = exit_after
         self.no_shot = no_shot
@@ -351,6 +438,7 @@ class FakeGame:
         self.buttons = {}
         self.sticks = {}
         self.settings = {"vsync": "on", "fps": "60"}
+        self._restoring = False
         self.story = _Story(self, broken, miss_once) if self.save_dir else None
         self.load_event_delay = 0
         if self.story and self.story.event == "Demo025_0" and load_event_delay > 0:
@@ -358,7 +446,7 @@ class FakeGame:
             self.load_event_delay = load_event_delay
         self._start = time.monotonic()
         self._world_at = math.inf
-        if self.story and self.story.event == "Demo102_0" and not self.never_world:
+        if self.story and self.story.phase == "opening" and not self.never_world:
             self._world_at = self._start + self.load_time
         self._shots = []
         self._done = threading.Event()
@@ -367,6 +455,9 @@ class FakeGame:
     @classmethod
     def from_env(cls):
         env = os.environ
+        if (env.get("BOTW_FAKE_FAIL_RESTART_ONCE") == "1" and env.get("BOTW_EPISODE") == "1"
+                and env.get("BOTW_LAUNCH_ATTEMPT") == "0"):
+            raise SystemExit(1)
         hang_after = env.get("BOTW_FAKE_HANG_AFTER")
         exit_after = env.get("BOTW_FAKE_EXIT_AFTER")
         return cls(
@@ -381,6 +472,13 @@ class FakeGame:
             load_event_delay=int(env.get("BOTW_FAKE_LOAD_EVENT_DELAY", 0)),
             never_world=env.get("BOTW_FAKE_NEVER_WORLD") == "1",
             hang_after=int(hang_after) if hang_after else None,
+            legacy_state=env.get("BOTW_FAKE_LEGACY_STATE") == "1",
+            hang_after_frames=int(env.get("BOTW_FAKE_HANG_AFTER_FRAMES", 0)),
+            die_after_frames=int(env.get("BOTW_FAKE_DIE_AFTER_FRAMES", 0)),
+            death_event_only=env.get("BOTW_FAKE_DEATH_EVENT_ONLY") == "1",
+            autosave_after_frames=int(env.get("BOTW_FAKE_AUTOSAVE_AFTER_FRAMES",
+                                              120 if "BOTW_COPY_INDEX" in env else 0)),
+            no_autosave_command=env.get("BOTW_FAKE_NO_AUTOSAVE_COMMAND") == "1",
             ignore_exit=env.get("BOTW_FAKE_IGNORE_EXIT") == "1",
             exit_after=float(exit_after) if exit_after else None,
             no_shot=env.get("BOTW_FAKE_NO_SHOT") == "1",
@@ -401,7 +499,8 @@ class FakeGame:
 
     @property
     def hung(self):
-        return self.hang_after is not None and self.commands >= self.hang_after
+        return ((self.hang_after is not None and self.commands >= self.hang_after)
+                or (self.hang_after_frames > 0 and self.play_frames >= self.hang_after_frames))
 
     @property
     def in_story(self):
@@ -422,12 +521,18 @@ class FakeGame:
             path.write_bytes(_png())
 
     def _advance(self, count, now):
+        playing = False
+        if count and now >= self._world_at:
+            if self.next_life is not None:
+                self.life, self.next_life = self.next_life, None
+            playing = self.held and not self._restoring and not (
+                self.story and (self.story.menu or self.story.event or self.story.loading or "plus" in self.buttons))
         previous = self.game_frame
         self.game_frame += count
         k = self.skip_present_every
         skipped = self.game_frame // k - previous // k if k > 0 else 0
         self.frame += count - skipped
-        scripted = self.story and (self.in_story or self.story.event or self.story.load_event_at
+        scripted = self.story and (self.in_story or self.story.event or self.story.load_event_at or self.story.loading
                                    or self.story.menu or self.story.cooldown
                                    or self.story.writing or self.pending_saves or "plus" in self.buttons)
         if scripted and now >= self._world_at:
@@ -452,6 +557,16 @@ class FakeGame:
             self.x = min(self._stick_origin[0] + dx * sideways, WALL_X - 0.01)
             self.z = self._stick_origin[1] + dz * distance
             self.y = _height(self.x, self.z)
+        if playing:
+            previous_play = self.play_frames
+            self.play_frames += count
+            if self.story and self.autosave and previous_play < self.autosave_after_frames <= self.play_frames:
+                self.story._write()
+            if previous_play < self.die_after_frames <= self.play_frames:
+                if not self.death_event_only:
+                    self.life = 0
+                if self.story and self.story.broken != "death_event":
+                    self.story.event, self.story.wait = "Demo006_0", 1950
         self.sticks = {k: s for k, s in self.sticks.items() if s[2] > self.game_frame}
         self.buttons = {k: end for k, end in self.buttons.items() if end > self.game_frame}
 
@@ -465,6 +580,7 @@ class FakeGame:
             return dict(frame=self.frame, game_frame=self.game_frame, held=self.held)
         if args == ("off",):
             self._late_until = 0.0
+            self._restoring = False
             if self.held:
                 # Resume at this frame without catching up on time spent held.
                 self._base_game_frame = self.game_frame
@@ -555,12 +671,27 @@ class FakeGame:
         return dict(centre, n=n, spacing=spacing, up=up, down=down, heights=heights, micros=micros)
 
     def _command(self, name, *args):
+        if self.held and name in ("stick", "hold", "press") and self.story and not (self.story.event or self.story.loading):
+            # An in-place load stays held. Start fault injection again with the next action.
+            self._restoring = False
         if name == "ping":
             return {"pong": True}
         if name == "version":
             return {"version": "fake", "os": "Linux", "arch": "x86-64"}
         if name == "step":
             return self._step(args)
+        if name == "life":
+            value, = args
+            self.next_life = _integer(value, 120)
+            return dict(life=self.next_life)
+        if name == "autosave" and not self.no_autosave_command:
+            if args not in ((), ("on",), ("off",)):
+                raise ValueError("Usage: autosave [on|off]")
+            if time.monotonic() < self._world_at or (self.story and self.story.loading):
+                return dict(found=False)
+            if args:
+                self.autosave = args[0] == "on"
+            return dict(found=True, enabled=self.autosave)
         if name == "save" and not self.no_save_command:
             if args:
                 raise ValueError("Usage: save")
@@ -577,16 +708,22 @@ class FakeGame:
             k = self.skip_present_every
             fps = self.fps * (1 - 1 / k) if k > 0 else self.fps
             event = self.story.event if self.story and now >= self._world_at else ""
-            return dict(frame=self.frame, game_frame=self.game_frame, uptime_s=now - self._start, fps=fps,
-                        hour=self.hour, hour_held=False,
-                        game_menu=now < self._world_at or bool(self.story and self.story.menu),
-                        save_requests=self.save_requests, save_writes=self.save_writes,
-                        event=event, movie=event == "Demo102_0", overlay_menu=False)
+            state = dict(frame=self.frame, game_frame=self.game_frame, uptime_s=now - self._start, fps=fps,
+                         hour=self.hour, hour_held=False,
+                         game_menu=now < self._world_at or bool(self.story and self.story.menu),
+                         save_requests=self.save_requests, save_writes=self.save_writes,
+                         event=event, movie=event == "Demo102_0", overlay_menu=False)
+            if not self.legacy_state:
+                state.update(title=self._world_at == math.inf,
+                             loading=now < self._world_at < math.inf or bool(self.story and self.story.loading))
+                if now >= self._world_at:
+                    state.update(life=self.life, max_life=self.max_life)
+            return state
         if name == "time":
             return dict(hour=self.hour, hour_held=False)
         if name == "pos":
             now = time.monotonic()
-            if now < self._world_at:
+            if now < self._world_at or (self.story and self.story.loading):
                 return {}
             x, y, z = self._late_position if now < self._late_until else (self.x, self.y, self.z)
             place = (f"swr:1 x={x:.2f} y={y:.2f} z={z:.2f} "
@@ -688,6 +825,8 @@ class FakeGame:
                     reply = {"ok": True, "data": self._command(*line.decode().split())}
                 except (ValueError, IndexError, KeyError, TypeError) as exc:
                     reply = {"ok": False, "error": str(exc)}
+                if self.hung:
+                    break  # A frame-triggered hang leaves the current step unanswered.
                 self.commands += 1
                 send((json.dumps(reply) + "\n").encode())
 

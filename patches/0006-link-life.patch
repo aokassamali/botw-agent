@@ -1,0 +1,41 @@
+diff --git a/docs/CONTROL.md b/docs/CONTROL.md
+index e6d9824..b2efb20 100644
+--- a/docs/CONTROL.md
++++ b/docs/CONTROL.md
+@@ -67,7 +67,7 @@ A normal start offers only the player safe commands below, with no socket. Text
+ | `pos` | Link's position (x, y, z) and stamina, and `place`, a line like `swr:1 x=-1234.56 y=250.00 z=789.01 yaw=90.0 pitch=-10.0 hour=18.50`, to say where a bug is. Yaw and pitch work in any AA mode, the hour when known. An error before a save is loaded |
+ | `camera` | where the world camera is (`x y z`) and which way it looks (`dx dy dz`, unit vector; `yaw` and `pitch` in degrees: yaw 0 looks along +z and 90 along +x, pitch positive looks up). Read only, works in any AA mode: it uses the renderer's TAA view matrix when there is one, otherwise the game's stored camera. The stored camera reports its stored eye position, which can differ from the drawn one by about two metres; the direction is the same. An error before a world is loaded |
+ | `get [key]` | the current settings, or one; keys are `Settings` field names, plus `window_size`, `fps` (`fps_limit`), `left_stick_deadzone` and `right_stick_deadzone`. Enum values use lowercase names; values are the configured ones (environment overrides and hardware fallbacks still apply). Read only |
+-| `state` | game frame (`game_frame`), present count (`frame`), uptime, presents per second over the last second and the hour of the day (left out before a world exists). Also reports `game_menu` (pause menu, map or inventory), `movie` (video playing) and `event` (active event name, e.g. `Demo102_0`, `?` if unreadable, empty string if none). Works in free play and at a hold |
++| `state` | game frame (`game_frame`), present count (`frame`), uptime, presents per second over the last second and the hour of the day (left out before a world exists). Link's `life` and `max_life` in quarter hearts appear after the first reading each boot. Also reports `title` (title screen or its menus), `loading` (loading screen), `game_menu` (pause menu, map or inventory), `movie` (video playing) and `event` (active event name, e.g. `Demo102_0`, `?` if unreadable, empty string if none). Works in free play and at a hold |
+ | `exit` | end the game: the console closes the window the normal way, the socket exits at once |
+ 
+ ## Developer commands
+diff --git a/runtime/control_game.c b/runtime/control_game.c
+index a6a3dbd..b6e5de9 100644
+--- a/runtime/control_game.c
++++ b/runtime/control_game.c
+@@ -23,6 +23,7 @@
+ uint64_t renderer_present_count(void);  // presented frames (the backend)
+ bool control_camera_view(float view[12]);  // the world camera's view matrix (the backend; false: none)
+ bool control_shot_now(const char *path);  // the image of the frame being presented -> PNG (the backend; false: can't)
++bool link_health_read(int *cur_q, int *max_q);  // runtime/rupees.c, last game-thread reading
+ void test_warp_set_hour(float hour);  // runtime/services/test_warp.c
+ void test_warp_hold_hour(float hour);
+ float test_warp_hour(bool *held);
+@@ -68,7 +69,14 @@ static void cmd_state(int argc, char **argv, ControlReply *r) {
+     control_field_bool(r, "movie", framepace_movie_playing());
+     control_field_int(r, "save_requests", (int64_t)control_save_requests());
+     control_field_int(r, "save_writes", (int64_t)control_save_writes());
+-    extern bool framepace_menu_ui(void), menu_is_open(void);
++    int life, max_life;
++    if (link_health_read(&life, &max_life)) {
++        control_field_int(r, "life", life);
++        control_field_int(r, "max_life", max_life);
++    }
++    control_field_bool(r, "title", framepace_title_ui());
++    control_field_bool(r, "loading", framepace_loading_ui());
++    extern bool menu_is_open(void);
+     control_field_bool(r, "game_menu", framepace_menu_ui());  // (the pause menu, the map, the inventory: a game menu is up)
+     control_field_bool(r, "overlay_menu", menu_is_open());     // (Savage Wind's F1 menu)
+ }
