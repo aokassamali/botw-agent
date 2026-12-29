@@ -5,6 +5,7 @@ direction into the wall), boxes [[xmin,ymin,zmin,xmax,ymax,zmax], ...] and
 optional actors [[name,x,y,z], ...]. Actor ids start at 1 in this order.
 trunk_length and trunk_width control cut and pre-placed logs. trunk_direction is
 for logs already on the ground. settle_frames lets a freshly cut log slide into place.
+stump_size is length along the log, width across it and height above the bank.
 ledge_floor is a measured height raster with x0,z0,spacing,heights (rows by z).
 jump_misses counts ground jumps onto the rock that fail to find a grip.
 ignored_jumps counts ground presses against the rock that never leave the ground.
@@ -43,6 +44,24 @@ def _entry(start, end, box):
             if far < near:
                 return None
     return near if near >= 0 else None
+
+
+class _Stump:
+    """The cut face in the same along/across frame as the associated log."""
+
+    def __init__(self, position, direction, size):
+        self.x, self.y, self.z = position
+        self.dx, self.dz = direction
+        length, width, self.height = size
+        self.half = width / 2
+        self.bounds = (-length/2, 0, -self.half, length/2, self.height, self.half)
+
+    def local(self, p):
+        x, y, z = p[0] - self.x, p[1] - self.y, p[2] - self.z
+        return x*self.dx + z*self.dz, y, z*self.dx - x*self.dz
+
+    def hit(self, start, end):
+        return _entry(self.local(start), self.local(end), self.bounds)
 
 
 class _Slab:
@@ -110,7 +129,7 @@ def height_hit(start, end, height):
 class Wall:
     def __init__(self, game, *, start, floor, boxes, inward=(-1, 0), stamina=1000, actors=(), lip_offset=0.65,
                  attach_frames=1, jump_misses=0, ignored_jumps=0,
-                 trunk_length=19, trunk_width=1.2, trunk_direction=(1, 0),
+                 trunk_length=19, trunk_width=1.2, trunk_direction=(1, 0), stump_size=(1, 1, 1.05),
                  settle_frames=0, walk_inertia=0,
                  ledge_floor=None, unlisted_trees=False, run_physics=None, guardian_demo=None, ravine_return=None,
                  objects=(), coast=False, shoves=(), mantle_carry=None, lakes=(), guardian_turn=None):
@@ -166,6 +185,10 @@ class Wall:
         self.trunk_width = trunk_width
         self.logs = {i: tuple(v / math.hypot(*trunk_direction) for v in trunk_direction)
                      for i, actor in enumerate(self.actors) if actor_kind(actor[0]) == "trunk"}
+        self.stump_size = stump_size
+        direction = next(iter(self.logs.values()), (1, 0))
+        self.stumps = {i: _Stump(actor[1:4], direction, stump_size)
+                       for i, actor in enumerate(self.actors) if actor_kind(actor[0]) == "stump"}
         self.settle_frames = settle_frames
         self.walk_inertia = walk_inertia
         self.settling = {}
@@ -190,6 +213,7 @@ class Wall:
         self.push_frames = 0
         self.climbing = False
         self.jumping = False
+        self.slip = None
         self.jump_wall = False
         self.swing_start = -100
         self.tree_contact = False
@@ -252,10 +276,10 @@ class Wall:
             hits.extend(_entry(start, end, b) for b in self.objects)
             for i, (name, x, y, z, _) in enumerate(self.actors):
                 kind = actor_kind(name)
-                if kind in ("tree", "stump"):
-                    width, height = (0.4, 16) if kind == "tree" else (0.5, 1.05)
-                    if self.unlisted_trees and kind == "tree":
-                        width, height = 0.25, 9.6
+                if kind == "stump":
+                    hits.append(self.stumps[i].hit(start, end))
+                if kind == "tree":
+                    width, height = (0.25, 9.6) if self.unlisted_trees else (0.4, 16)
                     hits.append(_entry(start, end, (x-width, y, z-width, x+width, y+height, z+width)))
                 if kind == "trunk":
                     fx, fz = self.logs[i]
@@ -382,6 +406,7 @@ class Wall:
         if self.settle_frames:
             self.settling[i] = self.game.game_frame, x, y, z
         self.ids[i] = self.next_id
+        self.stumps[len(self.actors)] = _Stump((x, y, z), (fx, fz), self.stump_size)
         self.actors.append((name + "_Stump", x, y, z, None))
         self.ids.append(self.next_id + 1)
         self.next_id += 2
@@ -415,7 +440,7 @@ class Wall:
         floor = top - 5 * hit if hit is not None else -math.inf
         if self.jumping:
             t = (g.game_frame - g.jump_start) / 10
-            h = self.takeoff + 6 * t * (1 - t)
+            h = self.takeoff + 7.6 * t * (1 - t)
             if t < 0.5 and floor > h:
                 g.y = h
                 return
@@ -425,6 +450,23 @@ class Wall:
             self.jumping = False
         elif floor > g.y + 0.5:
             return
+        for stump in self.stumps.values():
+            along, _, side = stump.local((x, floor, z))
+            if (not self.slip and abs(floor - (stump.y + stump.height)) < 1e-6
+                    and abs(along) <= stump.bounds[3] and stump.half - 0.2 <= abs(side) <= stump.half):
+                # On the rounded edge, slide to the bank on that side.
+                speed = math.copysign((stump.half - abs(side) + 0.6) / 8, side)
+                self.slip = 8, -stump.dz * speed, stump.dx * speed
+            if (not self.slip and floor < g.y - 0.5 and abs(g.y - stump.y - stump.height) < 1e-6
+                    and 0 < along - stump.bounds[3] < 0.6 and abs(side) < stump.half):
+                # Feet can straddle a narrow seam. The rays still see
+                # the bare strip, but a stride reaches the next solid.
+                for i, (fx, fz) in self.logs.items():
+                    _, a, _, b, _ = self.actors[i]
+                    gap = 0.8 - (x-a)*fx - (z-b)*fz
+                    if (0 < gap < 0.6 and along - stump.bounds[3] + gap < 0.6
+                            and abs((z-b)*fx - (x-a)*fz) < self.trunk_width / 2):
+                        floor = g.y
         g.x, g.z = x, z
         if floor < g.y - 2:
             self._fall()
@@ -637,11 +679,15 @@ class Wall:
             if math.hypot(dx, dz) < 0.01:
                 dx = dz = 0
             self.motion = dx, dz
-        if not (dx or dz) and not self.jumping:
+        if not (dx or dz) and not self.jumping and not self.slip:
             self.push = None
             return
         speed = (1 if self.run_physics else 8.46 / (1.5 * g.step)) * g.step_speed_scale
         x, z = g.x + dx * speed, g.z + dz * speed
+        if self.slip:
+            frames, sx, sz = self.slip
+            x, z = g.x + sx, g.z + sz
+            self.slip = (frames - 1, sx, sz) if frames > 1 else None
         for shove in self.shoves:
             lo, hi, frames, sx, sz = shove
             if frames and lo < g.x < hi:

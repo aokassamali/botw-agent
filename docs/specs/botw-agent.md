@@ -1549,6 +1549,14 @@ The warm way to Owa Daim, found and partly built (2026-12-28, later):
   along the line treads on the stump's edge and slips off the same side
   each time; lengthening the run-up, which is all the retries did, cannot
   help. Next: cross the stump at its own middle, or mount from the side.
+- Stump fix, checked live over 24 runs: 22 arrived, no deaths, no enemy
+  met, and no trunk failure at all; the three angled trees among them were
+  all mounted (the path now crosses the stump at its own middle and a retry
+  moves away from the side it slipped to). 954 offline tests. The two
+  failures are in the climb: one run found "no safe attach" at the wall's
+  foot, one had its jump press ignored by the game at the top ledge (Link
+  0.35 from the rock, still on the ground after the press; the cause of
+  that is not known yet).
 - The falls correction still paints the dry slope below two ankle-deep hill
   ponds as shallow water (soft, so it only costs a detour). It will apply
   to deadly water only.
