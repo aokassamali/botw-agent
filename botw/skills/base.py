@@ -48,6 +48,9 @@ class Skill:
     def tick(self, ctx) -> Status:
         raise NotImplementedError
 
+    def after_step(self, ctx, previous):
+        """Observe every held result, including a dialogue, death or the last budgeted stride."""
+
     def finish(self, ctx, status):
         """Collect final readings even when the runner stopped for death or the frame budget."""
         pass
@@ -251,7 +254,9 @@ class Context:
         interacting = bool(self.link.event or self.link.movie or paused or self.no_world_since is not None)
         if interacting:
             self.interaction_frames += n
+        previous = self.link
         self.snapshot = self._read(state)
+        self.skill.after_step(self, previous)
         if self.recorder is not None:
             self.recorder.step(self.snapshot, commands if action is None else action,
                                skill=self.skill.name, args=self.skill.args, frames=n, interacting=interacting,

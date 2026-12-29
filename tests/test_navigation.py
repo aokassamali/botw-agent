@@ -307,14 +307,12 @@ def test_enemy_detour_on_fine_and_coarse_scans(goal, enemy):
         assert abs(route.via[1]) >= 18
 
 
-def test_enemy_disc_shrinks_at_goal_and_allows_escape_from_inside():
+def test_enemy_disc_still_protects_goal_and_allows_escape_from_inside():
     route = route_to(40, arrival=5)
     grid = flat()
-    assert not route._terrain(grid, [(39, 0)])["discs"]
-    assert route.path((0, 0, 0), 0, enemies=[(39, 0)])[-1] == (40, 0, 0)
-    # At distance 11 from the goal, the disc radius is exactly 11 - 5 - 1.
-    discs = route._terrain(grid, [(29, 0)])["discs"]
-    assert (29, 16) in discs and (30, 16) not in discs
+    assert (32, 16) in route._terrain(grid, [(39, 0)])["discs"]
+    path = route.path((0, 0, 0), 0, enemies=[(39, 0)])
+    assert path and all(math.hypot(x - 39, z) >= 8 for x, _, z in path)
     inside = route._terrain(grid, [(5, 0)])["discs"]
     assert (17, 16) in inside and (15, 16) not in inside
 
@@ -336,16 +334,20 @@ def test_enemy_avoidance_can_be_switched_off():
 
 
 @pytest.mark.parametrize("enemy", [20, 25])  # blocked at the first step or partway down the passage
-def test_enemies_in_only_passage_get_a_retry_without_another_scan(enemy):
+def test_enemies_in_only_passage_keep_eight_units_even_on_last_retry(enemy):
     route = route_to(40, arrival=1)
-    grid = flat()
-    for j in range(grid.n):
-        if j != 16:
-            grid.heights[j] = [None] * grid.n
-    route.game.ground.side_effect = [grid, grid]
+
+    def corridor(n, spacing, **kwargs):
+        grid = flat(spacing)
+        for j in range(n):
+            if j != 16:
+                grid.heights[j] = [None] * n
+        return grid
+
+    route.game.ground.side_effect = corridor
     path = route.path((0, 0, 0), 0, enemies=[(enemy, 0)])
-    assert (enemy, 0, 0) in path and path[-1] == (40, 0, 0)
-    assert route.game.ground.call_count == 2
+    assert path and all(x <= enemy - 8 for x, y, z in path)
+    assert route.game.ground.call_count == 3  # fine pair and wide, shared by all retries
 
 
 def test_repeated_walk_failure_changes_the_next_calls_path():

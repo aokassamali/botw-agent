@@ -216,9 +216,10 @@ def test_stalled_climb_lets_go_then_replans_on_foot_after_repeat(tmp_path, split
     retry = next(r for r in scans if r.get("failed_walls"))
     assert 264 <= retry["frame"] + offset < 272 and retry["path"] and not retry["objects"]
     assert result.snapshot.link.mode == "ground"
-    # With all movement disabled the planner finally runs out of exits.
-    assert not scans[-1]["path"] and result.reason == "no route"
-    assert result.info["why"] == "no way found from here"
+    # The stall marks alone no longer close the walk. This budget is
+    # shorter than the separate 600-ground-frame progress guard.
+    assert any({"failed walls", "obstacles"}.intersection(r.get("relaxed", ())) and r["path"] for r in scans)
+    assert result.reason == "budget" and result.frames == 400 - offset
 
 
 def test_climb_watchdog_resets_on_a_unit_gained_and_allows_distant_walls(tmp_path):
@@ -686,7 +687,8 @@ def test_partial_eval_has_no_pass_mark(tmp_path, capsys, group):
 def test_selected_waypoints_have_limits_and_final_state(tmp_path, capsys):
     assert main(["--fake", "--root", str(tmp_path), "--waypoint", "cave exit", "--waypoint", "axe log"]) == 0
     out = capsys.readouterr().out
-    assert "waypoints 2/2" in out and "fights" not in out and out.endswith("SKILLS PARTIAL\n")
+    assert "waypoints 2/2" in out and "waypoints without a fight 2/2" in out and out.endswith("SKILLS PARTIAL\n")
+    assert out.count("fights 0") == 2
     assert "ground" in out and "life 12" in out and "limit" in out
     episodes = json.loads(next((tmp_path / "runs").glob("*/episodes.json")).read_text())
     assert [e["name"] for e in episodes] == ["cave exit", "axe log"]
@@ -798,10 +800,10 @@ def test_second_cold_tick_uses_detour_and_keeps_first_retreat_point(tmp_path):
         link = LinkState((x, 0, 0), frame, life=life)
         route.observe(Snapshot(link, (1, 0, 0)), path)
 
-    tick(0, 0, 10, [])
-    tick(200, 55, 8, [])
+    tick(0, 0, 12, [])
+    tick(200, 55, 10, [])
     assert route.hazards.hurry  # 110 units left, 3 safe ticks cover 150
-    tick(400, 80, 6, [(80, 0, 40)])
+    tick(400, 80, 8, [(80, 0, 40)])
     # The 85-unit straight line fits into 2 ticks. The 134-unit route does not.
     assert not route.hazards.hurry and route.hazards.destination == (0, 0)
     grid = Ground(0, 0, 0, 33, 8, [[0] * 33 for _ in range(33)])
@@ -830,20 +832,20 @@ def test_hazard_skirts_suspected_pond_but_allows_last_route(tmp_path):
 def test_enemy_hit_or_fall_does_not_trigger_cold_response(tmp_path, landing):
     with practice(tmp_path, BOTW_FAKE_NO_ENEMY=str(int(landing))) as game:
         result = run(game, GoTo(24, 0), budget_frames=200, observer=Damage(8, life=4, landing=landing))
-    assert result.success
+    assert result.reason == "no route" and result.info["why"] == "hurt"
+    assert result.info["cold_damage"] == 0
 
 
-def test_icy_water_swims_straight_back_and_keeps_six_unit_margin(tmp_path):
+def test_unexplained_water_damage_swims_straight_back_then_stops_on_land(tmp_path):
     damage = Damage(water=True)
     with practice(tmp_path, "pond", BOTW_FAKE_NO_ENEMY="1") as game, Recorder(tmp_path, {}) as log:
         result = run(game, GoTo(26, 0), budget_frames=500, observer=damage, recorder=log)
-    assert result.success
+    assert result.reason == "no route" and result.info["why"] == "hurt"
+    assert result.snapshot.link.mode == "ground" and result.info["cold_damage"] == 0
     rows = load_run(log.run_dir)["steps"]
     first = next(i for i, row in enumerate(rows) if row["mode"] == "swim")
-    assert rows[first + 1]["position"] == pytest.approx(rows[first - 1]["position"])
-    # Once clear, the route must keep its distance even on a new grid.
-    distances = [math.dist(row["position"], damage.hit) for row in rows[first + 1:]]
-    assert min(distances[next(i for i, d in enumerate(distances) if d >= 6):]) >= 6
+    assert rows[-1]["position"] == pytest.approx(rows[first - 1]["position"])
+    assert all(row["mode"] == "swim" for row in rows[first:-1])
 
 
 def test_temperate_selection(tmp_path, capsys):

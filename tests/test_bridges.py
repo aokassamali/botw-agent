@@ -35,6 +35,25 @@ def cut(game):
     return result.info["trunk"]
 
 
+def test_hurt_on_fallen_trunk_stops_at_first_ground_reading(tmp_path):
+    class Hit(StateObserver):
+        def read(self, game, **options):
+            snapshot = super().read(game, **options)
+            if snapshot.link.position[0] < -8 and snapshot.link.life == 12:
+                game.data("life 8")
+            return snapshot
+
+    with ravine(tmp_path) as game:
+        cut(game)
+        skill = go_to(*GOAL)
+        trace = []
+        skill.trace = trace.append
+        result = run(game, skill, budget_frames=700, observer=Hit())
+        assert result.reason == "no route" and result.info["why"] == "hurt"
+        assert result.info["hits"] == [dict(frame=result.frames, quarters=4)]
+        assert trace[-1]["phase"] == "trunk" and result.snapshot.link.mode == "ground"
+
+
 def test_cut_keeps_the_approach_line_when_the_last_step_overshoots(tmp_path):
     start = (3.33, 0, 0.378)
     with ravine(tmp_path, start, walk_inertia=0.82) as game, Recorder(tmp_path, {"step": 30}) as log:
@@ -443,9 +462,10 @@ def test_ravine_return_reports_life_lost_even_if_demo_outlasts_budget(tmp_path, 
         trace = []
         skill.trace = trace.append
         result = run(game, skill, budget_frames=300)
-        assert not result.success and result.reason == result.info["outcome"] == "fell"
+        assert not result.success and result.reason == "no route" and result.info["why"] == "hurt"
+        assert result.info["outcome"] == "fell"
         assert result.info["events"] == ["Demo048_0"] and result.info["returned_to_rim"]
-        assert result.info["why"] == "fell into the ravine and was put back on the rim, lost 1 heart"
+        assert result.info["fall"] == "fell into the ravine and was put back on the rim, lost 1 heart"
         assert result.info["life_before"] == 12 and result.info["life_after"] == 8
         assert result.info["life_lost"] == 4 and result.snapshot.link.position == (2, 0, 1)
         assert sum(t.get("outcome") == "fell" for t in trace) == 1

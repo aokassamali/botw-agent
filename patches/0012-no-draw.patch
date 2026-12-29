@@ -1,0 +1,301 @@
+diff --git a/docs/CONTROL.md b/docs/CONTROL.md
+index 46ce322..d73ee14 100644
+--- a/docs/CONTROL.md
++++ b/docs/CONTROL.md
+@@ -67,7 +67,7 @@ A normal start offers only the player safe commands below, with no socket. Text
+ | `pos` | Link's position (x, y, z) and stamina, and `place`, a line like `swr:1 x=-1234.56 y=250.00 z=789.01 yaw=90.0 pitch=-10.0 hour=18.50`, to say where a bug is. Yaw and pitch work in any AA mode, the hour when known. An error before a save is loaded |
+ | `camera` | where the world camera is (`x y z`) and which way it looks (`dx dy dz`, unit vector; `yaw` and `pitch` in degrees: yaw 0 looks along +z and 90 along +x, pitch positive looks up). Read only, works in any AA mode: it uses the renderer's TAA view matrix when there is one, otherwise the game's stored camera. The stored camera reports its stored eye position, which can differ from the drawn one by about two metres; the direction is the same. An error before a world is loaded |
+ | `get [key]` | the current settings, or one; keys are `Settings` field names, plus `window_size`, `fps` (`fps_limit`), `left_stick_deadzone` and `right_stick_deadzone`. Enum values use lowercase names; values are the configured ones (environment overrides and hardware fallbacks still apply). Read only |
+-| `state` | game frame (`game_frame`), present count (`frame`), uptime, presents per second over the last second and the hour of the day (left out before a world exists). Link's `life` and `max_life` in quarter hearts appear after the first reading each boot. When readable, `temp` is the air temperature at Link (two decimals) and `zone` is the world manager's zone number. Also reports `title` (title screen or its menus), `loading` (loading screen), `game_menu` (pause menu, map or inventory), `movie` (video playing) and `event` (active event name, e.g. `Demo102_0`, `?` if unreadable, empty string if none). Works in free play and at a hold |
++| `state` | game frame (`game_frame`), present count (`frame`), drawing enabled (`draw`, boolean), uptime, presents per second over the last second and the hour of the day (left out before a world exists). Link's `life` and `max_life` in quarter hearts appear after the first reading each boot. When readable, `temp` is the air temperature at Link (two decimals) and `zone` is the world manager's zone number. Also reports `title` (title screen or its menus), `loading` (loading screen), `game_menu` (pause menu, map or inventory), `movie` (video playing) and `event` (active event name, e.g. `Demo102_0`, `?` if unreadable, empty string if none). Works in free play and at a hold |
+ | `exit` | end the game: the console closes the window the normal way, the socket exits at once |
+ 
+ ## Developer commands
+@@ -91,7 +91,7 @@ Most of them rely on addresses found in game version 1.9.0 and are untested on o
+ | `collectibles` | Cheat. The Korok seeds and shrines found, in all of Hyrule and by region, and the towers activated: the counts Collectible hints on the map uses (data: `state`, `koroks`, `shrines_found`, `shrines_cleared`, `towers`). The first call after a load may say `reading` while the game's files and memory are read (`runtime/collectibles.c`) |
+ | `rupees [<0-9999> \| lock \| unlock]` | Cheat. Without an argument: whether Infinite rupees is on and the last wallet count read. `<n>` sets the wallet once; `lock` turns on Infinite rupees (the wallet kept at 9999, the same as the overlay's Cheats tab) and `unlock` turns it off. The rupee count is found in the game's memory by a background thread, so the first write takes a few seconds (`runtime/rupees.c`). Like `set`, no settings file is written |
+ | `weather [game \| no_rain \| no_storms \| clear \| cloudy \| rain \| heavy_rain \| snow \| heavy_snow \| thunderstorm \| thunder_rain \| sun_shower]` | Cheat. Without an argument: the weather setting and, with a world loaded, the weather now. `no_rain` turns any rain into clouds, `no_storms` turns thunderstorms into clouds or rain, a weather type holds it, and `game` gives the weather back to the game. The same as Weather in the overlay's Cheats tab: applied from the next frame, and a cutscene keeps its own weather (`runtime/weather.c`). Like `set`, no settings file is written |
+-| `shot <file>` | Save a screenshot as PNG, on the machine the game runs on (Vulkan only for now). The file must be a `.png` inside the game's folder: a relative path without `..` |
++| `shot <file>` | Save a screenshot as PNG on the machine the game runs on (Vulkan with drawing on). The file must be a `.png` inside the game's folder, a relative path without `..` |
+ | `goto <x> <y> <z>` \| `goto <swr:1 line>` \| `goto <place>` | Go to a place from `pos` or `report`: move Link, set the hour of the line (the clock keeps running, or stays frozen if it was) and turn the camera to its yaw and pitch like `look`. Same limits as `teleport`. Or go to a named place: `goto shrine 5`, `goto korok H23`, `goto stable wetland`, `goto tower 7`, `goto hateno`, `goto nearest korok` (see "Named places" below). Link arrives 2 to 3 units above the ground and drops the rest |
+ | `tp ...` | Same as `goto`, with the same arguments |
+ | `places [<kind>] [words]` | List the places `goto` knows: without arguments the kinds and how many there are, with a kind (`shrine`, `tower`, `stable`, `village`, `landmark`, `korok`) their numbers and names, and words narrow the list (`places shrine akkala`). Shows 40 at most |
+@@ -244,6 +244,19 @@ Exit code 0 on success, 1 when the game answered with an error, 2 for connection
+ replies. A reply needs its final newline, even if the game closes the connection. With no command, the client
+ prints usage and suggests `help`.
+ 
++## Running without drawing
++
++On Vulkan, set `SAVAGEWIND_NO_DRAW=1` before starting the process to skip draws, render-target clears and
++window presentation. Leave it unset or set it to `0` to draw normally. Restart to change modes. Use
++`SAVAGEWIND_NO_LAUNCHER=1` and `SAVAGEWIND_HIDDEN=1` for an unattended run. The runtime still needs a
++Vulkan device and a display server for the window and surface.
++
++`state` reports `"draw":false` in this mode. The game still builds command lists. The queue processes
++compute, transfers, synchronization and guest writes, and handles input and control at each game present.
++`frame` counts those presents even when no image is shown. Use `game_frame` and `step` for game updates.
++`camera` reads the stored game camera. `shot` fails with `Cannot take a screenshot with drawing off`.
++There are no real pixel or visibility results. Image-dependent features such as the Slate camera can differ.
++
+ ## Protocol
+ 
+ TCP, text, one request per line, one reply per line, UTF-8, `\n` line ends. Several requests may be sent over one
+@@ -276,7 +289,7 @@ From free running, the presenter takes the command at a present. `step 0` stops
+ A reply might be `{"ok":true,"data":{"frame":125,"game_frame":130,"frames":4,"held":true,"parked":true}}`.
+ The main thread is parked and the queue has finished work submitted before it stopped. Later commands wait for
+ that reply, so `step 4`, `pos` and `camera` can go in one write. While held the queue keeps answering commands,
+-including `shot` (the last presented image). Closing the connection leaves the game held. Reconnect to step again,
++including `shot` (the last presented image, with drawing on). Closing the connection leaves the game held. Reconnect to step again,
+ resume with `step off` (both counts and `held` false) or end the game with `exit`.
+ 
+ `press` and `stick` count game frames too. Set them while held to start with the first update of the next step.
+diff --git a/runtime/control.c b/runtime/control.c
+index 7be15d9..e6e0d89 100644
+--- a/runtime/control.c
++++ b/runtime/control.c
+@@ -98,6 +98,7 @@ static _Atomic bool gate_on, recovering;  // after a step timeout the queue must
+ static Request *requests, *requests_tail, *finished, *finished_tail;
+ static _Atomic bool enabled, queued;  // enabled: developer mode (see control_enabled); the socket is up when listener is set
+ static bool dev_mode, initialized;
++bool control_no_draw;
+ static bool companion;  // the socket is the companion one (SAVAGEWIND_COMPANION): it runs only the CONTROL_READ commands
+ static _Atomic bool companion_listening;
+ static bool running_for_console;  // (a handler is running for the console: help lists only what it may run)
+@@ -1242,6 +1243,10 @@ static unsigned port_from_env(const char *name) {
+ }
+ 
+ void control_init(void) {
++#ifndef SW_METAL
++    control_no_draw = env_on("SAVAGEWIND_NO_DRAW");
++    if (control_no_draw) LOG("[control] drawing off (SAVAGEWIND_NO_DRAW)\n");
++#endif
+     unsigned value = port_from_env("SAVAGEWIND_CONTROL");
+     if (value && listen_on(value)) enabled = true;
+     // The companion socket: the same loopback server for map and tracker apps, but only the commands that read state.
+diff --git a/runtime/control.h b/runtime/control.h
+index b644674..25a1ead 100644
+--- a/runtime/control.h
++++ b/runtime/control.h
+@@ -46,7 +46,9 @@ void control_copy(ControlReply *r, const char *text);
+ bool control_reply_failed(const ControlReply *r);  // has control_fail been called (a command that runs another one)
+ void control_fail(ControlReply *r, const char *fmt, ...) __attribute__((format(printf, 2, 3)));  // {"ok":false,"error":...}
+ 
+-// Start the server if SAVAGEWIND_CONTROL (or SAVAGEWIND_COMPANION) is set (does nothing otherwise). Called once at startup.
++// Read once before the renderer and the game threads start. The NVN queue still runs without drawing.
++extern bool control_no_draw;
++// Start the server if SAVAGEWIND_CONTROL (or SAVAGEWIND_COMPANION) is set. Called once at startup.
+ void control_init(void);
+ // Open the read-only companion socket on 127.0.0.1:port now (the start screen's Companion apps switch). False when a
+ // socket is already up or the port can't be used. Closing it again takes a restart.
+diff --git a/runtime/control_game.c b/runtime/control_game.c
+index 27591c3..f58fdd1 100644
+--- a/runtime/control_game.c
++++ b/runtime/control_game.c
+@@ -66,6 +66,7 @@ static void cmd_state(int argc, char **argv, ControlReply *r) {
+     (void)argc; (void)argv;
+     control_field_int(r, "frame", (int64_t)renderer_present_count());
+     control_field_int(r, "game_frame", (int64_t)framepace_game_frame());
++    control_field_bool(r, "draw", !control_no_draw);
+     control_field_num(r, "uptime_s", boot_ns ? (double)(plat_now_ns() - boot_ns) / 1e9 : 0);
+     if (fps_now >= 0) control_field_num(r, "fps", fps_now);
+     bool held = false;
+@@ -307,6 +308,7 @@ static bool shot_path_ok(const char *p) {
+ }
+ static void cmd_shot(int argc, char **argv, ControlReply *r) {
+     if (argc != 2) { control_fail(r, "Usage: shot <file>"); return; }
++    if (control_no_draw) { control_fail(r, "Cannot take a screenshot with drawing off"); return; }
+     if (!shot_path_ok(argv[1])) {
+         control_fail(r, "The file must be a .png in the game's folder (a relative path without \"..\")");
+         return;
+diff --git a/runtime/nvn/vulkan/device.c b/runtime/nvn/vulkan/device.c
+index d7031e6..95441ee 100644
+--- a/runtime/nvn/vulkan/device.c
++++ b/runtime/nvn/vulkan/device.c
+@@ -17,6 +17,7 @@
+ 
+ #include "../../benchopt.h"
+ #include "../../collectibles.h"
++#include "../../control.h"
+ #include "../../framepace.h"
+ #include "../../hash.h"
+ #include "../../imageload.h"
+@@ -1024,7 +1025,8 @@ static void create_device(void) {
+     // NVIDIA Reflex (reflex.c, Video > NVIDIA Reflex): enabled wherever the driver has it (unused it does nothing), so
+     // the setting can be switched in game; it names frames by their present ids
+ #ifdef VK_NV_low_latency2
+-    bool ll2 = has_ext(ep, ne, VK_NV_LOW_LATENCY_2_EXTENSION_NAME) && has_ext(ep, ne, VK_KHR_PRESENT_ID_EXTENSION_NAME);
++    bool ll2 = !control_no_draw && has_ext(ep, ne, VK_NV_LOW_LATENCY_2_EXTENSION_NAME) &&
++               has_ext(ep, ne, VK_KHR_PRESENT_ID_EXTENSION_NAME);
+ #else
+     bool ll2 = false;
+ #endif
+@@ -3954,6 +3956,7 @@ bool control_shot_now(const char *path) {
+ // The world camera's view matrix (3x4, row-major, as the shaders read it) of the last finished frame, for the control
+ // endpoint's `camera` (runtime/control_game.c). false: none (motion recording is off, or no scene was drawn).
+ bool control_camera_view(float view[12]) {
++    if (control_no_draw) return false;  // control_game.c reads the game's stored camera instead
+     if (!mvec_enabled()) return false;  // switching TAA off leaves the old camera cached; it no longer follows the game
+     const MvecCamera *c = mvec_camera(true);
+     if (!c) return false;
+@@ -4015,6 +4018,7 @@ void ui_window_show(void) {
+ 
+ // (runtime/main.c, before each boot; the main thread) the picture up, and the window shown with it
+ void boot_splash_start(void) {
++    if (control_no_draw) return;
+     if (!window) return;  // (made later, in ui_run: Linux and macOS)
+     if (!getenv("SAVAGEWIND_HIDDEN") && !getenv("SAVAGEWIND_NO_BOOT_SPLASH") && g_settings.boot_picture) {
+         gpu_lock();
+@@ -4173,10 +4177,16 @@ static const char *perf_num(char b[16], float v) {
+ 
+ static void present_locked(NvnTexture *t, uint64_t rid) {
+     g_last_presented = t;
+-    TexBackend *b = vk_tex(t, true);
++    TexBackend *b = control_no_draw ? NULL : vk_tex(t, true);
+     ctl_present_tex = b;
+-    b->presented = true;
+     uint64_t t0 = SDL_GetTicksNS();
++    if (control_no_draw) {
++        // Finish any outstanding copies and compute. The queue still owns this present, including
++        // its input and control callbacks below. Never acquire a swapchain image we won't present.
++        renderer_submit();
++        goto presented;
++    }
++    b->presented = true;
+     { SW_ZONE("present/end_pass"); vk_end_pass(); }
+     g_present_split[1] += SDL_GetTicksNS() - t0;
+     { SW_ZONE("present/collect_ground"); collect_ground_copy(b); }
+@@ -4355,7 +4365,7 @@ static void present_locked(NvnTexture *t, uint64_t rid) {
+         renderer_submit();
+     }
+ presented:
+-    g_fg_want = fg_wanted();  // (for the next frame's draws)
++    g_fg_want = control_no_draw ? 0 : fg_wanted();  // (for the next frame's draws)
+     extern void vk_prof_frame(uint64_t frame, uint64_t present_ns);
+     vk_prof_frame(total_frames, SDL_GetTicksNS() - t0);
+     extern void vk_list_stats_frame(void);
+@@ -4400,7 +4410,6 @@ presented:
+     blood_moon_frame();
+     extern void fast_travel_frame(void);  // runtime/event_flow.c (Gameplay > Skip fast travel animation)
+     fast_travel_frame();
+-    extern void control_frame(uint64_t frame);  // runtime/control.c (SAVAGEWIND_CONTROL)
+     control_frame(total_frames);
+     static long shot_every = -1;
+     if (shot_every < 0) { const char *e = getenv("SAVAGEWIND_SCREENSHOT_EVERY"); shot_every = e ? atol(e) : 0; }
+@@ -4505,7 +4514,7 @@ presented:
+             if (next) next++;
+         }
+     }
+-    {   // SAVAGEWIND_SHOT_AT=<frame>,<frame>,... (ascending): the game image at those frames -> build/frames/frame_N.png
++    if (b) {   // SAVAGEWIND_SHOT_AT=<frame>,<frame>,... (ascending): the game image at those frames -> build/frames/frame_N.png
+         static const char *next;
+         static int init;
+         if (!init) { init = 1; next = getenv("SAVAGEWIND_SHOT_AT"); if (next) mkdir("build/frames", 0755); }
+@@ -4520,7 +4529,7 @@ presented:
+             if (*next == ',') next++;
+         }
+     }
+-    {   // A picture asked for (runtime/hle/photo.c, the free camera's F7; test scripts' `shot`): this game image
++    if (b) {   // A picture asked for (runtime/hle/photo.c, the free camera's F7; test scripts' `shot`): this game image
+         extern char g_window_shot_request[256];
+         if (g_window_shot_request[0]) {
+             extern void photo_saved(const char *path);  // (hle/photo.c: its own pictures get a notice)
+@@ -4529,7 +4538,7 @@ presented:
+             g_window_shot_request[0] = 0;
+         }
+     }
+-    {   // Ctrl+F12 (runtime/hle/input.c): every other game image -> build/frames/rec_N.png until Ctrl+F12 again
++    if (b) {   // Ctrl+F12 (runtime/hle/input.c): every other game image -> build/frames/rec_N.png until Ctrl+F12 again
+         // (catches flicker too short to see; the saves slow the game down meanwhile)
+         extern volatile int g_record_frames;
+         static int recording;
+@@ -4546,7 +4555,7 @@ presented:
+     }
+     static long shot_from = -1;
+     if (shot_from < 0) { const char *e = getenv("SAVAGEWIND_SCREENSHOT_FROM"); shot_from = e ? atol(e) : 0; }
+-    if (shot_every && total_frames % shot_every == 0 && (long)total_frames >= shot_from) {
++    if (b && shot_every && total_frames % shot_every == 0 && (long)total_frames >= shot_from) {
+         char path[256];
+         if (shot_from) mkdir("build/frames", 0755);
+         snprintf(path, sizeof path, shot_from ? "build/frames/frame_%05llu.png" : "build/frame_%05llu.png",
+@@ -4918,7 +4927,7 @@ void backend_reset(void) {
+ void backend_guest_memory_reset(void) {}  // (exec.c: the next SetHeapSize maps the heap again, or it is imported on first use)
+ void backend_clear_window(void) {
+     static const float black[4] = {0, 0, 0, 1};
+-    if (g_vk.dev && vk_frame_begin(black)) vk_frame_end(NULL);
++    if (!control_no_draw && g_vk.dev && vk_frame_begin(black)) vk_frame_end(NULL);
+ }
+ 
+ // "[window]" lines for what the window went through (focus, minimised, restored, hidden behind another): an exclusive
+diff --git a/runtime/nvn/vulkan/exec.c b/runtime/nvn/vulkan/exec.c
+index 18ddfbf..b16d326 100644
+--- a/runtime/nvn/vulkan/exec.c
++++ b/runtime/nvn/vulkan/exec.c
+@@ -7912,7 +7912,8 @@ bool vk_pso_warm(const ShaderInfo *vi, const ShaderInfo *fi, const uint8_t attr_
+ static void pso_start(void) {  // the list read, and its pre-warm started
+     pso_load();
+     // (without the translation cache, draws translate anew and never meet what the pre-warm loads)
+-    if (!pso_nrecs || getenv("SAVAGEWIND_NO_SHADER_WARM") || getenv("SAVAGEWIND_NO_XLATE_CACHE") || maxwell_translation_uncacheable())
++    if (control_no_draw || !pso_nrecs || getenv("SAVAGEWIND_NO_SHADER_WARM") ||
++        getenv("SAVAGEWIND_NO_XLATE_CACHE") || maxwell_translation_uncacheable())
+         return;
+     // most of the CPU (as run_job), leaving some to the game booting meanwhile
+     int n = plat_cpu_count() - 4;
+@@ -12726,7 +12727,10 @@ static void exec_list(uint64_t handle, int depth) {
+         case CMD_SET_POLYGON_OFFSET: memcpy(st.poly_offset, r->f, sizeof st.poly_offset); break;
+         case CMD_SET_PRIMITIVE_RESTART: st.prim_restart = r->x[0] != 0; st.restart_index = (uint32_t)r->x[1]; break;
+         case CMD_SET_COPY_STRIDES: st.copy_row_stride = r->x[0]; st.copy_image_stride = r->x[1]; break;
++        // Lists can mix raster work with nested calls, compute, copies, guest writes, counters and
++        // fences. Walk them in order even with drawing off. Skip only the clears and draws.
+         case CMD_CLEAR_COLOR: {
++            if (control_no_draw) break;
+             snap_reason = "clear-color"; snapshots_invalidate(NULL);
+             int index = (int)r->x[0];
+             if (ENV_ONCE("SAVAGEWIND_LOG_CLEARS") && index < st.rt.ncolor && st.rt.color[index])
+@@ -12736,6 +12740,7 @@ static void exec_list(uint64_t handle, int depth) {
+             break;
+         }
+         case CMD_CLEAR_TEXTURE: {
++            if (control_no_draw) break;
+             // ClearTexture(cmd, texture, view, region, color, mask): a render-target clear of the texture alone (renderer.m)
+             const struct { uint64_t tex; NvnTextureView view; uint8_t has_view; int32_t region[6]; float color[4]; } *ct = x;
+             NvnTexture *t = (NvnTexture *)(uintptr_t)ct->tex;
+@@ -12761,6 +12766,7 @@ static void exec_list(uint64_t handle, int depth) {
+             break;
+         }
+         case CMD_CLEAR_DEPTH_STENCIL:
++            if (control_no_draw) break;
+             snap_reason = "clear-depth"; snapshots_invalidate(NULL);
+             if (st.rt.depth) {
+                 bool has_stencil = renderer_format_has_stencil(st.rt.depth->format);
+@@ -12768,8 +12774,8 @@ static void exec_list(uint64_t handle, int depth) {
+             }
+             break;
+         case CMD_DISPATCH: dispatch_compute((uint32_t)r->x[0], (uint32_t)r->x[1], (uint32_t)r->x[2]); break;
+-        case CMD_DRAW_ARRAYS: draw(r, false); break;
+-        case CMD_DRAW_ELEMENTS: draw(r, true); break;
++        case CMD_DRAW_ARRAYS: if (!control_no_draw) draw(r, false); break;
++        case CMD_DRAW_ELEMENTS: if (!control_no_draw) draw(r, true); break;
+         case CMD_UPDATE_UNIFORM_BUFFER:
+             if (g_debug_frame && getenv("SAVAGEWIND_LOG_BINDS"))
+                 LOG("[bind] update ubuf %llx (size %llu) +%llu: %llu bytes\n", (unsigned long long)r->x[0], (unsigned long long)r->x[1],
+@@ -12830,7 +12836,10 @@ static void exec_list(uint64_t handle, int depth) {
+             if (fixed && ((type == 16 && last_type != 16) || !frame_ts)) frame_ts = SDL_GetTicksNS();
+             if (type == 0 || type == 16) last_type = type;
+             uint64_t ts = fixed ? frame_ts : SDL_GetTicksNS();
+-            if (type == 1 && out && oq_on() && !(!g_settings.lens_flare && report_is_sun(r))) {  // SAMPLES_PASSED: written once the queries' submission is done
++            // Without draws there are no occlusion queries to retire. Use the lens-flare-off
++            // result for the sun and the no-query result for other samples. Still write timestamps.
++            bool sun = type == 1 && (control_no_draw || !g_settings.lens_flare) && report_is_sun(r);
++            if (type == 1 && out && !control_no_draw && oq_on() && !sun) {  // SAMPLES_PASSED: written once the queries' submission is done
+                 pthread_mutex_lock(&readback_lock);
+                 if (oq_nreports == 32) { pthread_mutex_unlock(&readback_lock); renderer_flush(); pthread_mutex_lock(&readback_lock); oq_apply(); }
+                 if (oq_nreports < 32) {
+@@ -12850,7 +12859,7 @@ static void exec_list(uint64_t handle, int depth) {
+             // (Lens flare off: the sun's report says 1 sample, not 0. The flare's strength is its share of the disc, so
+             // it stays out of sight, but the sun still counts as seen: with 0, enemies stood still and did not chase,
+             // at every draw distance, #1361)
+-            if (out) { out[0] = type == 1 && !g_settings.lens_flare && report_is_sun(r) ? 1 : 0; out[1] = ts; }
++            if (out) { out[0] = sun ? 1 : 0; out[1] = ts; }
+             break;
+         }
+         case CMD_RESET_COUNTER:

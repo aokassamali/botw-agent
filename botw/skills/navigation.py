@@ -10,7 +10,7 @@ from .climbing import Climber
 from .footing import DANGER_DROP, dangerous_drops
 from .guardian_map import cell
 from .guardians import GuardianWatch, SightMemory
-from .hazards import Hazards, _discs
+from .hazards import ColdExposure, Hazards, _discs
 from .planner import (CHECK_DROP, DIRECTIONS, MAX_DROP, WALK_GRADE, hits_object, low_flats,
                       plan, plan_coarse, subgoal)
 
@@ -18,6 +18,7 @@ from .planner import (CHECK_DROP, DIRECTIONS, MAX_DROP, WALK_GRADE, hits_object,
 FINE = 2.5
 COARSE = 8
 ENEMY_RADIUS = 18
+MIN_ENEMY_RADIUS = 8
 MAX_SPIKES = 256
 PACING_LIMIT = 600
 DROP_FRAMES = 200
@@ -96,7 +97,7 @@ class Drop:
 
 @dataclass
 class WalkingMemory:
-    """Small, world-space exclusions survive the moving grids and action budgets."""
+    """World-space preferences survive the moving grids and action budgets."""
 
     objects: dict = field(default_factory=dict)
     measurements: dict = field(default_factory=dict)
@@ -111,6 +112,8 @@ class WalkingMemory:
     pending_drop: Drop | None = None
     climb_foot: tuple | None = None
     release_y: float | None = None
+    trail: deque = field(default_factory=lambda: deque(maxlen=48))
+    preference_order: list = field(default_factory=list)
 
     def footing(self, position, mode, frame, goal, path=(), beyond=()):
         """Only a real grip or a sustained fall can establish a hard-to-reverse drop."""
@@ -133,6 +136,8 @@ class WalkingMemory:
             return False
 
         changed = False
+        if not self.trail or math.dist(position, self.trail[-1]) >= 0.75:
+            self.trail.append(position)
         drop = self.pending_drop
         if self.climb_foot and min(y, self.release_y) - self.climb_foot[1] > CHECK_DROP:
             self.drops.append((position, self.climb_foot, "climbed out"))
@@ -156,10 +161,12 @@ class WalkingMemory:
             self.lip = position
         return changed
 
-    def low_ground(self, grid, goal=None, arrival=0):
+    def low_ground(self, grid, goal=None, arrival=0, relaxed=()):
         """Avoid another descent here, without fencing off the walk from the bottom."""
         cells = set()
-        for lip, bottom, _ in self.drops:
+        for lip, bottom, reason in self.drops:
+            if reason in relaxed:
+                continue
             if grid.y - bottom[1] <= CHECK_DROP:
                 continue
             if goal and min(math.dist(p[::2], goal) for p in (lip, bottom)) <= 10 + arrival:
@@ -253,7 +260,7 @@ class WalkingMemory:
                 return True
         return False
 
-    def check(self, game, position, aim):
+    def check(self, game, position, aim, *, ignored=()):
         """Probe a chest-high corridor. Keep only contacts in front of the plain geometry."""
         x, y, z = position
         length = math.dist((x, z), aim)
@@ -268,6 +275,13 @@ class WalkingMemory:
             # contact. On open ground this costs no additional ray batches.
             columns = []
             for a, _, b in self._extra_hits(game, rays):
+                if (ignored and abs((a - x) * dz - (b - z) * dx) < 0.01
+                        and math.dist((a, b), (x, z)) <= length):
+                    # Relax the guessed footprint, never walk straight
+                    # through a trunk verified on this very stride.
+                    for p in ignored:
+                        if math.dist(p, (a, b)) <= self.objects[p]:
+                            return self.measurements[p]
                 a, b = a + 0.05 * dx, b + 0.05 * dz
                 if not self._measured((a, b)):
                     columns.append(((a, y + 30, b), (a, y + 1, b)))
@@ -276,7 +290,7 @@ class WalkingMemory:
                     if not self._measured(point[::2]):
                         self._measure_object(game, point, y)
         for p, r in self.objects.items():
-            if hits_object((x, z), aim, [(p, r)]):
+            if p not in ignored and hits_object((x, z), aim, [(p, r)]):
                 return self.measurements[p]
 
 
@@ -294,6 +308,7 @@ class Journey:
     sight: SightMemory = field(default_factory=SightMemory)
     progress: TravelProgress = field(default_factory=TravelProgress)
     walking: WalkingMemory = field(default_factory=WalkingMemory)
+    exposure: ColdExposure = field(default_factory=ColdExposure)
 
     def matches(self, target, destination, position):
         if math.dist(position, self.position) > 6:
@@ -313,6 +328,7 @@ class Journey:
             route.game.journey = journey
         route.failed_walls = journey.failed_walls
         route.walking = journey.walking
+        route.hazards.air.exposure = journey.exposure
         route.watch.memory = journey.sight
         route.watch.survey(position)
         route.max_stamina = journey.max_stamina
@@ -393,18 +409,9 @@ def _descents(position, path):
 
 
 def _plan(search, grid, target, *, blocked, discs, **options):
-    """Allow a narrow passage past an enemy if there is no way around it."""
-    def reaches(path):
-        x, _, z = path[-1]
-        return max(abs(x - target[0]), abs(z - target[1])) <= grid.spacing / 2
-
-    path = search(grid, *target, blocked=blocked | discs, **options)
-    # The search can also return a prefix ending just short of an impassable disc.
-    if discs and (not path or (grid.contains(*target) and not reaches(path))):
-        retry = search(grid, *target, blocked=blocked, **options)
-        if not path or (retry and reaches(retry)):
-            return retry
-    return path
+    # Relax the two grids together. A retry here used to silently discard
+    # the entire enemy mask before the ordinary detours had been tried.
+    return search(grid, *target, blocked=blocked | discs, **options)
 
 
 def _leads_on(grid, path, goal):
@@ -514,9 +521,43 @@ class Route:
         self.turn_drops = {}
         self.clearance_refusals = []
         self.via_refusals = []
+        self.relaxed = []
+        self.ignored_objects = set()
 
     def _probe(self, rays):
         return self.game.rays(rays) if len(rays) <= 256 else self.game.ray_batch(rays)
+
+    def backoff(self, position):
+        """Retrace at most ten units of the actual approach. Never reverse a cliff or climb."""
+        path = []
+        length = 0
+        a = position
+        for b in reversed(self.walking.trail):
+            step = math.dist(a[::2], b[::2])
+            if step < 0.1:
+                continue
+            if step > 5 or abs(b[1] - a[1]) > 1 + WALK_GRADE * step:
+                break
+            length += step
+            if length >= 10:
+                t = 1 - (length - 10) / step
+                path.append(tuple(u + t * (v - u) for u, v in zip(a, b)))
+                break
+            path.append(b)
+            a = b
+        if not path:
+            return []
+        # A fall, swim or trunk crossing can leave a discontinuity in
+        # the trail. Recheck the intervening floor before following it.
+        samples = []
+        for a, b in zip([position, *path], path):
+            count = math.ceil(math.dist(a[::2], b[::2]) * 2)
+            for i in range(1, count + 1):
+                x, y, z = (u + (v - u) * i / count for u, v in zip(a, b))
+                samples.append(((x, y + 1.25, z), (x, y - 1.25, z)))
+        if None in self._probe(samples):
+            return []
+        return path
 
     def _measure_turns(self, position, path):
         """Probe only proposed walking waypoints. A grid hit says nothing about room to turn."""
@@ -621,7 +662,7 @@ class Route:
         discs = set()
         if self.avoid_enemies:
             for enemy in enemies:
-                radius = min(ENEMY_RADIUS, math.dist(enemy, self.goal) - self.arrival - 1)
+                radius = MIN_ENEMY_RADIUS if "enemy avoidance" in self.relaxed else ENEMY_RADIUS
                 # Inside a disc, allow a tangential escape. The first grid
                 # step can end centimetres closer even on the way out.
                 here = math.dist(enemy, (grid.x, grid.z))
@@ -629,7 +670,8 @@ class Route:
                     radius = here - 0.1
                 if radius > 0:
                     discs.update(_discs(grid, [enemy], radius))
-        return dict(flooded=wet, failed_drops=self.walking.low_ground(grid, self.hazards.destination, self.arrival),
+        return dict(flooded=wet, failed_drops=self.walking.low_ground(
+                        grid, self.hazards.destination, self.arrival, self.relaxed),
                     discs=discs, max_stamina=self.max_stamina, avoid=self._ponds(grid))
 
     def swim(self, position):
@@ -711,19 +753,27 @@ class Route:
     def detour_wall(self, position, facing, frame, enemies):
         """From the foot, look for a different corridor past the failed face."""
         self.block_wall(position, facing)
+        self.relaxed = []
         wide = self.game.ground(33, COARSE, up=120, down=200)
-        avoid = self._failed_climbs(wide) | self.hazards.blocked(wide)
-        path = _plan(plan_coarse, wide, self.goal, blocked=avoid, **self._terrain(wide, enemies))
-        if not _leads_on(wide, path, self.goal):
-            return False
-        if (wide.contains(*self.goal) and self.goal_y is not None
-                and abs(path[-1][1] - self.goal_y) > max(6, self.arrival)):
-            return False  # The coarse cell is under the destination.
-        # Subgoals rejected before we learned of the wall may now be
-        # accessible from the other side.
-        self.rejected.clear()
-        self._waypoint(wide, path, frame)
-        return self.via is not None
+        # The face just tested has no landing. Keep it out of this detour
+        # even when discounting older failures on other parts of the wall.
+        fixed = self.hazards.blocked(wide) | self._wall_cells(wide, [(position[::2], facing)])
+        for stage in chain([None], self._preferences(position, enemies, wide_only=True)):
+            if stage:
+                self.relaxed.append(stage)
+            avoid = fixed | self._failed_climbs(wide)
+            if "rejected vias" not in self.relaxed:
+                avoid.update(_indices(wide, self.rejected))
+            path = _plan(plan_coarse, wide, self.goal, blocked=avoid, **self._terrain(wide, enemies))
+            if not _leads_on(wide, path, self.goal):
+                continue
+            if (wide.contains(*self.goal) and self.goal_y is not None
+                    and abs(path[-1][1] - self.goal_y) > max(6, self.arrival)):
+                continue  # The coarse cell is under the destination.
+            self._waypoint(wide, path, frame)
+            if self.via is not None:
+                return True
+        return False
 
     def _waypoint(self, wide, path, frame):
         self.via = subgoal(wide, path)
@@ -735,8 +785,14 @@ class Route:
             self.start_distance = math.dist((wide.x, wide.z), self.via)
 
     def _failed_climbs(self, grid):
+        if "failed walls" in self.relaxed:
+            return set()
+        return self._wall_cells(grid, self.failed_faces(grid.y))
+
+    @staticmethod
+    def _wall_cells(grid, faces):
         blocked = set()
-        for (x, z), (fx, fz) in self.failed_faces(grid.y):
+        for (x, z), (fx, fz) in faces:
             for i, j in _discs(grid, [(x, z)], max(6, 1.5 * grid.spacing), shrink=False):
                 a, b = grid.point(i, j)
                 if (a - x) * fx + (b - z) * fz > 0.25:
@@ -770,7 +826,36 @@ class Route:
             grids.append(dict(args=args, **vars(grid)))
             return grid
 
-        path = self._path(position, frame, enemies, scan if self.trace else self.game.ground)
+        # A retry changes masks, never the terrain sampled at this hold.
+        if not self.trace:
+            scan = self.game.ground
+        fine = self.fine = _fine_grid(scan)
+        self.wide = None
+        self.obstacles = {p: end for p, end in self.obstacles.items() if end > frame}
+        self.rejected = {p: end for p, end in self.rejected.items() if end > frame}
+        self.peaks = set(_spikes(fine))
+        self.spikes.update((round(a), round(b)) for a, b in self.peaks)
+        self.spikes = set(sorted((p for p in self.spikes if math.dist(p, position[::2]) <= 60),
+                                 key=lambda p: math.dist(p, position[::2]))[:MAX_SPIKES])
+        self.relaxed = []
+        self.ignored_objects = set()
+        stages = iter(self._preferences(position, enemies))
+        rejected = self.rejected.copy()
+        while True:
+            path = self._path(position, frame, enemies, scan)
+            if path or self.watch.memory.failure:
+                break
+            stage = next(stages, None)
+            if stage is None:
+                break
+            # A via which failed *because* of a mask gets a fair trial
+            # without it. Retain older rejections until their own turn.
+            self.rejected = rejected.copy()
+            self.relaxed.append(stage)
+            self.via = None
+        if "objects" in self.relaxed:
+            # A fresh object on this stride still merits a replan.
+            self.ignored_objects = set(self.walking.objects)
         # Check the actual result, including substituted end points,
         # Guardian legs and fallbacks. Already measured cells are cached.
         self._measure_turns(position, path)
@@ -779,6 +864,7 @@ class Route:
         air = self.hazards.air
         self.trace(dict(position=position, frame=frame, goal=self.goal, destination=self.hazards.destination,
                         via_before=via, via_after=self.via, arrival=self.arrival, spikes=sorted(self.spikes),
+                        relaxed=self.relaxed.copy(),
                         rejected=sorted(self.rejected.items()), obstacles=sorted(self.obstacles.items()),
                         failed_walls=sorted(self.failed_walls.items()), drops=self.walking.drops.copy(),
                         objects=sorted(self.walking.objects.items()),
@@ -803,6 +889,35 @@ class Route:
         self.via_refusals.clear()
         return path
 
+    def _preferences(self, position, enemies, *, wide_only=False):
+        """Old journey evidence first, temporary route refusals next, enemy buffer last."""
+        # Record the first scan where a class was present. For ties, try
+        # dropping an inferred mark before a measured edge.
+        active = [reason for _, _, reason in self.walking.drops]
+        if not wide_only:
+            if self.spikes:
+                active.append("spikes")
+            if self.obstacles:
+                active.append("obstacles")
+            if any(self.fine.contains(*p) for p in self.walking.objects):
+                active.append("objects")
+        if any(self.failed_faces(position[1])):
+            active.append("failed walls")
+        if not wide_only and self.walking.edges:
+            active.append("remembered edges")
+        order = self.walking.preference_order
+        order.extend(k for k in active if k not in order)
+        stages = [k for k in order if k in active]
+        if self.rejected:
+            stages.append("rejected vias")
+        if self.avoid_enemies and enemies:
+            stages.append("enemy avoidance")
+        # Try the best escape found with the usual descent rules first.
+        # The final attempt permits a known floor up to the safety limit.
+        if not wide_only:
+            stages.append("descent checks")
+        return stages
+
     def _path(self, position, frame, enemies, scan):
         """Choose a nearby aim point, then check it at walking resolution.
 
@@ -813,27 +928,35 @@ class Route:
         here = x, z
         goal = self.hazards.destination
         distance = math.dist(here, goal)
-        self.obstacles = {p: end for p, end in self.obstacles.items() if end > frame}
-        self.rejected = {p: end for p, end in self.rejected.items() if end > frame}
-        fine = self.fine = _fine_grid(scan)
-        self.wide = None
+        fine = self.fine
+        relaxed = self.relaxed
+        rejected = set() if "rejected vias" in relaxed else set(self.rejected)
         terrain = self._terrain(fine, enemies)
-        terrain["objects"] = [(p, r) for p, r in self.walking.objects.items() if fine.contains(*p)]
-        terrain["objects"].extend(((a, b), 0.75) for (a, h, b), drop in self.walking.edges.items()
-                                  if abs(y - h) <= FINE and fine.contains(a, b)
-                                  and (drop is None or drop + y - h > DANGER_DROP))
+        if terrain["flooded"] and fine.contains(*goal) and _indices(fine, [goal]) <= terrain["flooded"]:
+            # A path ending on the bank cannot finish a walk to an
+            # underwater goal. Check for dry ground inside the tolerance
+            # before accepting another partial route around the lake.
+            nearby = _discs(fine, [goal], self.arrival + FINE / math.sqrt(2), shrink=False)
+            if nearby <= terrain["flooded"]:
+                return []
+        terrain["relax_descent"] = "descent checks" in relaxed
+        terrain["objects"] = [] if "objects" in relaxed else [
+            (p, r) for p, r in self.walking.objects.items() if fine.contains(*p)]
+        if "remembered edges" not in relaxed:
+            terrain["objects"].extend(((a, b), 0.75) for (a, h, b), drop in self.walking.edges.items()
+                                      if abs(y - h) <= FINE and fine.contains(a, b)
+                                      and (drop is None or drop + y - h > DANGER_DROP))
         mid = fine.n // 2
         # On a moving grid a steep hillside can produce a different set
         # of peaks each scan. Only the current ones are impassable. Keep
         # a preference to avoid older ones, without fencing off the hill.
-        peaks = set(_spikes(fine))
-        self.spikes.update((round(a), round(b)) for a, b in peaks)
-        self.spikes = set(sorted((p for p in self.spikes if math.dist(p, here) <= 60),
-                                 key=lambda p: math.dist(p, here))[:MAX_SPIKES])
-        blocked = _indices(fine, peaks)
-        terrain["old_spikes"] = _indices(fine, self.spikes) - blocked
+        blocked = set()
+        if "spikes" not in relaxed:
+            blocked = _indices(fine, self.peaks)
+            terrain["old_spikes"] = _indices(fine, self.spikes) - blocked
         blocked.discard((mid, mid))
-        blocked.update(_indices(fine, self.obstacles))
+        if "obstacles" not in relaxed:
+            blocked.update(_indices(fine, self.obstacles))
         blocked.update(self.hazards.blocked(fine))
         blocked.update(self._failed_climbs(fine))
         watch = self.watch
@@ -850,22 +973,23 @@ class Route:
             # An enemy can move onto a cached subgoal. Pick a new one before
             # considering a passage through the disc. The terrain is still usable.
             occupied = terrain["discs"] and _indices(fine, [self.via]) & terrain["discs"]
-            if occupied or left <= 4 or (distance <= 40 and not self.rejected):
+            if occupied or left <= 4 or (distance <= 40 and not rejected):
                 self.via = None
             elif frame >= self.scan_at:
                 if left >= self.start_distance - 0.5:
+                    rejected.add(self.via)
                     self.reject(frame, "no progress toward via")
                 self.via = None
 
-        direct = distance <= 40 and not self.rejected
+        direct = distance <= 40 and not rejected
         fallback = []
         excluded = set()
         for _ in range(4):
             if not direct and self.via is None:
                 if wide is None:
-                    wide = self.wide = scan(33, COARSE, up=120, down=200)
+                    wide = self.wide = self.wide or scan(33, COARSE, up=120, down=200)
                     wide_terrain = self._terrain(wide, enemies)
-                avoid = _indices(wide, self.rejected) | self.hazards.blocked(wide)
+                avoid = _indices(wide, rejected) | self.hazards.blocked(wide)
                 avoid.update(self._failed_climbs(wide))
                 if excluded:
                     avoid.update(_off_deck(wide, fine, excluded))
@@ -882,7 +1006,11 @@ class Route:
                 goal_y = self.goal_y if goal == self.goal else None
                 lip = _trapped_drop(position, path, self.beyond if self.via else (), through,
                                     goal, self.arrival, goal_y)
-                if lip:
+                if lip and terrain["relax_descent"] and lip in path:
+                    # Approach a questionable descent on the bank. Ask
+                    # again with fresh scans before actually taking it.
+                    return path[:path.index(lip) + 1]
+                if lip and not terrain["relax_descent"]:
                     if direct and not through and wide is None:
                         # A local dead end may have a walkable continuation
                         # outside the fine scan. Ask before excluding the bank.
@@ -906,6 +1034,8 @@ class Route:
                 return [(target[0], y, target[1])]
             if direct and (distance < 10 or wide is not None):
                 break
+            if self.via:
+                rejected.add(self.via)
             self.reject(frame, "no local path to via")
             direct = False
         return fallback
@@ -936,4 +1066,6 @@ class Route:
             m = watch.memory
             if m.index < len(m.chain) and math.dist(position[::2], m.chain[m.index][::2]) <= 3.5:
                 return [m.chain[m.index]]
+            if "descent checks" not in self.relaxed:
+                return []
             watch.block(goal)

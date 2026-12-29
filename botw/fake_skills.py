@@ -90,6 +90,7 @@ class Practice:
         self.climbing = False
         self.slide = None
         self.cold_frames = 0
+        self.warm_frames = 0
         cold = self._cold()
         self.temp = self._target(cold)
         self.readings.extend([(self.temp, cold)] * self.readings.maxlen)
@@ -98,7 +99,14 @@ class Practice:
         cold = self._cold()
         self.temp += max(-TEMP_RATE, min(TEMP_RATE, self._target(cold) - self.temp))
         self.readings.append((self.temp, cold))
-        self.cold_frames = self.cold_frames + 1 if cold else 0
+        # A brief step across the boundary doesn't buy another full visit.
+        if not cold:
+            self.warm_frames += 1
+            if self.warm_frames >= 20:
+                self.cold_frames = 0
+            return
+        self.warm_frames = 0
+        self.cold_frames += 1
         if self.cold_frames >= 208 and (self.cold_frames - 208) % 200 == 0:
             if self.game.settings.get("god_mode") != "true":
                 self.game.life = max(0, self.game.life - 2)

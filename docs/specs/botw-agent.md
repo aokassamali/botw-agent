@@ -1,6 +1,6 @@
 # BotW agent: teach a model to play, then let a language model decide
 
-Status: approved 2026-12-27. M1 to M8 done (M8: waypoints 7 of 10, fights 5 of 5, twice in a row; the seventh waypoint is not dependable). Cold sense added after M8; M9 built and in live testing. See Milestones.
+Status: approved 2026-12-27. M1 to M10 done (M8: waypoints 7 of 10, fights 5 of 5; M9: first session recorded; M10: drawing switch works, gain 1.8 to 1.9 times). Walking is still being hardened (water sense next). See Milestones.
 
 ## Goal
 
@@ -444,6 +444,28 @@ A switch that turns drawing off in our build.
   frames per second per processor core for both.
 - If the gain is under 2 times, train on the drawn build and keep the
   measured costs.
+
+M10 result (2026-12-29, the 5060 Ti box). Built as port patch 0012: a
+launch-time switch (`GameConfig.draw`, read back in `state`) that skips
+drawing and presenting while the game's own frames, input, reads, saves and
+loading go on; the Vulkan device and the headless compositor are still
+needed, and a screenshot with drawing off is refused.
+
+- The check passes: from `plateau-open`, 80 game frames of running covered
+  20.7486 units drawn and 20.7416 undrawn, a difference of 0.03%.
+- One copy: 160 game frames a second drawn (32 per processor core used),
+  217 undrawn (57 per core): 1.8 times per core.
+- Eight copies under the M6 supervisor (random actions, reads every 20
+  frames, resets included), two minutes each: 72 to 90 game frames a
+  second in total drawn, 136 to 168 undrawn: about 1.9 times. The world
+  loads in 24 s undrawn against 57 s drawn.
+- Sixteen copies did not hold on this box in either mode (drawn: a copy
+  failed to start; undrawn: 13 crashes in seven minutes). Why, and how many
+  copies a box can carry, is to be measured at M11.
+- The gain is just under the 2 times the rule above asks for. By that rule
+  training runs on the drawn build; it is Asad's call whether 1.8 to 1.9
+  times with identical movement is enough to use the undrawn one. Either
+  way it is one setting.
 
 ### M11. Training loop on a rented box
 
@@ -1331,6 +1353,57 @@ The warm way to Owa Daim, found and partly built (2026-12-28, later):
   before), so still 6 of 10. The guard and the clearance treat any drop
   over 6 units as dangerous, and the plateau is full of those; the walk
   was turned off its usual slope into a hollow for 1,350 frames.
+- With danger narrowed to drops over 20 units: tower site passes (134 s),
+  cave exit passes, Ja Baij passes (207 s), fights 5 of 5, extras 4 of 4;
+  but this time the east path failed ("no way found from here", half its
+  time left) and the Korok rock walk died of cold after six visits into
+  it. Still 6 of 10. Over five evaluations a different easy waypoint has
+  failed each time, each from a rule added the round before (several of
+  them mine). The east path case: an enemy pushed the route into a
+  hollow, Link climbed out onto a rock, and the "do not go back into
+  ground you climbed out of" memory would not let him step down again.
+  Asked of Codex: every soft rule (journey memories, rejected vias,
+  marks, enemy avoidance) is a preference that planning drops, class by
+  class, before it may say "no way"; only real hazards stay hard. And a
+  health reserve of 4 quarter hearts against the cold.
+- Three more waypoint evaluations on that code, to see the spread: 7 of
+  10, 6 of 10 and (third, see below). The 7 is the first with Ja Baij in
+  it. In the 6, the east path ended "enemy nearby" (the Bokoblin from
+  (-880, 1805) followed him), which is go_to handing back as designed and
+  the evaluator counting it a failure; and the Owa Daim walk died with an
+  enemy beside it and no trace record for 1,700 frames. Asked of Codex:
+  any walk ends "hurt" as soon as health is lost to something other than
+  accounted cold; and the evaluator answers "enemy nearby" as a player
+  would (fight, then walk on, inside the same time limit), printing both
+  counts: passed with no fight, and passed in all.
+- Twelve end-to-end Owa Daim runs on the guard code: 6 arrived, no
+  deaths, 5 stopped on ledge 4 ("unsafe drop ahead") and 1 at the wall's
+  foot ("no safe attach"). Before the guard it was 11 of 12. On ledge 4
+  Link tops out and, in five runs of twelve, drifts east toward the open
+  side; the guard stops him 0.6 units from a 64-unit drop, which is what
+  it is for, and then the climb gives up instead of going on from where
+  he stands. Asked of Codex: a brake is not an ending.
+- With soft rules as preferences, the cold reserve, the "hurt" ending and
+  the evaluator answering "enemy nearby" with a fight: the full
+  evaluation passes, 7 of 10 waypoints (all 7 with no fight needed),
+  fights 5 of 5, extras 4 of 4. Owa Daim ended "low life" after one
+  fight; Keh Namut "too cold to continue"; the Korok rock walk died.
+- That death, and the one two evaluations earlier, was not the cold air:
+  it was a lake of freezing water (life 6 to dead in 16 frames, air at
+  16.5 degrees), which the walker cannot see, and which the new "drop the
+  soft rules before giving up" rule walked him into. Measured since: the
+  game's own water height files in the dump decode (64 by 64 entries a
+  tile: height, flow, kind). Decoded terrain from the same tiles matches
+  the game's ground rays to 0.01 to 0.06 units with no offset; the pond
+  by Oman Au decodes to a flat 171.3 with all 28 recorded swims inside;
+  the lake decodes to 249.1, kind "ice water", and Link swam there at
+  247.2 to 247.8. The Korok rock waypoint stands on a causeway 2 to 4
+  units wide across that lake. One inexactness: near the lip of the
+  lake's falls the file's surface slopes down over 8 to 16 units where
+  the game's water is still level. So water can be a sense read from the
+  dump on the box (never committed): asked of Codex, with freezing water,
+  lava and poison as hard limits. This also answers the open point above
+  ("water cannot be seen before the first swim").
 - Fall damage, measured by walking Link off real ledges with flat tops
   and landings (god mode off; `recordings/owa-wall/fall2-low.log`): falls
   of 6.9, 6.9, 13.5, 13.7, 13.8, 15.0, 15.1, 23.3 and 23.3 units cost no

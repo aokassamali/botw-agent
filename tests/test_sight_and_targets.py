@@ -139,6 +139,7 @@ def test_no_route_to_other_level_from_same_cell(tmp_path, start_y, target_y, dir
             result = run(game, skill, budget_frames=200)
             assert result.reason == "no route" and result.frames == 0
             assert result.info == dict(distance=0.4, height=target_y - start_y, guardian_sight_frames=0,
+                                       cold_damage=0, life_before=12, life_after=12, life_lost=0, hits=[],
                                        why=f"target is 43 {direction}, no way found from here")
 
 

@@ -69,6 +69,37 @@ Use `rays objects <count> ...` to include movable objects (layer 0), small
 objects (1) and trees (12) as well as the ordinary layers 8, 9, 10 and 2.
 The reply format is the same. The option does not affect `ground` or later queries.
 
+`0012-no-draw.patch` applies after 0011 on the same tag. Set
+`SAVAGEWIND_NO_DRAW=1` at launch (`GameConfig(draw=False)`) to skip Vulkan
+draws, clears, post-processing and window presentation. Drawing defaults to
+on. Check the boolean `state.draw` after boot. With drawing off, `shot`
+returns an error. Restart to change modes.
+
+Keep the headless Wayland compositor and Vulkan driver. The runtime still
+creates a hidden window and surface. The game builds graphics commands and
+the queue still handles compute shaders, copies, counters and fences. Game
+presents still service input and control. Use `game_frame` for timing.
+The camera uses the game's stored view. Pixel-dependent features such as
+Slate recognition lack real occlusion results.
+
+On a box already set up for 0011, run these from the synced project root
+with the Python environment active and `plateau-open` in the save pool.
+The script resets the disposable port checkout, applies the whole series
+in order, rebuilds the runtime and reuses the game library.
+
+```sh
+bash botw/cloud/build_port.sh --skip-packages --skip-gamecode --patches "$PWD/patches"
+python -m botw.smoke --build ours --no-draw --check movement
+```
+
+The comparison restores two private copies of the same save in turn,
+settles the camera facing east for 60 game frames and times 80 frames of
+full forward stick. It compares horizontal displacement to the drawn
+reference within 1%. Use `--start NAME` for another pool entry and
+`--json movement.json` to save the measurements. FPS per core is the
+number of game frames divided by CPU seconds across the game's threads.
+The speedup is informational.
+
 The port is https://github.com/Revivedx/SavageWindRecomp, copyright (c) 2026
 Revivedx and the Savage Wind Recomp contributors and (c) 2026 Peiikai, under
 the MIT licence in its `LICENSE` file. The patch and the lines of the port it

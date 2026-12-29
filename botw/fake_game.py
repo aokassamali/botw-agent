@@ -442,7 +442,7 @@ class FakeGame:
 
     def __init__(
         self, *, port=0, step=20, data_dir=".", save_dir=None, warp=None, hour=10.0,
-        fps=120, load_time=0.04, shot_delay=0.03, never_world=False,
+        fps=120, load_time=0.04, shot_delay=0.03, never_world=False, draw=True,
         hang_after=None, ignore_exit=False, exit_after=None, no_shot=False, no_listen=False,
         no_step=False, step_speed_scale=1.0, late_settle=False, skip_present_every=0,
         no_enemy=False, ground_offset=0.0, corridor=False, broken="", miss_once="",
@@ -462,6 +462,7 @@ class FakeGame:
         self.never_world = never_world
         self.hang_after = hang_after
         self.legacy_state = legacy_state
+        self.draw = draw
         self.hang_after_frames = hang_after_frames
         self.die_after_frames = die_after_frames
         self.dialogue_after_frames = dialogue_after_frames
@@ -530,6 +531,7 @@ class FakeGame:
         return cls(
             port=int(env["SAVAGEWIND_CONTROL"]),
             step=int(env.get("SAVAGEWIND_DEBUG_FIXED_STEP", 20)),
+            draw=env.get("SAVAGEWIND_NO_DRAW", "0") == "0",
             data_dir=env.get("SAVAGEWIND_DATA_ROOT", "."),
             save_dir=env.get("SAVAGEWIND_SAVE_DIR"),
             warp=env.get("SAVAGEWIND_TEST_WARP"),
@@ -928,7 +930,7 @@ class FakeGame:
                          save_requests=self.save_requests, save_writes=self.save_writes,
                          event=event, movie=event == "Demo102_0", overlay_menu=False)
             if not self.legacy_state:
-                state.update(title=self._world_at == math.inf,
+                state.update(draw=self.draw, title=self._world_at == math.inf,
                              loading=now < self._world_at < math.inf or bool(self.story and self.story.loading))
                 if now >= self._world_at:
                     state.update(life=self.life, max_life=self.max_life)
@@ -1029,6 +1031,8 @@ class FakeGame:
                 self._stick_origin = self.x, self.z
                 self._stepped_frames = self._free_frames = 0
         elif name == "shot":
+            if not self.draw:
+                raise ValueError("Cannot take a screenshot with drawing off")
             filename, = args
             if Path(filename).name != filename:
                 raise ValueError("Expected a bare filename")

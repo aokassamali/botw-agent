@@ -39,6 +39,31 @@ def _fail(reason, **info):
     return Status(True, False, reason, info)
 
 
+def _health(life):
+    return dict(life_before=life, life_after=life, life_lost=0, hits=[])
+
+
+def _record_life(ctx):
+    """Timestamp each loss at the first hold showing it, including death before the zero reading."""
+    life = 0 if ctx.link.dead else ctx.link.life
+    if "life_before" not in ctx.info:
+        ctx.info.update(_health(life))
+    previous = ctx.info["life_after"]
+    if life is not None:
+        ctx.info["life_after"] = life
+        if previous is not None and life < previous:
+            lost = previous - life
+            ctx.info["hits"].append(dict(frame=ctx.frames, quarters=lost))
+            ctx.info["life_lost"] += lost
+            return lost
+    return 0
+
+
+def _enemies(ctx):
+    return [dict(id=t.id, distance=t.distance) for t in ctx.snapshot.things
+            if t.kind == "enemy" and (t.life or 0) > 0]
+
+
 class Scripted(Skill):
     """Keep sequence state between ticks, including across a dialogue interruption."""
 
@@ -192,11 +217,18 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
     def trace(record):
         # The route clock excludes rests and interactions. Keep the action
         # clock alongside it for comparison with individual walking steps.
-        ctx.skill.trace(dict(record, action_frame=ctx.frames, slowed_frames=ctx.slowed_frames))
+        ctx.skill.last_trace = ctx.frames
+        ctx.skill.trace(dict(record, action_frame=ctx.frames, slowed_frames=ctx.slowed_frames,
+                             life=ctx.link.life, mode=ctx.link.mode, cold_damage=ctx.info.get("cold_damage", 0)))
 
     route = Route(ctx.game, x, z, arrival=arrival, goal_y=y, avoid_enemies=avoid_enemies,
                   trace=trace if ctx.skill.trace else None, measure_turns=True)
     climber = Journey.resume(route, ctx.skill.args["target"], ctx.link.position) if remember else Climber(route)
+    if remember:
+        ctx.skill.route = route
+        exposure = route.hazards.air.exposure
+        exposure.observe(ctx.snapshot)
+        ctx.info["cold_damage"] = exposure.damage
     unrecorded = remember and ctx.link.mode == "climb" and climber.target is None
     if unrecorded:
         climber.seek_rest(ctx)
@@ -219,11 +251,31 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
     blocker = None
     blocked_steps = set()
     last_brake = None
+    backoff = []
+    backoff_until = None
+
+    def retreat_once():
+        nonlocal backoff_until
+        if (not remember or backoff_until is not None or not ctx.remaining or mode != "ground"
+                or hazards.active or watch.guards or climber.wall):
+            return False
+        backoff.extend(route.backoff(ctx.link.position))
+        if not backoff:
+            return False
+        backoff_until = frame + 120
+        route.via = None
+        path.clear()
+        blocked_steps.clear()
+        if route.trace:
+            route.trace(dict(frame=frame, position=ctx.link.position, goal=route.goal,
+                             outcome="back off and replan", trail=backoff.copy()))
+        return True
 
     def blocked(reason):
         if blocker and reason == "no route":
             return _fail(reason, why="object blocking the path", object=blocker)
-        if air.failed:
+        if air.failed or (not air.can_enter and route.fine and air.blocked(route.fine)):
+            reason = "hazard"
             why = "too cold to continue"
         elif hazards.ice:
             why = "freezing water on the route"
@@ -325,6 +377,8 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
         if air.failed:
             return blocked("hazard")
         if air.returning:
+            if air.exposure.exit_blocked(ctx.link):
+                return _fail("hazard", why="too cold to continue", cold_exit_blocked=True)
             climb_since = None
             climber.wall = None
             if mode == "climb":
@@ -337,6 +391,9 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
             yield ctx.advance(4, *commands, retreat=True)
             continue
         if air.wait_until is not None and not watch.visible:
+            if (air.reserve_stop and not ctx.remaining and mode == "ground"
+                    and not ctx.link.cold and ctx.link.temperature is not None):
+                return _fail("hazard", why="too cold to continue")
             n = min(16, air.wait_until - ctx.link.game_frame)
             yield ctx.advance(n, "stick l 0 0", "release b", retreat=ctx.link.cold or ctx.link.temperature is None)
             continue
@@ -449,6 +506,23 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
                     return blocked("no route")
                 continue
 
+        if backoff:
+            while backoff and math.dist((px, pz), backoff[0][::2]) <= 0.5:
+                backoff.pop(0)
+            if (backoff and mode == "ground" and frame < backoff_until and not watch.guards
+                    and not air.entry and not hazards.freezing):
+                walk.steer_toward(ctx.game, *backoff[0][::2], frames=4, strength=0.65)
+                walking_since = frame
+                step = ctx.advance(4, "release b", replan=True)
+                if step.info.get("brake"):
+                    backoff.clear()
+                yield step
+                continue
+            backoff.clear()
+            anchor, check = ctx.link.position, frame
+            route.via = None
+            path.clear()
+
         if frame - check >= 30:
             # Small ground gains count here too. Otherwise the local check
             # can block every exit while Link is still inching forward.
@@ -486,7 +560,8 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
         if wrong_level and not any(abs(y - h) < abs(y - py) for _, h, _ in path):
             replan = True
         if replan:
-            enemies = [(px + t.position[0], pz + t.position[2]) for t in ctx.snapshot.things if t.ordinary_enemy]
+            enemies = [(px + t.position[0], pz + t.position[2]) for t in ctx.snapshot.things
+                       if t.ordinary_enemy and t.life != 0]
             path = route.path(ctx.link.position, frame, enemies=enemies)
             planned = frame
             if watch.guards and watch.memory.failure and mode == "ground":
@@ -567,6 +642,8 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
                 continue
             if air.turn_back():
                 continue
+            if retreat_once():
+                continue
             return blocked("hazard" if hazards.active and mode == "ground" else "no route")
         if mode == "ground" and approach <= 4 and rise > MIN_RISE and enemy_nearby(ctx):
             return _fail("no route", why="enemy nearby")
@@ -579,7 +656,7 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
             continue
 
         if remember and mode == "ground":
-            blocker = route.walking.check(ctx.game, ctx.link.position, (ax, az))
+            blocker = route.walking.check(ctx.game, ctx.link.position, (ax, az), ignored=route.ignored_objects)
             if blocker:
                 first = path[0][::2]
                 if route.trace:
@@ -589,12 +666,15 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
                 # path first. Blocking a whole cell here also forbids both
                 # diagonals beside it, even when they clear a thin object.
                 if first in blocked_steps:
+                    if retreat_once():
+                        continue
                     return blocked("no route")
                 blocked_steps.add(first)
                 path.clear()
                 continue
             blocked_steps.clear()
             planned_top = ay if approach <= 4 or ay - py > 0.25 * length else None
+            ctx.skill.short_top = py + rise if approach <= 4 and rise else planned_top
 
         # Short strides near a turn and when fine positioning for a pickup.
         n = air.stride(ctx.link.game_frame, 8 if min(distance, length) > 4 else 4)
@@ -638,7 +718,7 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
                                  aim=(ax, az), edge=edge, drop=step.info["drop"]))
             # A substituted goal can ignore the exclusion. Do not spend
             # the budget issuing the same unsafe step from a standstill.
-            if last_brake == edge:
+            if last_brake == edge and not retreat_once():
                 return _fail("no route", **step.info)
             last_brake = edge
             path.clear()
@@ -666,6 +746,76 @@ class GoTo(Scripted):
             raise ValueError("Expected x and z or a target")
         super().__init__(x=x, z=z, y=y, arrival=arrival, target=target, avoid_enemies=avoid_enemies)
 
+    def start(self, ctx):
+        self.route = self.short_top = self.escape_up = None
+        self.hurt = False
+        self.last_trace = ctx.frames
+        _record_life(ctx)
+        super().start(ctx)
+
+    def after_step(self, ctx, previous):
+        # This also runs in nested walks, while mounting a trunk, and
+        # during cutscenes where the walking generator is suspended.
+        if ctx.target is None or not self.route:
+            return
+        route = self.route
+        link = ctx.link
+        air = route.hazards.air
+        lost = _record_life(ctx)
+        cold = air.exposure.observe(ctx.snapshot, previous, lost)
+        ctx.info["cold_damage"] = air.exposure.damage
+        if lost > cold and not self.hurt:
+            self.hurt = True
+            self.recover_until = ctx.frames + PITCH_OVERRUN
+        if not self.trace or (not lost and ctx.frames - self.last_trace < 60):
+            return
+        self.last_trace = ctx.frames
+        climber = ctx.game.journey.climber
+        if link.event or link.movie or link.loading:
+            phase = "event"
+        elif self.crossing:
+            phase = "trunk"
+        elif route.watch.line:
+            phase = "Guardian crossing"
+        elif air.returning:
+            phase = "cold retreat"
+        elif climber.wall:
+            phase = "pitch"
+        elif link.mode == "ground" and not link.moving:
+            phase = "standing"
+        else:
+            phase = link.mode
+        self.trace(dict(frame=ctx.frames, action_frame=ctx.frames, game_frame=link.game_frame,
+                        phase=phase, mode=link.mode, event=link.event, position=link.position,
+                        goal=route.goal, destination=route.hazards.destination, stamina=link.stamina,
+                        life=link.life, lost=lost, hurt=self.hurt, cold_hit=cold, cold_damage=air.exposure.damage,
+                        cold_since=air.exposure.since, cold_retreat=air.returning, reserve_stop=air.reserve_stop,
+                        cold_visits=air.visits, cold_marks=[vars(m) for m in air.marks],
+                        temperature=link.temperature, enemies=_enemies(ctx)))
+
+    def tick(self, ctx):
+        if not self.hurt:
+            return super().tick(ctx)
+        link = ctx.link
+        if link.mode == "ground" or ctx.frames >= self.recover_until:
+            return _fail("no route", why="hurt")
+        ctx.pitch_deadline = self.recover_until
+        if link.mode == "climb":
+            climber = ctx.game.journey.climber
+            if climber.wall and climber.target:
+                return climber.interrupted(ctx)
+            foot = self.route.shore
+            if self.escape_up is None:
+                height = link.position[1]
+                self.escape_up = (self.short_top is not None and foot is not None
+                                  and self.short_top - height < height - foot[1])
+            commands = ("stick l 0 1 4",) if self.escape_up else _climb_back(ctx, foot)
+            return ctx.advance(4, *commands)
+        if link.mode == "swim":
+            walk.steer_toward(ctx.game, *self.route.swim(link.position), frames=4)
+            return ctx.advance(4, "release b", retreat=True)
+        return ctx.advance(4, "stick l 0 0", "release b")
+
     def script(self, ctx, x, z, y, arrival, target, avoid_enemies):
         self.crossing = self.trunk_target = None
         if target is not None:
@@ -682,9 +832,16 @@ class GoTo(Scripted):
                                      height_tolerance=arrival, remember=True))
 
     def finish(self, ctx, status):
+        _record_life(ctx)
+        ctx.info.setdefault("cold_damage", 0)
         ctx.info.setdefault("guardian_sight_frames", 0)
         if getattr(self, "crossing", None):
             self.crossing.finish(ctx, status)
+        if getattr(self, "hurt", False) and not ctx.link.dead:
+            if ctx.info.get("outcome") == "fell":
+                ctx.info["fall"] = status.info.get("why")
+            status.success, status.reason = False, "no route"
+            status.info.update(why="hurt", enemies=_enemies(ctx))
         journey = ctx.game.journey
         if journey and ctx.target is not None:
             if not status.success and journey.sight.failed_crossing:
@@ -715,7 +872,7 @@ class GoTo(Scripted):
             status.info["why"] = status.info["wall"]
         arrival = self.args["arrival"]
         if (status.reason == "no route" and "landing" not in status.info
-                and status.info.get("why") not in ("enemy nearby", "no progress") and distance <= arrival
+                and status.info.get("why") not in ("enemy nearby", "hurt", "no progress") and distance <= arrival
                 and height is not None and abs(height) > arrival):
             direction = "above" if height > 0 else "below"
             why = f"target is {round(abs(height), 1):g} {direction}, no way found from here"
@@ -982,26 +1139,10 @@ class Fight(Scripted):
             raise ValueError("leave_at must be a nonnegative number of quarter hearts")
         super().__init__(target=target, leave_at=leave_at)
 
-    @staticmethod
-    def health(life):
-        return dict(life_before=life, life_after=life, life_lost=0, hits=[])
-
-    def _record_life(self, ctx):
-        # A death event can precede the zero reading. Hits are timestamped
-        # at the first hold showing the loss, relative to this fight.
-        life = 0 if ctx.link.dead else ctx.link.life
-        if "life_before" not in ctx.info:
-            ctx.info.update(self.health(life))
-        previous = ctx.info["life_after"]
-        if life is not None:
-            if previous is not None and life < previous:
-                lost = previous - life
-                ctx.info["hits"].append(dict(frame=ctx.frames, quarters=lost))
-                ctx.info["life_lost"] += lost
-            ctx.info["life_after"] = life
+    health = staticmethod(_health)
 
     def tick(self, ctx):
-        self._record_life(ctx)
+        _record_life(ctx)
         if ctx.link.life is not None and ctx.link.life <= self.args["leave_at"]:
             live = [t for t in ctx.snapshot.things if t.kind == "enemy" and (t.life or 0) > 0]
             target = ctx.info.get("enemy", self.args["target"])
@@ -1009,13 +1150,13 @@ class Fight(Scripted):
                 enemy = _actor(ctx, target)
                 if enemy and enemy.kind == "enemy":
                     ctx.info["enemy_life"] = enemy.life
-                return _fail("low life", enemies=[dict(id=t.id, distance=t.distance) for t in live])
+                return _fail("low life", enemies=_enemies(ctx))
         return super().tick(ctx)
 
     def finish(self, ctx, status):
         # A lethal blow or an interrupted action can end the runner
         # without another call to tick.
-        self._record_life(ctx)
+        _record_life(ctx)
 
     def script(self, ctx, target, leave_at):
         if target is None:

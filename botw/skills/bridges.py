@@ -400,7 +400,6 @@ class Crossing:
         ctx.info["returned_to_rim"] = returned
         if self.life_before is not None and ctx.link.life is not None:
             lost = max(0, self.life_before - ctx.link.life)
-            ctx.info.update(life_before=self.life_before, life_after=ctx.link.life, life_lost=lost)
             if lost:
                 why += f", lost {lost / 4:g} {'heart' if lost == 4 else 'hearts'}"
         if not ctx.link.dead:

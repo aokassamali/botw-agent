@@ -144,6 +144,7 @@ class GameConfig:
     press_interval: float = 1.5
     poll_interval: float = 1
     control_stdio: bool = False  # Private command and reply pipes for FakeGame.
+    draw: bool = True  # The Vulkan runtime still needs a display with drawing off.
 
     def __post_init__(self):
         self.root = Path(self.root).resolve()
@@ -154,6 +155,8 @@ class GameConfig:
             self.app_command = [str(self.root / "squashfs-root/AppRun"), "run"]
         if self.step <= 0:
             raise ValueError("step must be positive")
+        if not isinstance(self.draw, bool):
+            raise ValueError("draw must be a boolean")
 
     def environment(self, save_dir: Path) -> dict[str, str]:
         env = dict(os.environ)
@@ -169,6 +172,7 @@ class GameConfig:
             SAVAGEWIND_NO_LAUNCHER="1",
             SAVAGEWIND_HIDDEN="1",
             SAVAGEWIND_NO_AUDIO="1",
+            SAVAGEWIND_NO_DRAW="0" if self.draw else "1",
             SAVAGEWIND_DEBUG_FIXED_STEP=str(self.step),
         )
         for name, value in {
@@ -684,6 +688,14 @@ class Game:
         replies = self.ask_many([self._ray_command(part, False)[0] for part in parts])
         return [hit for reply, part in zip(replies, parts) for hit in self._ray_hits(reply, len(part))]
 
+    def check_draw(self, state, *, require=False):
+        """Old builds always draw. A comparison needs explicit proof in both runs."""
+        if "draw" not in state:
+            if require or not self.config.draw:
+                raise GameError("No state.draw field. Drawing control requires port patch 0012")
+        elif state["draw"] is not self.config.draw:
+            raise GameError(f"Requested draw={self.config.draw}, got state.draw={state['draw']!r}")
+
     def enter_world(self, timeout=300):
         start = self._started or time.monotonic()
         deadline = time.monotonic() + timeout
@@ -697,6 +709,7 @@ class Game:
         self.data("set vsync off", timeout=command_timeout())
         self.data("set fps 360", timeout=command_timeout())
         state = self.data("state", timeout=command_timeout())
+        self.check_draw(state)
         if "title" in state and "loading" in state:
             next_press = 0
             while True:
@@ -751,6 +764,7 @@ class Game:
         save_requests (control requests dispatched) and save_writes (all save-file writes).
         Patch 0006 adds title, loading, and life/max_life in quarter hearts when known.
         Patch 0010 adds temp (air temperature at Link) and zone when readable.
+        Patch 0012 adds draw (whether the runtime draws images).
         """
         return self.data("state")
 
@@ -817,6 +831,8 @@ class Game:
         return self.data(f"look {yaw} {pitch}")
 
     def screenshot(self, path, timeout=10) -> Path:
+        if not self.config.draw:
+            raise GameError("Cannot take a screenshot with drawing off")
         dest = Path(path)
         dest.parent.mkdir(parents=True, exist_ok=True)
         src = self.config.data_dir / f"shot_{uuid.uuid4().hex}.png"

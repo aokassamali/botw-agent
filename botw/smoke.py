@@ -1,6 +1,7 @@
 """Check a single game or run a supervised group with --copies N."""
 
 import argparse
+import ctypes
 import json
 import math
 import os
@@ -912,7 +913,8 @@ def _report_recording(recorder, result):
 
 def _check_pool(config, args, stack, entry):
     pool = SavePool(config.root / "pool")
-    if args.fake and entry == "plateau-start" and entry not in pool.names():
+    practice = entry == "plateau-start" or (entry == "plateau-open" and args.check == "movement")
+    if args.fake and practice and entry not in pool.names():
         # Give a standalone fake check its own temporary practice save.
         pool = SavePool(stack.enter_context(tempfile.TemporaryDirectory()))
         seed = Game(replace(config, base_save_dir=None, warp="plateau"))
@@ -923,6 +925,87 @@ def _check_pool(config, args, stack, entry):
         finally:
             seed.stop()
     return pool
+
+
+def _process_clock(pid):
+    """POSIX CPU clock for all threads of the running game, including Vulkan workers."""
+    # AppRun execs the port in place. /proc/<pid>/stat ticks are too coarse for short runs.
+    clock = ctypes.c_int()
+    error = ctypes.CDLL(None).clock_getcpuclockid(pid, ctypes.byref(clock))
+    if error:
+        raise GameError(f"Cannot read CPU clock for pid {pid}: {os.strerror(error)}")
+    return clock.value
+
+
+def _movement_rates(frames, wall_seconds, cpu_seconds):
+    if not (wall_seconds > 0 and cpu_seconds > 0):
+        raise GameError(f"Invalid movement timing ({wall_seconds} wall seconds, {cpu_seconds} CPU seconds)")
+    return dict(wall_seconds=wall_seconds, cpu_seconds=cpu_seconds, cores=cpu_seconds / wall_seconds,
+                fps=frames / wall_seconds, fps_per_core=frames / cpu_seconds)
+
+
+def _compare_movement(movement, errors):
+    drawn, undrawn = movement["drawn"], movement["undrawn"]
+    movement["gain"] = undrawn["fps_per_core"] / drawn["fps_per_core"]
+    reference = drawn["distance"]
+    if reference < 2:
+        errors.append("drawn run did not cover 2 units")
+        return
+    difference = movement["relative_difference"] = abs(undrawn["distance"] - reference) / reference
+    if difference > 0.01 and not math.isclose(difference, 0.01, abs_tol=1e-12):
+        errors.append(f"distance difference {difference:.4%} exceeds 1% of the drawn distance")
+
+
+def _movement_run(game):
+    metrics = dict(pid=game.pid)
+    held = _step(game, 0, metrics)
+    game.release()
+    game.look(90, -10)  # East along the open ground from plateau-open.
+    start = _step(game, 60, metrics, held)
+
+    def position(frame):
+        state, pos = game.ask_many(["state", "pos"])
+        game.check_draw(state, require=True)
+        if (state["game_frame"] != frame or state.get("game_menu") or state.get("loading")
+                or state.get("movie") or state.get("event") or state.get("life") == 0):
+            raise GameError(f"Expected uninterrupted play at game frame {frame}, got {state}")
+        metrics["draw"] = state["draw"]
+        return pos
+
+    origin = position(start)
+    metrics["origin"] = [origin[k] for k in ("x", "y", "z")]
+    game.stick("l", 0, 1, REFERENCE_FRAMES)
+    # Time just the held-to-held update block. Both counters exclude boot and loading.
+    clock = _process_clock(game.pid)
+    cpu = time.clock_gettime_ns(clock)
+    wall = time.monotonic_ns()
+    end = _step(game, REFERENCE_FRAMES, metrics, start)
+    wall = time.monotonic_ns() - wall
+    cpu = time.clock_gettime_ns(clock) - cpu
+    endpoint = position(end)
+    metrics.update(start_frame=start, end_frame=end, endpoint=[endpoint[k] for k in ("x", "y", "z")],
+                   distance=_horizontal_distance(metrics["origin"], endpoint))
+    metrics.update(_movement_rates(end - start, wall / 1e9, cpu / 1e9))
+    return metrics
+
+
+def _check_movement(config, args, result):
+    entry = args.start or "plateau-open"
+    movement = result["movement"] = dict(start=entry, frames=REFERENCE_FRAMES)
+    with ExitStack() as stack:
+        pool = _check_pool(config, args, stack, entry)
+        for mode, draw in (("drawn", True), ("undrawn", False)):
+            game = pool.start(entry, replace(config, draw=draw), timeout=3 if args.fake else 300,
+                              connect_timeout=3 if args.fake else 180)
+            try:
+                m = movement[mode] = _movement_run(game)
+                report(f"{mode} (draw={m['draw']})  {REFERENCE_FRAMES} frames  {m['distance']:.4f} units  "
+                       f"{m['wall_seconds']:.6f} wall s  {m['cpu_seconds']:.6f} CPU s  {m['cores']:.2f} cores  "
+                       f"{m['fps']:.2f} game fps  {m['fps_per_core']:.2f} fps/core")
+            finally:
+                stop_game(game, result)
+
+    _compare_movement(movement, result["errors"])
 
 
 def _check_copies(config, args, result):
@@ -955,7 +1038,8 @@ def run_checks(config, args):
     if check_step:
         metrics = result["step"] = dict(fixed_step=config.step, speed_tolerance=args.speed_tolerance,
                                         cut_tolerance=args.cut_tolerance, unparked_frames=[], launches=[])
-    report(f"Build: {build}  Command: {shlex.join(config.app_command)}")
+    if check != "movement":
+        report(f"Build: {build}  Command: {shlex.join(config.app_command)}")
     if not args.fake and not Path(config.app_command[0]).is_file():
         result["errors"].append(f"Launcher not found: {config.app_command[0]}")
         return result
@@ -972,6 +1056,9 @@ def run_checks(config, args):
     display = Compositor(config)
     try:
         display.start()
+        if check == "movement":
+            _check_movement(config, args, result)
+            return result
         if check == "record":
             _check_record(config, args, result)
             return result
@@ -993,7 +1080,7 @@ def run_checks(config, args):
                 result["walk_distance"] = round(distance, 3)
                 if not math.isfinite(distance) or distance < 2:
                     result["errors"].append("walk check requires at least 2 units")
-            if check != "surroundings" or getattr(args, "shot", None):
+            if config.draw and (check != "surroundings" or getattr(args, "shot", None)):
                 result["screenshot_ok"] = check_shot(game, args.shot or config.scratch_dir / "smoke.png")
                 if not result["screenshot_ok"]:
                     result["errors"].append("empty screenshot")
@@ -1053,13 +1140,15 @@ def compare_baseline(result, path, tolerance):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", choices=("smoke", "step", "surroundings", "saves", "record"), default="smoke")
+    parser.add_argument("--check", choices=("smoke", "step", "surroundings", "saves", "record", "movement"),
+                        default="smoke", help="movement compares a drawn and an undrawn run from the same save")
     parser.add_argument("--build", choices=("release", "ours"), default="release")
+    parser.add_argument("--no-draw", action="store_true", help="Disable drawing at launch (port patch 0012)")
     parser.add_argument("--minutes", type=float, help="Duration in minutes (default 10 for record, 5 with --copies, else 2)")
     parser.add_argument("--copies", type=int, help="Run a supervised group of N games")
     parser.add_argument("--episode-frames", type=int, help="Game frames per episode in --copies (default 1200)")
     parser.add_argument("--cpus-per-copy", type=int, help="Assign this many CPUs per game in --copies")
-    parser.add_argument("--start", help="Pool entry for --copies or --check record (default plateau-start)")
+    parser.add_argument("--start", help="Pool entry for copies, record or movement (movement defaults to plateau-open)")
     parser.add_argument("--seed", type=int, default=0, help="Random action seed for --copies or --check record")
     parser.add_argument("--no-inject", action="store_true", help="Skip failure injection in --copies")
     parser.add_argument("--warmup", type=float, metavar="SECONDS",
@@ -1098,9 +1187,11 @@ def main(argv=None):
         args.check = "copies"
     elif args.no_inject or args.cpus_per_copy is not None or args.episode_frames is not None:
         parser.error("--no-inject, --episode-frames and --cpus-per-copy require --copies")
-    if args.start is not None:
-        if args.check not in ("copies", "record"):
-            parser.error("--start requires --copies or --check record")
+    if args.shot and (args.no_draw or args.check == "movement"):
+        parser.error("Cannot take a screenshot with drawing off")
+    if args.start is not None or args.check == "movement":
+        if args.check not in ("copies", "record", "movement"):
+            parser.error("--start requires --copies, --check record or --check movement")
         if any(v is not None for v in (args.warp, args.time, args.weather, args.save)):
             parser.error("Choose --start or a base-save scene")
     if args.keep_pool_entry is not None and args.check != "saves":
@@ -1122,13 +1213,15 @@ def main(argv=None):
     if not math.isfinite(args.cut_tolerance) or args.cut_tolerance < 0:
         parser.error("--cut-tolerance must be finite and nonnegative")
     options = dict(warp=args.warp, time=args.time, weather=args.weather, step=args.step,
-                   cpus=args.cpus, gpu=args.gpu)
+                   cpus=args.cpus, gpu=args.gpu, draw=not args.no_draw)
     if args.fake:
         # A single ephemeral port does not reserve the next N ports for
         # parallel launches. Each pipe is tied to its own child's ready line.
         if args.copies and args.port is None:
             options["control_stdio"] = True
-        if args.check not in ("saves", "record") and args.save is None and args.warp is None:
+        if args.check == "movement":
+            options["extra_env"] = {"BOTW_FAKE_SCENE": "plateau-open"}
+        elif args.check not in ("saves", "record") and args.save is None and args.warp is None:
             options["warp"] = "plateau"
         with tempfile.TemporaryDirectory() as tmp:
             config = fake_config(args.root or tmp, port=args.port, base_save_dir=args.save, **options)
@@ -1154,7 +1247,13 @@ def main(argv=None):
     walk_value = "n/a" if result["walk_distance"] is None else f"{result['walk_distance']} units"
     world = "n/a" if result["time_to_world"] is None else f"{result['time_to_world']} s"
     leftover = "yes" if result["leftover_processes"] else "no"
-    if args.check == "copies":
+    if args.check == "movement":
+        if result["passed"]:
+            m = result["movement"]
+            report(f"MOVEMENT PASS  distance difference {m['relative_difference']:.4%}  "
+                   f"fps/core gain {m['gain']:.2f}x")
+            return 0
+    elif args.check == "copies":
         report(f"Summary: {args.copies} copies, leftover processes {leftover}")
     elif args.check == "step":
         report(f"Summary: launches {len(result['step']['launches'])}, leftover processes {leftover}")

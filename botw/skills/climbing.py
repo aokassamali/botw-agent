@@ -119,6 +119,7 @@ class Climber:
         if self.route.trace:
             blocked = self.blocked_at or here
             self._trace(ctx, outcome="no route", blocked_at=self.wall.centre(blocked),
+                        relaxed=self.route.relaxed.copy(),
                         disconnected=self.wall.disconnected(blocked))
         why = "wall too tall, no reachable ledge found"
         if self.wall.attempts:
@@ -503,14 +504,15 @@ class Climber:
         wall = self.wall
         available = {self.source, *self.trail, *wall.landings}
         for p in sorted(available, key=here.travel):
-            if p == self.target and reason in ("low stamina", "pitch deadline"):
+            if p == self.target and reason in ("low stamina", "pitch deadline", "hurt"):
                 # Already steering at the nearest rest. A turn would spend even more.
                 return
             if p == self.target or here.travel(p) > wall.reach:
                 continue
             if p == self.source or p in self.trail or wall.connected(here, p):
                 self._trace(ctx, pitch=self.pitch, outcome=reason, recovery=wall.centre(p))
-                wall.missed.append((self.source, self.target))
+                if reason != "hurt":
+                    wall.missed.append((self.source, self.target))
                 self.target = p
                 self.chain = (p,)
                 self.vertical = 1 if p.y > here.y else -1
@@ -518,6 +520,14 @@ class Climber:
                 self.recovering = True
                 self.closest = math.inf
                 return
+
+    def interrupted(self, ctx):
+        """Finish only the shorter leg to a known rest after taking damage."""
+        here = self.wall.local(ctx.link.position)
+        if not self.recovering:
+            self._recover(ctx, here, "hurt")
+            self.recovering = True
+        return self._steer(ctx, here)
 
     def _steer(self, ctx, here):
         if not self.attached:
@@ -628,9 +638,10 @@ class Climber:
                 return Status(True, False, "budget")
             if mode == "ground" and not self.trail and self.wall.at_base(here):
                 x, _, z = ctx.link.position
-                enemies = [(x + t.position[0], z + t.position[2]) for t in ctx.snapshot.things if t.ordinary_enemy]
+                enemies = [(x + t.position[0], z + t.position[2]) for t in ctx.snapshot.things
+                           if t.ordinary_enemy and t.life != 0]
                 if self.route.detour_wall(ctx.link.position, (self.wall.fx, self.wall.fz), frame, enemies):
-                    self._trace(ctx, outcome="wall detour", via=self.route.via)
+                    self._trace(ctx, outcome="wall detour", via=self.route.via, relaxed=self.route.relaxed.copy())
                     self.wall = None
                     return None
             return self._stop(ctx, here)

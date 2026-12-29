@@ -4,6 +4,7 @@ import heapq
 import math
 
 from ..game import Ground
+from .footing import DANGER_DROP
 
 
 # Route choices for descents and the cost of climbing back out.
@@ -49,7 +50,7 @@ def hits_object(start, end, objects):
 
 def plan(grid: Ground, x, z, *, blocked=(), max_stamina=1000, avoid=(),
          flooded=(), objects=(), sight=(), sight_limit=0, arrival=0, goal_y=None,
-         failed_drops=(), old_spikes=()) -> list[tuple[float, float, float]]:
+         failed_drops=(), old_spikes=(), relax_descent=False) -> list[tuple[float, float, float]]:
     """Return world (x,y,z) waypoints after the centre, or [] if no cell makes progress.
 
     Aim at the nearest point on this grid. When obstructed, prefer the closest
@@ -59,7 +60,7 @@ def plan(grid: Ground, x, z, *, blocked=(), max_stamina=1000, avoid=(),
     """
     return _search(grid, x, z, blocked, max_stamina, avoid, flooded, coarse=False, objects=objects,
                    sight=sight, sight_limit=sight_limit, arrival=arrival, goal_y=goal_y,
-                   failed_drops=failed_drops, old_spikes=old_spikes)
+                   failed_drops=failed_drops, old_spikes=old_spikes, relax_descent=relax_descent)
 
 
 def plan_coarse(grid: Ground, x, z, *, blocked=(), max_stamina=1000, avoid=(),
@@ -99,9 +100,11 @@ def climb_ahead(origin, path):
 
 
 def _search(grid, x, z, blocked, max_stamina, avoid, flooded, *, coarse, objects=(),
-            sight=(), sight_limit=0, arrival=0, goal_y=None, failed_drops=(), old_spikes=()):
+            sight=(), sight_limit=0, arrival=0, goal_y=None, failed_drops=(), old_spikes=(), relax_descent=False):
     n, s, mid = grid.n, grid.spacing, grid.n // 2
-    max_drop = 3 * s if coarse else MAX_DROP
+    max_drop = DANGER_DROP if relax_descent else MAX_DROP
+    if coarse:
+        max_drop = min(3 * s, DANGER_DROP)
     max_climb = pitch_reach(max_stamina)
     max_rise = min(max_climb, 3 * s) if coarse else max_climb
     heights = grid.heights

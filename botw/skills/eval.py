@@ -88,7 +88,50 @@ def _trials(group, waypoints, waypoint_set):
     return [("pickup and equip",), ("Old Man",), ("eat",), ("look around",)]
 
 
-def _trial(game, recorder, group, name, *goal, trace=None):
+def _waypoint(game, goal, limit, recorder, observer, trace, fight):
+    """Share one active-frame allowance across all walks and encounters."""
+    spent = fights = 0
+    fighting = False
+    last_empty = None
+    while True:
+        skill = Fight() if fighting else GoTo(*goal, arrival=5)
+        if fighting:
+            fights += 1
+        if trace:
+            def record(data, offset=spent):
+                trace(dict(data, waypoint_frame=offset + data.get("action_frame", data.get("frame", 0))))
+            skill.trace = record
+        result = run(game, skill, budget_frames=limit - spent, recorder=recorder, observer=observer)
+        spent += result.active_frames
+        if trace and fighting:
+            trace(dict(waypoint_frame=spent, fight=fights, reason=result.reason, info=result.info))
+        if result.snapshot.link.dead:
+            break
+        if spent > limit:
+            if result.success:
+                result.success, result.reason = False, "budget"
+            break
+        if fighting:
+            if not result.success and result.reason != "no target":
+                break
+            # The attacker may have disappeared. Try walking once without
+            # looping on a pair of zero-frame refusals.
+            if result.reason == "no target":
+                if last_empty == spent:
+                    break
+                last_empty = spent
+            fighting = False
+        elif fight and not result.success and result.info.get("why") in ("enemy nearby", "hurt"):
+            fighting = True
+        else:
+            break
+        if spent >= limit:
+            result.success, result.reason = False, "budget"
+            break
+    return result, spent, fights
+
+
+def _trial(game, recorder, group, name, *goal, trace=None, fight=True):
     rate = game.config.step
     if name == "eat":
         game.data("give Item_Fruit_A 3")
@@ -114,9 +157,10 @@ def _trial(game, recorder, group, name, *goal, trace=None):
 
     if group == "waypoints":
         x, z, y = goal
-        result = play(GoTo(x, z, y, arrival=5), waypoint_limit(initial.link.position, x, z, y))
+        limit = waypoint_limit(initial.link.position, x, z, y)
+        result, frames, count = _waypoint(game, goal, int(limit * rate), recorder, observer, trace, fight)
         px, _, pz = result.snapshot.link.position
-        detail = f"{math.hypot(px - x, pz - z):.2f} units left"
+        detail = f"{math.hypot(px - x, pz - z):.2f} units left, fights {count}"
     elif group == "fights":
         result = play(Fight(), 120)
         enemy = next((t for t in result.snapshot.things if t.id == result.info.get("enemy")), None)
@@ -144,6 +188,8 @@ def _trial(game, recorder, group, name, *goal, trace=None):
     link = result.snapshot.link
     row = dict(group=group, name=name, success=result.success, reason=result.reason,
                seconds=frames / rate, limit=limit, mode=link.mode, life=link.life, detail=detail)
+    if group == "waypoints":
+        row["fights"] = count
     if group == "waypoints" and not result.success:
         if result.info.get("why"):
             row["why"] = result.info["why"]
@@ -166,14 +212,14 @@ def _trace(file, trial, data):
     print(line, file=file, flush=True)
 
 
-def evaluate(config, *, only=None, waypoints=None, waypoint_set="original", fake=False, trace=None):
+def evaluate(config, *, only=None, waypoints=None, waypoint_set="original", fake=False, trace=None, fight=True):
     if waypoints:
         only = "waypoints"
     groups = {"plateau-open": ["waypoints", "extras"], "fight-start": ["fights"]}
     episodes = []
     display = Compositor(config)
     meta = dict(label="skills-scripted", step=config.step, build="fake" if fake else "ours", waypoint_set=waypoint_set,
-                start=[entry for entry, tasks in groups.items() if not only or only in tasks])
+                waypoint_fights=fight, start=[entry for entry, tasks in groups.items() if not only or only in tasks])
     recorder = Recorder(config.root / "runs", meta)
     print(f"Run folder {recorder.run_dir}", flush=True)
     try:
@@ -197,7 +243,7 @@ def evaluate(config, *, only=None, waypoints=None, waypoint_set="original", fake
                             row = dict(group=group, name=trial[0], success=False, reason="reset failed",
                                        seconds=0, limit=0, mode="unknown", life=None, detail=str(exc))
                         else:
-                            row = _trial(game, recorder, group, *trial, trace=write)
+                            row = _trial(game, recorder, group, *trial, trace=write, fight=fight)
                         episodes.append(row)
                         if write:
                             write({"end": row})
@@ -219,6 +265,9 @@ def evaluate(config, *, only=None, waypoints=None, waypoint_set="original", fake
         rows = [row for row in episodes if row["group"] == group]
         totals[group] = sum(row["success"] for row in rows)
         if rows:
+            if group == "waypoints":
+                solo = sum(row["success"] and not row["fights"] for row in rows)
+                print(f"waypoints without a fight {solo}/{len(rows)}")
             print(f"{group} {totals[group]}/{len(rows)}")
     return None if only else passed(totals["waypoints"], totals["fights"])
 
@@ -235,6 +284,7 @@ def main(argv=None):
     parser.add_argument("--root", type=Path)
     parser.add_argument("--trace", type=Path, help="write route scans and trial results as JSON lines")
     parser.add_argument("--fake", action="store_true", help="exercise the evaluator on synthetic scenes")
+    parser.add_argument("--no-fights", action="store_true", help="Do not fight and resume during waypoint trials")
     args = parser.parse_args(argv)
     if args.waypoint and args.only not in (None, "waypoints"):
         parser.error("--waypoint requires a waypoint run")
@@ -249,7 +299,7 @@ def main(argv=None):
     try:
         with args.trace.open("w", encoding="utf-8") if args.trace else nullcontext() as trace:
             ok = evaluate(config, only=args.only, waypoints=args.waypoint, waypoint_set=args.waypoint_set,
-                          fake=args.fake, trace=trace)
+                          fake=args.fake, trace=trace, fight=not args.no_fights)
     except (GameError, OSError, ValueError) as exc:
         print(f"{type(exc).__name__} — {exc}")
         print("SKILLS PARTIAL")

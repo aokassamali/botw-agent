@@ -551,7 +551,9 @@ class Wall:
                 g.y -= self.speed
             else:
                 g.y, self.falling = h, False
-                if self.fall_from - h > 10 and g.settings.get("god_mode") != "true":
+                # Walk-offs to a known floor up through 20 cost no life.
+                # A ravine with an automatic rescue uses its own event above.
+                if self.fall_from - h > 20 and g.settings.get("god_mode") != "true":
                     g.life = 0 if self.fall_from - h > 40 else max(0, g.life - 4)
             return
         if self.climbing:

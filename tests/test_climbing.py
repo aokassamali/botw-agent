@@ -543,7 +543,8 @@ def test_empty_centre_during_fall_advances_until_landing(tmp_path):
     result, rows, trace = journey(tmp_path, game, (18, 0, 83), budget=200, god_mode=True)
     assert result.reason == "no route" and result.frames > 50
     assert rows[0]["mode"] == "air" and result.snapshot.link.mode == "ground"
-    assert trace[0]["position"][1] == 0
+    assert trace[0]["phase"] == "air"
+    assert next(t for t in trace if "path" in t)["position"][1] == 0
     assert not any(r["mode"] == "climb" for r in rows)
 
 

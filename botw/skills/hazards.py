@@ -2,12 +2,17 @@
 
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .planner import MAX_DROP
 
 
 COLD_PERIOD = 200
+COLD_HIT = 2
+COLD_RESERVE = 4
+COLD_RESET = 20
+# Allow for about 30 frames of thermometer lag plus a walking stride.
+COLD_LAG = 40
 TICK_RADIUS = 30
 COLD_RADIUS = 20
 ICE_RADIUS = 6
@@ -21,6 +26,69 @@ MAX_VISITS = 12
 PROGRESS_CONTACTS = 4
 MIN_PROGRESS = 15
 ENTRY_DISTANCE = 8
+
+
+@dataclass
+class ColdExposure:
+    """A thermometer can lag entry by about 30 frames. Keep the clock across calls."""
+
+    damage: int = 0
+    since: int | None = None
+    warm_since: int | None = None
+    landed: int = -100
+    initial_cold: bool = False
+    thermometer: bool = False
+    contacts: list = field(default_factory=list)
+
+    def observe(self, snapshot, previous=None, lost=0):
+        """Return the loss attributable to the cold, in quarter hearts."""
+        link = snapshot.link
+        frame = link.game_frame
+        self.thermometer |= link.temperature is not None
+        falling_temp = (previous and link.temperature is not None and previous.temperature is not None
+                        and previous.temperature - link.temperature > TEMP_DROP)
+        if link.cold or falling_temp:
+            if self.since is None:
+                self.since = previous.game_frame if previous else frame
+                self.initial_cold = previous is None
+            self.warm_since = None
+        elif link.temperature is not None:
+            if self.warm_since is None:
+                self.warm_since = frame
+            if frame - self.warm_since >= COLD_RESET:
+                self.since = None
+        if previous and link.mode == "ground" and (previous.mode == "air" or
+                                                   previous.position[1] - link.position[1] > MAX_DROP):
+            self.landed = frame
+        if (lost != COLD_HIT or frame - self.landed <= 8 or link.mode == "swim"
+                or any(t.kind == "enemy" and t.distance <= 20 and t.life != 0 for t in snapshot.things)):
+            return 0
+        # Old builds have no thermometer. Only infer their characteristic
+        # two-quarter tick in the absence of another likely source.
+        if self.thermometer:
+            if not link.cold or self.since is None:
+                return 0
+            if not self.initial_cold and frame - self.since < COLD_PERIOD - COLD_LAG:
+                return 0
+        self.damage += lost
+        self.since = frame
+        self.initial_cold = False
+        return lost
+
+    def affordable(self, link, frames):
+        # Price a visit in whole ticks, including the way out and the
+        # warm interval needed to reset the clock. Always allow for one
+        # tick on first contact, since temperature is only known at Link.
+        elapsed = 0 if self.since is None else link.game_frame - self.since
+        ticks = max(1, math.ceil((elapsed + frames + COLD_RESET) / COLD_PERIOD))
+        return link.life is None or link.life >= COLD_RESERVE + COLD_HIT * ticks
+
+    def exit_blocked(self, link):
+        # A retreat can outlast the action budget. If control is blocked
+        # even after turning around, do not keep steering until death.
+        return (link.life is not None and link.life < COLD_RESERVE + COLD_HIT
+                and self.since is not None and link.cold
+                and link.game_frame - self.since >= COLD_PERIOD - COLD_LAG)
 
 
 def _outside(goal, centre, towards, clearance):
@@ -121,17 +189,23 @@ class ColdSense:
         self.best = math.inf
         self.progress = deque(maxlen=PROGRESS_CONTACTS)
         self.failed = False
+        self.exposure = ColdExposure()
+        self.reserve_stop = False
+        self.can_enter = True
 
     def blocked(self, grid):
-        if not self.marks or self.dash:
+        # Keep known boundaries across short calls when even a single
+        # cold tick would spend the reserve. Healing reopens the route.
+        marks = self.marks if self.can_enter else self.exposure.contacts
+        if not marks or self.dash:
             return set()
         here = grid.x, grid.z
         in_reach = math.dist(here, self.goal) <= self.speed * DASH_LIMIT
         mid = grid.n // 2
         cells = set()
-        for mark in self.marks:
+        for mark in marks:
             # A close contact alone doesn't rule out a direct, dashable finish.
-            if in_reach and math.dist(mark.cold, self.goal) <= COLD_RADIUS:
+            if in_reach and self.can_enter and math.dist(mark.cold, self.goal) <= COLD_RADIUS:
                 continue
             for centre, radius in mark.discs():
                 disc = _discs(grid, [centre], radius, shrink=False)
@@ -170,6 +244,8 @@ class ColdSense:
         if math.dist(warm, here) < 0.01:
             warm = self.safe
         self.entry = ColdMark(warm, here, _bearing(history, here))
+        if not any(math.dist(mark.cold, here) < 1 for mark in self.exposure.contacts):
+            self.exposure.contacts.append(self.entry)
         # Only a repeat on a direct approach from warm ground counts. A
         # successful dash still takes precedence over this stopping rule.
         self.retry_goal = False
@@ -206,7 +282,7 @@ class ColdSense:
             if frame < self.wait_until and not nearby_enemy:
                 return False
             self.wait_until = None
-            self.failed = self.retry_goal
+            self.failed = self.retry_goal or self.reserve_stop
         # Count each completed contact once, including a dash across to warmth.
         self.progress.append(self.best)
         stalled = len(self.progress) == PROGRESS_CONTACTS and self.progress[0] - self.best < MIN_PROGRESS
@@ -237,6 +313,7 @@ class ColdSense:
 
     def update(self, link, remaining, history, nearby_enemy=False):
         frame = link.game_frame
+        self.can_enter = self.exposure.affordable(link, 0)
         x, _, z = link.position
         here = x, z
         warm = link.temperature is not None and self._warm_side(link)
@@ -252,7 +329,7 @@ class ColdSense:
             self.entry = self.marks[-1]
             self.returning = True
             return True
-        if warm and (not self.entry or link.mode == "ground"):
+        if warm and (not link.cold or self.can_enter) and (not self.entry or link.mode == "ground"):
             if not link.cold:
                 self.last_warm = frame, here
                 if link.mode == "ground":
@@ -266,13 +343,22 @@ class ColdSense:
             elif nearby_enemy:
                 return False
             return self._warm(frame, nearby_enemy)
-        if self.returning:
-            return False
-
         new = self.entry is None
         if new:
             self.leaving = False
             self._enter(link, here, history)
+        # A slow climb or a blocked exit can outlast the original dash
+        # estimate. Reprice the visit on every hold, including retreats.
+        escape = math.dist(here, self.entry.warm) / self.speed
+        if link.mode == "climb" and self.footing:
+            escape += abs(link.position[1] - self.footing[1]) / 0.036
+        duration = max(escape, self.stop_at - frame if self.dash else 0)
+        if not self.exposure.affordable(link, duration):
+            self.reserve_stop = True
+        if self.returning:
+            return False
+        if self.reserve_stop:
+            return self.turn_back()
         if not self.dash or self.visits >= MAX_VISITS or link.mode != "ground":
             self.turn_back()
         elif frame >= self.stop_at:
@@ -360,7 +446,7 @@ class Hazards:
             self.peak = y
         if old.life is None or link.life is None or old.life <= link.life:
             return False
-        if any(t.ordinary_enemy and t.distance <= 15 for t in snapshot.things):
+        if any(t.ordinary_enemy and t.life != 0 and t.distance <= 15 for t in snapshot.things):
             return False
         # The life reading can follow the landing by one stride.
         return link.mode == "swim" or link.game_frame - self.landed > 8
@@ -378,7 +464,7 @@ class Hazards:
             self.history.popleft()
 
         changed = False
-        self.nearby_enemy = any(t.ordinary_enemy and t.distance <= 30 for t in snapshot.things)
+        self.nearby_enemy = any(t.ordinary_enemy and t.life != 0 and t.distance <= 30 for t in snapshot.things)
         # A missing sample during a visit is no evidence of warmth.
         sensed = link.temperature is not None or self.air.entry is not None or self.air.wait_until is not None
         if sensed:
@@ -431,8 +517,7 @@ class Hazards:
             self.origin = self.history[0][1]
         self.ticks.append(here)
         self.last_tick = frame
-        # At two quarter-hearts per tick, reserve one full tick on arrival.
-        ticks_left = max(0, link.life // 2 - 1)
+        ticks_left = max(0, (link.life - COLD_RESERVE) // COLD_HIT)
         self.hurry = self.retreat is None and remaining / 5 * self.step <= ticks_left * COLD_PERIOD
         if not self.hurry:
             self.cold.update(self.ticks)
