@@ -17,6 +17,7 @@ from functools import partial
 from itertools import pairwise
 from pathlib import Path
 
+from . import limits
 from .fake_game import fake_config
 from .game import Compositor, Game, GameConfig, GameError, GameGone, GameTimeout, group_alive
 from .record import Recorder, load_run
@@ -1040,6 +1041,12 @@ def run_checks(config, args):
                                         cut_tolerance=args.cut_tolerance, unparked_frames=[], launches=[])
     if check != "movement":
         report(f"Build: {build}  Command: {shlex.join(config.app_command)}")
+    if check == "copies" and not args.fake:
+        try:
+            limits.check(args.copies, config.draw, ignore_limits=args.ignore_limits, gpu=config.gpu)
+        except ValueError as exc:
+            result["errors"].append(str(exc))
+            return result
     if not args.fake and not Path(config.app_command[0]).is_file():
         result["errors"].append(f"Launcher not found: {config.app_command[0]}")
         return result
@@ -1146,6 +1153,7 @@ def main(argv=None):
     parser.add_argument("--no-draw", action="store_true", help="Disable drawing at launch (port patch 0012)")
     parser.add_argument("--minutes", type=float, help="Duration in minutes (default 10 for record, 5 with --copies, else 2)")
     parser.add_argument("--copies", type=int, help="Run a supervised group of N games")
+    parser.add_argument("--ignore-limits", action="store_true", help="Allow more copies than fit in RAM or GPU memory")
     parser.add_argument("--episode-frames", type=int, help="Game frames per episode in --copies (default 1200)")
     parser.add_argument("--cpus-per-copy", type=int, help="Assign this many CPUs per game in --copies")
     parser.add_argument("--start", help="Pool entry for copies, record or movement (movement defaults to plateau-open)")

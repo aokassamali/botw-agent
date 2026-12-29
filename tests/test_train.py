@@ -100,6 +100,32 @@ def test_search_improves_on_fake_game(tmp_path):
     assert "gpu_used_bytes" in row
 
 
+def test_oom_log_counts_only_new_kills_across_resume(tmp_path, capsys):
+    options = settings(tmp_path, copies=2)
+    events = tmp_path / "memory.events"
+    events.write_text("oom_kill 38\n")
+    read = train.limits.oom_kills
+    metrics = train.metrics
+
+    def change_counter(*args):
+        line = metrics(*args)
+        events.write_text("oom_kill 39\n")
+        return line
+
+    with patch.object(train.limits, "oom_kills", lambda: read(tmp_path)):
+        with patch.object(train, "metrics", change_counter):
+            search(options, 2500)  # Two copies can take 1,200 combined frames per update.
+        warning = "the kernel killed a process for memory; 2 copies do not fit this box"
+        assert capsys.readouterr().err.count(warning) == 1
+        rows = [json.loads(line) for line in (tmp_path / "train.jsonl").read_text().splitlines()]
+        assert rows[0]["oom_kills"] == 0 and rows[-1]["oom_kills"] == 1
+        # The watchdog can restart the trainer after an OOM between updates.
+        events.write_text("oom_kill 41\n")
+        search(options, 4000, resume=True)
+        assert capsys.readouterr().err.count(warning) == 1
+        assert json.loads((tmp_path / "train.jsonl").read_text().splitlines()[-1])["oom_kills"] == 3
+
+
 def test_spaces_and_tasks():
     grid = Ground(10, 0, 20, 3, 2, [[None] * 3, [None, 0, -1], [None] * 3])
     s = Snapshot(LinkState((10, 7, 20), 0), (0, 0, 1), ground=grid)

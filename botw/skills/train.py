@@ -8,6 +8,7 @@ episodes. FakeGame can also reproduce a hold by replaying its inputs.
 train.jsonl uses cumulative wall seconds, held action frames (including
 discarded work), episode counts and rates. Mean length is in acting steps.
 Discarded and unfinished episodes do not enter the last 100 outcomes.
+oom_kills counts cgroup kills since the first launch, or null if unavailable.
 """
 
 import argparse
@@ -16,9 +17,7 @@ import math
 import os
 import pickle
 import re
-import shutil
 import signal
-import subprocess
 import sys
 import tempfile
 import time
@@ -30,6 +29,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .. import limits
 from ..fake_game import fake_config
 from ..game import GameConfig, GameError
 from ..state import EventTracker, StateObserver
@@ -59,6 +59,11 @@ class Settings:
     dollars_per_hour: float | None = None
     draw: bool = True
     seed: int = 0
+    ignore_limits: bool = False
+
+    def check_limits(self):
+        if not self.fake:
+            return limits.check(self.copies, self.draw, ignore_limits=self.ignore_limits)
 
     def __post_init__(self):
         for name in ("copies", "hours", "steps_per_update", "checkpoint_minutes", "keep_checkpoints",
@@ -122,6 +127,21 @@ class Counters:
     recent: deque = field(default_factory=lambda: deque(maxlen=100))
     lost: int = 0
     restarted: int = 0
+    oom_kills: int | None = None
+    last_oom_kill: int | None = None
+
+    def observe_oom(self, current, copies):
+        # Save both counters with the checkpoint. A kill can happen
+        # between that checkpoint and the watchdog starting a new trainer.
+        if current is None:
+            return
+        if self.last_oom_kill is None:
+            self.oom_kills = 0
+        elif current > self.last_oom_kill:
+            self.oom_kills += current - self.last_oom_kill
+            request = "1 copy does" if copies == 1 else f"{copies} copies do"
+            print(f"the kernel killed a process for memory; {request} not fit this box", file=sys.stderr, flush=True)
+        self.last_oom_kill = current
 
 
 class Collector:
@@ -323,18 +343,6 @@ def _rss(pid):
         return None  # a supervised process can disappear during the read
 
 
-def _gpu_memory():
-    if shutil.which("nvidia-smi"):
-        try:
-            output = subprocess.check_output(["nvidia-smi", "--query-gpu=memory.used",
-                                              "--format=csv,noheader,nounits"],
-                                             timeout=2, text=True, stderr=subprocess.DEVNULL)
-            return [int(mib) * 1024**2 for mib in output.splitlines()]
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
-    return None
-
-
 def metrics(counts, seconds, pids, price, numbers):
     fps = counts.frames / seconds
     returns, lengths = zip(*counts.recent) if counts.recent else ((), ())
@@ -344,7 +352,7 @@ def metrics(counts, seconds, pids, price, numbers):
                 mean_length=sum(lengths) / len(lengths) if lengths else None,
                 learner={k: float(v) for k, v in numbers.items()},
                 trainer_rss_bytes=_rss(os.getpid()), game_rss_bytes=[_rss(pid) for pid in pids],
-                game_pids=pids, gpu_used_bytes=_gpu_memory())
+                game_pids=pids, gpu_used_bytes=limits.gpu_memory("used"), oom_kills=counts.oom_kills)
     if price is not None:
         line["frames_per_dollar"] = fps * 3600 / price
     return line
@@ -369,6 +377,7 @@ def stop_signals():
 def run(settings, *, resume=False, learner_factory=Learner, reward_fn=reward,
         observations=None, actions=None, max_frames=None):
     """Run until the time budget or an optional absolute offline frame limit."""
+    box = settings.check_limits()
     started = time.monotonic()
     observations = observations or ObservationSpace()
     actions = actions or ActionSpace()
@@ -377,6 +386,7 @@ def run(settings, *, resume=False, learner_factory=Learner, reward_fn=reward,
                               seed=settings.seed, action_rng=action_rng)
     collector = Collector(settings, observations, actions, task_rng, reward_fn)
     saved_settings = asdict(settings)
+    saved_settings.pop("ignore_limits")  # A launch override, not a checkpoint setting.
     saved_settings.update(layout=asdict(observations.layout), act_dim=actions.size,
                           game_step=FPS, action_frames=ACTION_FRAMES)
     directory = settings.run_dir
@@ -404,8 +414,18 @@ def run(settings, *, resume=False, learner_factory=Learner, reward_fn=reward,
     def wall():
         return elapsed + time.monotonic() - started
 
+    counts = collector.counts
+    counts.observe_oom(box.oom_kill if box else limits.oom_kills(), settings.copies)
+
+    def poll_oom():
+        nonlocal next_poll
+        counts.observe_oom(limits.oom_kills(), settings.copies)
+        next_poll = time.monotonic() + 1
+
+    next_poll = 0
     with stop_signals() as stopping, log_path.open("ab") as log, collector.environment() as env:
         def checkpoint():
+            poll_oom()
             log.flush()
             os.fsync(log.fileno())
             save_checkpoint(settings, dict(settings=saved_settings, counters=vars(collector.counts),
@@ -414,21 +434,26 @@ def run(settings, *, resume=False, learner_factory=Learner, reward_fn=reward,
                                            action_rng=action_rng.bit_generator.state, pending=collector.pending,
                                            active=[vars(ep) for ep in collector.active.values()]))
 
-        counts = collector.counts
         if not resume:
             checkpoint()  # allow the watchdog to resume even during first launch
         last_save = wall()
         if wall() < settings.hours * 3600 and not stopping():
-            env.reset(wait=bool(collector.active))
-            if collector.active:
-                collector.replay_fake(env)
+            try:
+                env.reset(wait=bool(collector.active))
+                if collector.active:
+                    collector.replay_fake(env)
+            finally:
+                poll_oom()
         failures = set()
         while not stopping() and wall() < settings.hours * 3600:
             if collector.pending_steps >= settings.steps_per_update:
                 numbers = collector.update(learner)
+                poll_oom()
                 line = metrics(counts, wall(), env.pids, settings.dollars_per_hour, numbers)
                 log.write((json.dumps(line, allow_nan=False) + "\n").encode())
                 log.flush()
+            elif time.monotonic() >= next_poll:
+                poll_oom()
             if max_frames is not None and counts.frames >= max_frames:
                 break
             if wall() - last_save >= settings.checkpoint_minutes * 60:
@@ -439,6 +464,7 @@ def run(settings, *, resume=False, learner_factory=Learner, reward_fn=reward,
             try:
                 collector.step(env, learner)
             except CopyFailed as exc:
+                poll_oom()
                 failures.add(exc.index)
                 if len(failures) == env.copies:
                     raise
@@ -462,6 +488,8 @@ def parse_args(argv=None):
     parser.add_argument("--device", choices=("cpu", "cuda"), default=Settings.device)
     parser.add_argument("--dollars-per-hour", type=float)
     parser.add_argument("--no-draw", action="store_false", dest="draw")
+    parser.add_argument("--ignore-limits", action="store_true", help="Allow more copies than fit in RAM or GPU memory")
+    parser.add_argument("--check-limits", action="store_true", help="Check capacity and exit before starting the trainer")
     parser.add_argument("--seed", type=int, default=Settings.seed)
     args = vars(parser.parse_args(argv))
     if args["fake"]:
@@ -475,8 +503,13 @@ def parse_args(argv=None):
     if "" in starts:
         parser.error("empty pool entry in --starts")
     resume = args.pop("resume")
+    check_only = args.pop("check_limits")
     try:
-        return Settings(**args, tasks=Tasks(starts)), resume
+        settings = Settings(**args, tasks=Tasks(starts))
+        if check_only:
+            settings.check_limits()
+            parser.exit()
+        return settings, resume
     except ValueError as exc:
         parser.error(str(exc))
 

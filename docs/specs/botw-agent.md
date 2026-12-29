@@ -472,7 +472,9 @@ needed, and a screenshot with drawing off is refused.
   card 8 drawn (eight filled it to 95%, 0.75 to 1.2 GB each, which is why
   the sixteen drawn copies failed at launch), and with twelve running the
   processor cap throttles them in every 100 ms period. For M11: choose a box by its real caps, read
-  from inside it, not by the listing; with drawing off the graphics card stops
+  from inside it, not by the listing (`botw/limits.py` now reads them, and
+  the trainer and the copies check refuse more copies than fit: on this box
+  "only 13 fit due to RAM" undrawn, "only 8 fit due to GPU memory" drawn); with drawing off the graphics card stops
   being a limit at all, on top of the speed gain.
 - The gain is just under the 2 times the rule above asks for. By that rule
   training runs on the drawn build; it is Asad's call whether 1.8 to 1.9

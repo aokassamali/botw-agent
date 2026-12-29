@@ -21,6 +21,9 @@ done
 
 case $command in
     start)
+        # Refuse an oversized run in the foreground, before spawning the
+        # watchdog. The trainer checks again on each actual launch.
+        "${BOTW_PYTHON:-python3}" -m botw.skills.train --check-limits "${args[@]}"
         mkdir -p -- "$run"
         exec 9>"$run/watchdog.lock"
         flock -n 9 || { echo "Already running in $run" >&2; exit 1; }

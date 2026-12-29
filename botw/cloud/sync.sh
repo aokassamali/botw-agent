@@ -18,11 +18,11 @@ fi
 transfer=(rsync -t --no-links -e "$ssh_command")
 case ${1:-} in
     push)
-        # Only tracked source plus the explicit, possibly still untracked M11 files.
+        # Only tracked source plus explicit, possibly still untracked trainer files.
         # Never walk the checkout with a denylist or forward SSH credentials.
         {
             git ls-files -z -- 'botw/*.py' 'botw/cloud/*.sh' pyproject.toml
-            printf '%s\0' botw/skills/{model,learn,reward,tasks,spaces,train}.py \
+            printf '%s\0' botw/limits.py botw/skills/{model,learn,reward,tasks,spaces,train}.py \
                             botw/cloud/{sync,train_box}.sh
         } | sort -zu | "${transfer[@]}" --checksum --perms --from0 --files-from=- ./ "$host:botw-agent/"
         ;;
