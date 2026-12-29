@@ -155,11 +155,38 @@ def test_measured_wall_in_five_pitches(tmp_path):
     assert any(float(cmd.split()[2]) > 0.5 for r in diagonal for cmd in r["action"] if cmd.startswith("stick l "))
 
 
+@pytest.mark.parametrize("distance", [1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7])
+def test_five_pitches_close_the_measured_gap_before_every_jump(tmp_path, distance):
+    # Recess each face by twice the desired distance. The scan puts
+    # the rest in the middle of each shelf under the overhanging cap.
+    boxes = [[6 + i * 2 * distance, 0, -8, 80, 15 * (i + 1), 8] for i in range(5)]
+    boxes.append([5, 72, -8, 80, 75, 8])
+    game = scene(tmp_path, start=(0, 0, 0), floor=0, inward=(1, 0), boxes=boxes,
+                 lip_offset=distance, attach_frames=1000)
+    # At this walking speed even the nearest shelf is still out of
+    # FakeGame's grab range after the old two-frame lead.
+    game.config.extra_env["BOTW_FAKE_STEP_SPEED_SCALE"] = "0.38"
+    result, steps, trace = journey(tmp_path, game, (17, 0, 75))
+    assert result.success and result.snapshot.link.life == 12
+    assert_only_ground_jumps(steps)
+    assert [r["position"][1] for r in trace if r.get("outcome") == "landed"] == [15, 30, 45, 60, 75]
+    jumps = [r for r in trace if r.get("outcome") == "ledge jump"]
+    assert len(jumps) == 4
+    for jump in jumps:
+        distances = jump["lead_distances"]
+        assert distances[0] == pytest.approx(distance)
+        assert 2 < jump["lead_frames"] == len(distances) - 1 <= 14
+        assert min(distances[:-1]) > 0.7
+        assert distances[-1] == jump["rock_distance"] <= 0.7
+    assert len([r for r in trace if r.get("outcome") == "grip held"]) == 5
+
+
 def test_uneven_wall_with_tilted_ledges_and_a_leaning_rim(tmp_path):
     game = scene(tmp_path, start=(-906.9, 190, 2319.9), boxes=uneven_face())
     result, steps, trace = journey(tmp_path, game)
     assert result.success and min(s["stamina"] for s in steps) > 0
-    assert all(s["mode"] != "air" and s["life"] == 12 for s in steps)
+    assert_only_ground_jumps(steps)
+    assert all(s["life"] == 12 for s in steps)
     paths = [r["chain"] for r in trace if "chain" in r]
     assert [c[0]["position"][1] for c in paths] == pytest.approx([207.5, 230, 248, 258.5, 273.3], abs=0.6)
     assert all(p["patch_size"] >= 1 for c in paths for p in c)
@@ -205,7 +232,8 @@ def test_300_frame_calls_resume_each_pitch_and_finish_on_the_ground(tmp_path):
     landed = [r["pitch"] for r in trace if r.get("outcome") == "landed"]
     assert len(landed) == 5 and [r.info["next_pitch"] for r in calls[:-2]] == landed[1:]
     steps = load_run(log.run_dir)["steps"]
-    assert all(s["mode"] != "air" and s["stamina"] > 0 and s["life"] == 12 for s in steps)
+    assert_only_ground_jumps(steps)
+    assert all(s["stamina"] > 0 and s["life"] == 12 for s in steps)
     assert sum(s["frames"] for s in steps) == sum(r.frames for r in calls)
 
 
@@ -275,52 +303,104 @@ def test_attach_here_then_traverse_on_wall(tmp_path):
     assert pitch["attach"][2] == 0 and pitch["pitch"]["end"][2] >= 9
     assert next(r for r in steps if r["mode"] == "climb")["position"][2] == pytest.approx(0)
     assert result.info["rest"][1] == 36 and result.info["rest"][2] > 9
-    assert result.reason == "budget" and not any(r["mode"] == "air" for r in steps)
+    assert result.reason == "budget"
+    assert_only_ground_jumps(steps)
 
 
-def test_grounded_jump_releases_and_retries_sooner_in_place(tmp_path):
-    game = scene(tmp_path, start=(9.85, 60, 0), floor=0, inward=(1, 0), attach_frames=1000,
-                 ignored_jumps=1, boxes=[[10, 0, -30, 80, 80, 30], [6, 76, -30, 80, 80, 30],
-                                         [7, 55, -1, 10, 60, 1]])
-    result, steps, trace = journey(tmp_path, game, (18, 0, 80))
-    assert result.success and result.snapshot.link.life == 12
-    jumps = [r for r in trace if r.get("outcome") == "ledge jump"]
-    assert [j["lead_frames"] for j in jumps] == [8, 2]
-    assert [j["mode_after_press"] for j in jumps] == ["ground", "air"]
-    assert jumps[0]["takeoff"] == pytest.approx(jumps[1]["takeoff"])
-    assert [r["airborne"] for r in trace if r.get("outcome") == "could not attach"] == [False]
-    assert "release x" in steps[20]["action"] and steps[20]["frames"] == 4
+def jump_shelf(tmp_path, width=5, distance=0.15, **options):
+    return scene(tmp_path, start=(10 - distance, 60, 0), floor=0, inward=(1, 0), attach_frames=1000,
+                 boxes=[[10, 0, -30, 80, 80, 30], [6, 76, -30, 80, 80, 30],
+                        [7, 55, -width, 10, 60, width]], **options)
 
 
-@pytest.mark.parametrize("misses", [1, 2])
-def test_ledge_jump_remeasures_in_place_and_stops_after_two_across_calls(tmp_path, misses):
-    start = (9.85, 60, 0)
-    game = scene(tmp_path, start=start, floor=0, inward=(1, 0), attach_frames=1000, jump_misses=misses,
-                 boxes=[[10, 0, -30, 80, 80, 30], [6, 76, -30, 80, 80, 30], [7, 55, -1, 10, 60, 1]])
+@pytest.mark.parametrize("distance,mode", [(0.8, "climb"), (0.81, "air"), (1.3, "air")])
+def test_fake_grab_range_is_fixed_at_the_press(tmp_path, distance, mode):
+    with jump_shelf(tmp_path, distance=distance) as game:
+        game.step(0)
+        walk.steer_toward(game, 10, 0, frames=12, strength=0.8)
+        game.press("x", 1)
+        game.step(8)
+        assert StateObserver().read(game).link.mode == mode
+        if mode == "air":
+            game.step(4)
+            assert StateObserver().read(game).link.mode == "ground"
+
+
+@pytest.mark.parametrize("defect,expected", [
+    ("miss", "landed again"), ("shed", "shed by rock"), ("ignored", "stayed grounded"),
+])
+def test_jump_retries_from_a_different_standing_spot(tmp_path, defect, expected):
+    options = dict(ignored_jumps=1) if defect == "ignored" else dict(bad_grips=[[60, -0.25, 0.25, defect]])
     trace = []
-    with game, Recorder(tmp_path, {}) as log, patch.object(Wall, "grip", autospec=True, side_effect=Wall.grip) as fan:
-        game.data("set god_mode false")
+    distance = 1.1 if defect == "shed" else 0.15
+    with jump_shelf(tmp_path, distance=distance, **options) as game, Recorder(tmp_path, {}) as log:
         skill = GoTo(18, 0, 80)
         skill.trace = trace.append
-        first = run(game, skill, budget_frames=21, recorder=log)
-        assert first.reason == "budget" and first.snapshot.link.position == pytest.approx(start)
+        result = run(game, skill, budget_frames=1200, recorder=log)
+        assert result.success and result.snapshot.link.life == 12
+        first, second = [r for r in trace if "result" in r and "spot" in r]
+        assert [first["result"], second["result"]] == [expected, "held"]
+        assert first["spot"] == pytest.approx((10 - distance, 60, 0))
+        assert 0.4 <= abs(first["spot"][2] - second["spot"][2]) <= 0.6
+        assert first["pressed"] == (defect != "shed")
+        assert second["pressed"] and second["rock_distance"] <= 0.7
+        if defect != "shed":
+            assert second["takeoff"] == pytest.approx(second["spot"], abs=0.01)
+            assert first["lead_frames"] == second["lead_frames"] == 0
+        wall = game.journey.climber.walls[0]
+        assert wall.jump_spots == {first["spot"]: False, second["spot"]: True}
+        rest = wall.preferred_rest(replace(wall.local(first["spot"]), patch_size=2))
+        assert wall.centre(rest) == pytest.approx(second["spot"])
+    rows = load_run(log.run_dir)["steps"]
+    assert_only_ground_jumps(rows)
+    assert sum("press x 1" in r["action"] for r in rows) == (1 if defect == "shed" else 2)
+    if defect == "shed":
+        assert first["velocity"][0] < 0
+    else:
+        assert first["airborne"] == (defect == "miss")
+
+
+def test_ledge_jump_remeasures_and_limits_distinct_attempts_across_calls(tmp_path):
+    trace = []
+    with jump_shelf(tmp_path, jump_misses=4) as game, Recorder(tmp_path, {}) as log:
+        skill = GoTo(18, 0, 80)
+        skill.trace = trace.append
+        first = run(game, skill, budget_frames=13, recorder=log)
+        assert first.reason == "budget" and first.snapshot.link.position == pytest.approx((9.85, 60, 0))
         second = run(game, skill, budget_frames=300, recorder=log)
         assert second.snapshot.link.life == 12 and second.snapshot.link.mode == "ground"
-        if misses == 2:
-            assert second.reason == "no route" and second.snapshot.link.position == pytest.approx(start)
-            assert "2 failed jumps" in second.info["why"] and "20 frames" in second.info["why"]
-            assert run(game, GoTo(18, 0, 80), budget_frames=300).frames == 0
-        else:
-            assert second.snapshot.link.position[1] == 80
-        assert fan.call_count == 2
-    rows = load_run(log.run_dir)["steps"]
-    assert [i for i, r in enumerate(rows) if "press x 1" in r["action"]] == [8, 29]
-    assert "stick l 0 0" in rows[20]["action"]
-    assert all(row["position"][::2] == pytest.approx(start[::2]) for row in rows[:30])
+        assert second.reason == "no route" and "4 failed jumps" in second.info["why"]
+        assert run(game, GoTo(18, 0, 80), budget_frames=300).frames == 0
     jumps = [r for r in trace if r.get("outcome") == "ledge jump"]
-    assert [r["attempt"] for r in jumps] == [1, 2]
-    assert [r["rock_distance"] for r in jumps] == pytest.approx([0.15, 0.15])
-    assert [r["frames"] for r in trace if r.get("outcome") == "could not attach"] == [20] * misses
+    assert [r["attempt"] for r in jumps] == [1, 2, 3, 4]
+    assert [r["rock_distance"] for r in jumps] == pytest.approx([0.15] * 4)
+    assert len({p["spot"] for p in jumps}) >= 3
+    assert all(0.4 <= abs(a["spot"][2] - b["spot"][2]) <= 0.6 for a, b in zip(jumps, jumps[1:]))
+    assert [r["result"] for r in second.info["jumps"]] == ["landed again"] * 4
+    assert_only_ground_jumps(load_run(log.run_dir)["steps"])
+
+
+def test_shed_on_the_last_budget_frame_never_presses_at_the_old_spot(tmp_path):
+    with jump_shelf(tmp_path, distance=1.1, bad_grips=[[60, -0.25, 0.25, "shed"]]) as game:
+        first = run(game, GoTo(18, 0, 80), budget_frames=1)
+        assert first.reason == "budget"
+        attempt, = game.journey.climber.jumps
+        assert attempt["result"] == "shed by rock" and not attempt["pressed"]
+        trace = []
+        skill = GoTo(18, 0, 80)
+        skill.trace = trace.append
+        assert run(game, skill, budget_frames=1000).success
+        jump, = [t for t in trace if t.get("outcome") == "ledge jump"]
+        assert 0.4 <= abs(jump["takeoff"][2]) <= 0.6
+
+
+def test_do_not_shift_closer_to_a_drop_even_when_both_sides_have_floor(tmp_path):
+    game = jump_shelf(tmp_path, width=1, jump_misses=1)
+    result, rows, trace = journey(tmp_path, game, (18, 0, 80))
+    assert result.reason == "no route" and "no safe shift" in result.info["why"]
+    assert result.snapshot.link.life == 12 and result.snapshot.link.mode == "ground"
+    assert all(r["position"][2] == pytest.approx(0) for r in rows)
+    assert len([t for t in trace if t.get("outcome") == "ledge jump"]) == 1
 
 
 def test_no_walking_to_an_out_of_range_grip_on_a_ledge(tmp_path):
@@ -330,15 +410,38 @@ def test_no_walking_to_an_out_of_range_grip_on_a_ledge(tmp_path):
     assert not steps and result.snapshot.link.position == start
 
 
-def test_recheck_chest_ray_after_lead_in_before_pressing_jump(tmp_path):
-    start = (9.85, 60, 0)
-    game = scene(tmp_path, start=start, floor=0, inward=(1, 0), attach_frames=1000, boxes=[
-        [10, 0, -30, 80, 80, 30], [6, 76, -30, 80, 80, 30], [7, 55, -2, 10, 60, 2]])
-    with patch.object(Wall, "grip_distance", side_effect=[0.15, None]):
-        result, rows, _ = journey(tmp_path, game, (18, 0, 80))
-    assert result.reason == "no route" and "lost rock" in result.info["why"]
-    assert len(rows) == 8 and all(r["mode"] == "ground" for r in rows)
-    assert not any("press x" in cmd for r in rows for cmd in r["action"])
+@pytest.mark.parametrize("reason,frames", [("lost rock before jump", 1), ("rock receding", 2)])
+def test_chest_ray_loses_contact_during_push_shifts_before_pressing(tmp_path, reason, frames):
+    measure = Wall.grip_distance
+
+    def moving_face(wall, position, dx, dz):
+        # The face recedes even though velocity is still pointing inward.
+        x, _, z = position
+        if abs(z) < 0.1 and x > 9:
+            return None if frames == 1 else 1 + (x - 9)
+        return measure(wall, position, dx, dz)
+
+    with patch.object(Wall, "grip_distance", moving_face):
+        result, rows, trace = journey(tmp_path, jump_shelf(tmp_path, distance=1), (18, 0, 80))
+    assert result.success
+    first, second = [r for r in trace if "result" in r and "spot" in r]
+    assert first["result"] == reason and first["lead_frames"] == frames and not first["pressed"]
+    assert second["result"] == "held" and abs(second["spot"][2]) >= 0.4
+    assert sum("press x 1" in r["action"] for r in rows) == 1
+
+
+@pytest.mark.parametrize("stalled,shift", [(12, False), (13, True)])
+def test_last_lead_frame_can_get_in_range_otherwise_shift(tmp_path, stalled, shift):
+    # Two moving frames bring the rock within reach.
+    game = jump_shelf(tmp_path, distance=1, shoves=[[8.99, 9.01, stalled, 0, 0]])
+    result, rows, trace = journey(tmp_path, game, (18, 0, 80))
+    assert result.success
+    first, *more = [r for r in trace if "result" in r and "spot" in r]
+    assert first["lead_frames"] == 14 and first["pressed"] != shift
+    assert bool(more) == shift
+    if shift:
+        assert "after 14 frames" in first["result"] and abs(more[0]["spot"][2]) >= 0.4
+    assert sum("press x 1" in r["action"] for r in rows) == 1
 
 
 def test_journey_forgets_on_change_of_destination_or_distance(tmp_path):
@@ -383,7 +486,8 @@ def test_missing_rest_descends_one_pitch_at_a_time(tmp_path, removed):
     assert result.reason == "no route" and "too tall" in result.info["wall"] and "ledge" in result.info["wall"]
     assert result.info["why"] == result.info["wall"] and result.info["height"] == pytest.approx(84.2)
     assert result.snapshot.link.position[1] == 190 and result.snapshot.link.mode == "ground"
-    assert all(r["life"] == 12 and r["stamina"] > 0 and r["mode"] != "air" for r in steps)
+    assert_only_ground_jumps(steps)
+    assert all(r["life"] == 12 and r["stamina"] > 0 for r in steps)
     landed = [r["position"][1] for r in trace if r.get("outcome") == "landed"]
     assert landed == ([207.5, 190] if removed == 1 else [207.5, 230.1, 207.5, 190])
     assert trace[-1]["outcome"] == "no route" and trace[-1]["blocked_at"][1] == landed[removed - 1]
@@ -551,7 +655,7 @@ def test_short_final_step_goes_back_to_the_walking_planner(tmp_path):
         [7, 0, -3, 12, 19, 3], [9, 0, -2, 12, 38, 2]])
     result, steps, trace = journey(tmp_path, game, (20, 0, 43))
     assert result.success and result.snapshot.link.position[1] == 43
-    assert all(s["mode"] != "air" for s in steps)
+    assert_only_ground_jumps(steps)
     assert any(r["position"][1] == 38 and "path" in r for r in trace)
     assert all(r["position"][1] < 38 for r in trace if "pitch" in r and "outcome" not in r)
 
@@ -604,7 +708,8 @@ def test_missed_mount_on_floor_scans_again_from_the_new_position(tmp_path):
         [10, 0, -30, 100, 38, 30], [6, 35, -30, 100, 38, 30],
         [7, 0, -2, 10, 20, 2], [7, 0, 6, 10, 18, 10]])
     result, steps, trace = journey(tmp_path, game, (18, 0, 38), observer=BriefAttachment())
-    assert result.success and all(s["mode"] != "air" for s in steps)
+    assert result.success
+    assert_only_ground_jumps(steps)
     pitches = [r for r in trace if "chain" in r]
     assert [r["pitch"]["end"][1] for r in pitches] == [20, 20, 38]
     footing, = [r for r in trace if r.get("outcome") == "new footing"]
@@ -673,7 +778,10 @@ def test_shallow_one_unit_patch_is_enough(tmp_path):
     game = scene(tmp_path, start=(0, 0, 0), floor=0, inward=(1, 0), boxes=[
         [10, 0, -30, 100, 38, 30], [6, 35, -30, 100, 38, 30], [9.15, 0, -0.8, 10, 18, 0.8]])
     result, steps, trace = journey(tmp_path, game, (18, 0, 38))
-    assert result.success and all(s["mode"] != "air" for s in steps)
+    assert result.success and result.snapshot.link.life == 12
+    assert_only_ground_jumps(steps)
+    jump, = [r for r in trace if r.get("outcome") == "ledge jump"]
+    assert jump["lead_frames"] == 0 and jump["rock_distance"] <= 0.7
     landing = next(r["chain"][0] for r in trace if "chain" in r)
     assert landing["patch_size"] == 1
     assert landing["position"] == pytest.approx((9.575, 18, 0))
@@ -823,7 +931,7 @@ def test_walk_in_from_lip_to_confirmed_patch_before_rest_or_next_pitch(tmp_path,
     assert landed["position"][0] == pytest.approx(7.15)
     next_pitch = next(r for r in trace if "chain" in r and r["position"][1] == 60)
     assert math.dist(next_pitch["position"], (8.5, 60, 0)) <= 1
-    assert all(s["mode"] != "air" for s in load_run(log.run_dir)["steps"])
+    assert_only_ground_jumps(load_run(log.run_dir)["steps"])
 
 
 @pytest.mark.parametrize("offset", [0.6, 1.35])
@@ -971,8 +1079,8 @@ def test_steady_push_against_solid_rock_above_a_guarded_shelf(tmp_path):
         assert result.snapshot.link.mode == "ground" and result.snapshot.link.position[1] == 80
     rows = load_run(log.run_dir)["steps"]
     first = next(i for i, row in enumerate(rows) if row["mode"] == "climb")
-    assert first == 11 and all(r["position"][0] == pytest.approx(9.85) for r in rows[:first+1])
-    assert [i for i, row in enumerate(rows) if "press x 1" in row["action"]] == [8]
+    assert first == 3 and all(r["position"][0] == pytest.approx(9.85) for r in rows[:first+1])
+    assert [i for i, row in enumerate(rows) if "press x 1" in row["action"]] == [0]
     assert_only_ground_jumps(rows)
 
 
@@ -1054,6 +1162,22 @@ def measured(tmp_path, number, start, *, diagonal=False, **options):
         wall, [-990, 268, 2250, -913.4, 273.3, 2360]], **options)
 
 
+def test_run_153_retries_away_from_the_tip_of_the_measured_ledge(tmp_path):
+    start = (-915.74, 258.20, 2304.35)
+    # The first approach ends in a half-unit strip with no hold.
+    # The southeast alternative would put the feet closer to the lip.
+    game = measured(tmp_path, 4, start, diagonal=True, attach_frames=1000,
+                    bad_grips=[[258.2, -2304.95, -2304.45, "miss"]])
+    result, steps, trace = journey(tmp_path, game)
+    assert result.success and result.snapshot.link.life == 12
+    first, second = [r for r in trace if r.get("outcome") == "ledge jump"]
+    assert first["spot"] == pytest.approx(start)
+    assert 0.4 <= math.dist(first["spot"], second["spot"]) <= 0.6
+    assert second["spot"][0] < start[0] and second["spot"][2] < start[2]
+    assert [r["result"] for r in trace if "result" in r and "spot" in r] == ["landed again", "held"]
+    assert_only_ground_jumps(steps)
+
+
 def test_diagonal_grip_and_new_rim_before_retreating_from_the_fourth_ledge(tmp_path):
     start = (-915.92, 258.07, 2303.15)
     goal = (-925, 2312, 274.2)
@@ -1073,7 +1197,7 @@ def test_diagonal_grip_and_new_rim_before_retreating_from_the_fourth_ledge(tmp_p
     push = next(t for t in trace if t.get("outcome") == "pushing into rock")
     assert push["direction"] == pytest.approx(normal, abs=0.01)
     assert result.snapshot.link.position[1] == 273.3 and result.snapshot.link.life == 12
-    assert all(s["mode"] != "air" for s in load_run(log.run_dir)["steps"])
+    assert_only_ground_jumps(load_run(log.run_dir)["steps"])
 
 
 def test_run_58_jump_from_rest_over_low_rock_at_diagonal_face(tmp_path):
@@ -1091,15 +1215,15 @@ def test_run_58_jump_from_rest_over_low_rock_at_diagonal_face(tmp_path):
         skill = resume_top_out(game, start, start)
         trace = []
         skill.trace = trace.append
-        # One neutral hold, eight frames into the face, then cut at takeoff.
-        result = run(game, skill, budget_frames=10, recorder=log)
+        # One neutral hold, one step into reach, then cut at takeoff.
+        result = run(game, skill, budget_frames=3, recorder=log)
         assert result.reason == "budget" and result.info["rest"][1] == 273.3
         assert result.snapshot.link.life == 12 and result.snapshot.link.mode == "ground"
     rows = load_run(log.run_dir)["steps"]
     assert_only_ground_jumps(rows)
     assert "stick l 0 0" in rows[0]["action"]
-    assert [i for i, r in enumerate(rows) if "press x 1" in r["action"]] == [9]
-    assert 12 <= next(i for i, r in enumerate(rows) if r["mode"] == "climb") <= 16
+    assert [i for i, r in enumerate(rows) if "press x 1" in r["action"]] == [2]
+    assert 5 <= next(i for i, r in enumerate(rows) if r["mode"] == "climb") <= 9
     push, = [r for r in trace if r.get("outcome") == "pushing into rock"]
     assert push["direction"] == pytest.approx((-math.sqrt(0.5), math.sqrt(0.5)), abs=0.01)
     assert not any(r.get("outcome") in ("could not attach", "fell") for r in trace)
@@ -1570,20 +1694,37 @@ def test_timed_out_push_on_rubble_jumps_before_changing_footing(tmp_path):
     assert_only_ground_jumps(rows)
 
 
-def test_base_push_without_chest_contact_cannot_jump(tmp_path):
+@pytest.mark.parametrize("distance", [None, 0.71])
+def test_base_push_without_close_chest_contact_cannot_jump(tmp_path, distance):
     game = scene(tmp_path, start=(8.85, 0, 0), floor=0, inward=(1, 0), attach_frames=1000, boxes=[
         [12, 0, -30, 100, 38, 30], [6, 35, -30, 100, 38, 30], [9, 0, -1.5, 12, 18, 1.5]])
-    with patch.object(Wall, "grip_distance", return_value=None) as grip:
-        result, steps, trace = journey(tmp_path, game, (18, 0, 38), budget=300)
-    assert grip.call_count == 2 and result.reason == "no route"
+    with patch.object(Wall, "grip_distance", return_value=distance) as grip:
+        result, steps, trace = journey(tmp_path, game, (18, 0, 38))
+    assert result.reason == "no route"
     assert not any("press x 1" in r["action"] for r in steps)
-    assert len([r for r in trace if r.get("outcome") == "could not attach"]) == 2
+    attempts = [r for r in trace if r.get("outcome") == "could not attach"]
+    assert grip.call_count == len(attempts) and 2 <= len(attempts) <= 4
+    assert [r["rock_distance"] for r in trace if r.get("outcome") == "base jump withheld"] == [distance] * len(attempts)
+
+
+def test_run_145_bad_foot_contact_does_not_discard_the_ledge(tmp_path):
+    # Both of the old contacts, less than a unit apart, would miss here.
+    game = scene(tmp_path, start=(0, 0, 0), floor=0, inward=(1, 0), boxes=[
+        [12, 0, -30, 100, 38, 30], [6, 35, -30, 100, 38, 30], [9, 0, -1.5, 12, 18, 1.5]],
+        attach_frames=1000, bad_grips=[[0, -1, 1, "miss"]])
+    result, steps, trace = journey(tmp_path, game, (18, 0, 38))
+    assert result.success and result.snapshot.link.life == 12
+    first, second = [t for t in trace if t.get("outcome") == "base jump"]
+    assert first["pitch"]["end"] == second["pitch"]["end"]
+    assert abs(first["takeoff"][2] - second["takeoff"][2]) > 1
+    assert not any(t.get("outcome") in ("missed", "fell") for t in trace)
+    assert_only_ground_jumps(steps)
 
 
 def test_missed_grabs_must_be_from_distinct_footing_and_name_the_ledge(tmp_path):
     game = scene(tmp_path, start=(0, 0, 0), floor=0, inward=(1, 0), boxes=[
         [12, 0, -30, 100, 38, 30], [6, 35, -30, 100, 38, 30],
-        [9, 0, -1.5, 12, 18, 1.5]], attach_frames=1000, jump_misses=2)
+        [9, 0, -1.5, 12, 18, 1.5]], attach_frames=1000, jump_misses=4)
     trace = []
     with game:
         skill = GoTo(18, 0, 38)
@@ -1593,10 +1734,11 @@ def test_missed_grabs_must_be_from_distinct_footing_and_name_the_ledge(tmp_path)
         assert first.reason == "budget" and not wall.missed
         failed = run(game, skill, budget_frames=300)
         assert failed.reason == "no route" and "ledge at y 18" in failed.info["why"]
-        assert [t["outcome"] for t in trace if t.get("outcome") in ("base jump", "could not attach")] == [
-            "base jump", "could not attach", "base jump", "could not attach"]
-        assert wall.missed and len(wall.failed_mounts) == 2
-        assert abs(wall.failed_mounts[0].side - wall.failed_mounts[1].side) >= 0.5
+        attempts = [t["outcome"] for t in trace if t.get("outcome") in ("base jump", "could not attach")]
+        assert attempts == ["base jump", "could not attach"] * len(wall.failed_mounts)
+        assert wall.missed and 3 <= len(wall.failed_mounts) <= 4
+        sides = sorted(p.side for p in wall.failed_mounts)
+        assert all(b - a >= 0.5 for a, b in zip(sides, sides[1:]))
 
 
 def test_grab_with_rock_ahead_and_drop_beside_the_push(tmp_path):

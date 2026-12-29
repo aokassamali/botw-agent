@@ -6,6 +6,7 @@ import json
 import math
 import signal
 import socket
+import time
 from collections import Counter, deque
 from contextlib import ExitStack
 from io import BytesIO
@@ -24,7 +25,7 @@ from ..skills import bridges, fight, run
 from ..skills.eval import start_game
 from ..state import Progress, transition_snapshot
 from .actions import PLAYER_SKILLS, SCHEMAS, player_skills
-from .base import HISTORY_SIZE, NOTEBOOK_SIZE, remember, validate_action
+from .base import DIALOGUE_SECONDS, HISTORY_SIZE, NOTEBOOK_SIZE, action_seconds, remember, validate_action
 from .observation import PlayerObserver, compass, describe, nearby, owned_runes, pouch_counts, visible_water
 
 
@@ -40,8 +41,9 @@ def _image(path):
 
 
 class Session:
-    def __init__(self, game, root, meta):
+    def __init__(self, game, root, meta, *, movie_clock=time):
         self.game = game
+        self.movie_clock = movie_clock
         self.rate = game.config.step
         self.observer = PlayerObserver()
         self._hidden = {}
@@ -58,7 +60,7 @@ class Session:
         self.continued = False
         self.events = []
         self.next_capture = None
-        self.dialogue = []
+        self.dialogue = {}
         self.views = []
         self.recorder = Recorder(root / "runs", meta, on_events=self._events)
         self.folder = self.recorder.run_dir
@@ -84,7 +86,9 @@ class Session:
 
     @property
     def seconds(self):
-        return (self.recorder.frame - self.recorder.meta["start_frame"] - self.recorder.menu_frames) / self.rate
+        rec = self.recorder
+        frames = rec.frame - rec.meta["start_frame"] - rec.menu_frames - rec.movie_frames
+        return frames / self.rate + rec.movie_real_seconds
 
     def _events(self, events):
         self.events.extend(events)
@@ -96,11 +100,23 @@ class Session:
         # Keep the schedule across act boundaries, even if a cutscene spans several.
         if self.next_capture is None or link.game_frame >= self.next_capture:
             path = self.folder / "shots" / f"dialogue-{self.decisions:06d}-{link.game_frame}.png"
-            self.dialogue.append(self.game.screenshot(path))
-            if len(self.dialogue) > 4:
-                self.dialogue.pop(0).unlink()
+            self.dialogue[link.game_frame] = self.game.screenshot(path)
             self.next_capture = link.game_frame + 90
         return self.next_capture - link.game_frame
+
+    def _trim_dialogue(self):
+        # Event changes can add samples between the regular 90-frame captures.
+        # Once the call ends, keep the endpoints and four evenly spaced views.
+        frames = list(self.dialogue)
+        if len(frames) <= 6:
+            return
+        keep = {frames[0], frames[-1]}
+        for i in range(1, 5):
+            target = frames[0] + i * (frames[-1] - frames[0]) / 5
+            keep.add(min((f for f in frames if f not in keep), key=lambda f: abs(f - target)))
+        for frame in frames:
+            if frame not in keep:
+                self.dialogue.pop(frame).unlink()
 
     def _view(self, snapshot):
         dx, _, dz = snapshot.camera
@@ -162,19 +178,26 @@ class Session:
         return dict(text=text, screenshot=_image(self.folder / shot), shot=shot,
                     media_type="image/jpeg" if Image is not None else "image/png",
                     view_shots=[dict(view, data=_image(self.folder / view["file"])) for view in self.views],
-                    dialogue_shots=[_image(path) for path in self.dialogue],
-                    dialogue_files=[str(path.relative_to(self.folder)) for path in self.dialogue],
+                    dialogue_shots=[_image(path) for path in self.dialogue.values()],
+                    dialogue_files=[str(path.relative_to(self.folder)) for path in self.dialogue.values()],
                     game_seconds=self.seconds, deaths=self.deaths, decision=self.decisions, dead=link.dead)
 
-    def act(self, name, args, seconds):
+    def act(self, name, args, seconds=None):
+        if seconds is None:
+            seconds = action_seconds(name)
         if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
             raise ValueError("Expected nonnegative game seconds")
+        if name == "dialogue":
+            seconds = min(seconds, DIALOGUE_SECONDS)
         self.decisions += 1
         self.events.clear()
         self.dialogue.clear()
         self.views.clear()
         self.continued = False
-        result = self._execute(name, args, seconds)
+        try:
+            result = self._execute(name, args, seconds)
+        finally:
+            self._trim_dialogue()
         if name == "fight" and "life_before" not in result["info"]:
             # Visibility checks can refuse a target before the skill runs.
             result["info"].update(fight.health(self.snapshot.link.life))
@@ -224,11 +247,13 @@ class Session:
             return dict(success=False, reason="bad arguments", info=dict(error=str(exc)), game_seconds=0)
         before = pouch_counts(self.game.pouch()) if name == "interact" else None
         result = run(self.game, skill, budget_frames=math.floor(seconds * self.rate + 1e-9),
-                     recorder=self.recorder, observer=self.observer, on_event=self._capture)
+                     recorder=self.recorder, observer=self.observer, on_event=self._capture,
+                     movie_clock=self.movie_clock)
         self.snapshot = result.snapshot
         self.progress = self.snapshot.progress or self.progress
-        # Internal event names and the unfiltered scan belong to the scripted caller.
-        info = {k: v for k, v in result.info.items() if k not in ("events", "by_kind", "yaw_error")}
+        # Only dialogue reports the names of the scenes it advanced.
+        info = {k: v for k, v in result.info.items() if k not in ("by_kind", "yaw_error")
+                and (k != "events" or name == "dialogue")}
         if name == "fight" and "enemies" in info:
             self.observer.check_sight(self.game, self.snapshot)
             info["enemies"] = [e for e in info["enemies"] if e["id"] not in self.observer.hidden]
@@ -242,7 +267,7 @@ class Session:
             if item := self._pickup(before):
                 success, reason = True, "success"
                 info["picked_up"] = item
-        return dict(success=success, reason=reason, info=info, game_seconds=result.active_frames / self.rate)
+        return dict(success=success, reason=reason, info=info, game_seconds=result.game_seconds(self.rate))
 
     def _outcome(self, decision, action, result):
         # A direct act can have no log, or a later log can report an observation error.
@@ -295,7 +320,7 @@ class Session:
         if op == "observe":
             return dict(observation=self.observe())
         if op == "act":
-            result = self.act(message.get("skill"), message.get("args", {}), message.get("seconds", 10))
+            result = self.act(message.get("skill"), message.get("args", {}), message.get("seconds"))
             observation = self.observe()
             # Append the completed decision before writing the reply to the socket.
             # On an observation error the client logs the failure instead.

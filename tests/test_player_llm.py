@@ -498,17 +498,23 @@ def test_exact_dialogue_cadence_survives_an_action_boundary(tmp_path):
     with fake_host(tmp_path, BOTW_FAKE_DIALOGUE_AFTER_FRAMES="1", BOTW_FAKE_BREAK_STAGE="dialogue") as (address, folder):
         host = HostClient(address)
         before = host.observe()
-        first = host.act("wait", {"frames": 500})["observation"]
-        last = host.act("dialogue", {}, 25)["observation"]
+        wait = host.act("wait", {"frames": 500})
+        assert wait["result"] == dict(success=False, reason="budget", game_seconds=10,
+                                     info={"scene_still_running": True})
+        first = wait["observation"]
+        dialogue = host.act("dialogue", {}, 25)
+        assert dialogue["result"]["reason"] == "still running"
+        assert dialogue["result"]["info"]["events"] == ["Demo318_0"]
+        last = dialogue["observation"]
         host.close("test")
     start = read(folder, "meta.json")["start_frame"]
     assert before["dialogue_shots"] == []
-    for obs, expected in [(first, [16, 106, 196]), (last, [376, 466, 556, 646])]:
+    for obs, expected in [(first, [16, 106, 196]), (last, [286, 376, 466, 556, 646])]:
         paths = [folder / path for path in obs["dialogue_files"]]
         assert [int(p.stem.rsplit("-", 1)[1]) - start for p in paths] == expected
         for data, path in zip(obs["dialogue_shots"], paths, strict=True):
             check_image(data, obs["media_type"], path)
-    assert len(list((folder / "shots").glob("dialogue-*.png"))) == 7
+    assert len(list((folder / "shots").glob("dialogue-*.png"))) == 8
 
 
 def test_mock_file_cli_and_both_endpoints(tmp_path, capsys):
@@ -742,7 +748,11 @@ def test_player_action_reference_explains_failures_and_limits():
     text = json.dumps(SKILL_LIST).lower()
     for term in ("actor", "ground rays", "yaw", "landmark"):
         assert term not in text
-    for description in descriptions.values():
+    for name, description in descriptions.items():
+        if name == "dialogue":
+            assert "60 game seconds" in description and "10 game seconds" not in description
+            assert all(s in description for s in ("skip=true", "still running", "nothing to advance"))
+            continue
         assert "10 game seconds" in description and "call it again" in description and "timeout" in description
     for name in ("go_to", "interact"):
         for reason in ("no target", "no route", "stuck", "hazard"):
@@ -806,6 +816,69 @@ def test_partial_look_around_keeps_only_finished_turns(tmp_path):
 
 
 CONTROLLER = dict(buttons=[], hold_frames=1, frames=1, stick=None, camera=None)
+
+
+@pytest.mark.parametrize("seconds, durations", [(45, [45]), (90, [60, 30])])
+def test_long_dialogue_and_six_scene_views(tmp_path, seconds, durations):
+    with fake_host(tmp_path, BOTW_FAKE_DIALOGUE_AFTER_FRAMES="1",
+                   BOTW_FAKE_SCENE_FRAMES=str(20 * seconds)) as (address, folder):
+        host = HostClient(address)
+        first = host.act("controls", CONTROLLER)["observation"]
+        kept = set(first["dialogue_files"])
+        start = read(folder, "meta.json")["start_frame"] + 1
+        for i, duration in enumerate(durations):
+            reply = host.act("dialogue", {})
+            running = i + 1 < len(durations)
+            assert reply["result"] == dict(success=not running, reason="still running" if running else "success",
+                                           game_seconds=duration, info=dict(events=["Demo004_0"],
+                                           scene_seconds=duration, scene_still_running=running, movie_skipped=False))
+            obs = reply["observation"]
+            assert ("Dialogue or a scene is playing." in obs["text"]) == running
+            files = obs["dialogue_files"]
+            kept.update(files)
+            frames = [int(Path(f).stem.rsplit("-", 1)[1]) - start for f in files]
+            samples = list(range(90, seconds * 20, 90))
+            samples = [f for f in samples if i * 1200 < f <= (i + 1) * 1200]
+            assert frames == [samples[round(j * (len(samples) - 1) / 5)] for j in range(6)]
+            for data, path in zip(obs["dialogue_shots"], files, strict=True):
+                check_image(data, obs["media_type"], folder / path)
+        assert host.act("dialogue", {"skip": True})["result"] == dict(
+            success=False, reason="nothing to advance", game_seconds=0,
+            info=dict(events=[], scene_seconds=0, scene_still_running=False, movie_skipped=False))
+        summary = host.close("test")
+    assert summary["game_seconds"] == seconds + 0.05
+    assert {str(p.relative_to(folder)) for p in (folder / "shots").glob("dialogue-*.png")} == kept
+    rows = load_run(folder)["steps"]
+    assert not any("press plus 3" in r["action"] for r in rows)
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_skip_does_not_change_in_engine_a_presses(tmp_path, skip):
+    with fake_host(tmp_path, BOTW_FAKE_DIALOGUE_AFTER_FRAMES="1", BOTW_FAKE_SCENE_FRAMES="240") as (address, folder):
+        host = HostClient(address)
+        host.act("controls", CONTROLLER)
+        assert host.act("dialogue", {"skip": 1})["result"]["reason"] == "bad arguments"
+        result = host.act("dialogue", {"skip": skip})["result"]
+        assert result["success"] and not result["info"]["movie_skipped"]
+        assert not result["info"]["scene_still_running"]
+        assert result["info"]["scene_seconds"] == result["game_seconds"] == 12
+        host.close("test")
+    rows = [r for r in load_run(folder)["steps"] if r["skill"] == "dialogue"]
+    assert all(r["action"] in ([], ["release all", "press a 3"]) for r in rows)
+    taps = [r["game_frame"] - r["frames"] for r in rows if "press a 3" in r["action"]]
+    assert [t - taps[0] for t in taps] == list(range(0, 240, 12))
+
+
+@pytest.mark.parametrize("cap, expected", [(100, 45), (15.55, 15.5)])
+def test_player_dialogue_budget_respects_remaining_session_time(tmp_path, cap, expected):
+    client = FakeClient(reply(tool("controls", **CONTROLLER)), reply(tool("dialogue", skip=None)), debrief())
+    with fake_host(tmp_path, BOTW_FAKE_DIALOGUE_AFTER_FRAMES="1", BOTW_FAKE_SCENE_FRAMES="900") as (address, folder):
+        summary = run_session(HostClient(address), LLMPlayer(client, HAIKU, "A"), game_seconds_cap=cap,
+                              decision_seconds=5, max_decisions=2)
+    assert summary["game_seconds"] == expected + 0.05
+    _, scene, _ = records(folder)
+    assert scene["result"]["game_seconds"] == expected
+    assert scene["result"]["reason"] == ("success" if expected == 45 else "still running")
 
 
 def test_controls_schema_bounds_button_names_and_malformed_reask(tmp_path):
@@ -973,7 +1046,8 @@ def test_longer_decision_interval_appears_in_tools_prompt_and_actual_game_time(t
     params = client.calls[0][1]
     assert params["output_config"]["effort"] == "low"
     assert "30 game seconds" in params["system"][0]["text"]
-    assert all("30 game seconds" in t["description"] for t in params["tools"][:-1])
+    for t in params["tools"][:-1]:
+        assert ("60 game seconds" if t["name"] == "dialogue" else "30 game seconds") in t["description"]
     assert "10 game seconds" not in json.dumps(params)
 
 
@@ -1529,6 +1603,7 @@ def test_timed_out_talk_without_a_pickup_stays_budget(tmp_path):
     assert "Dialogue or a scene is playing." in response["observation"]["text"]
     result = response["result"]
     assert not result["success"] and result["reason"] == "budget" and result["game_seconds"] == 10
+    assert result["info"]["scene_still_running"]
     assert "picked_up" not in result["info"]
 
 

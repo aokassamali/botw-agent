@@ -19,6 +19,11 @@ STOP = Decision("stop_playing")
 HISTORY_SIZE = 60
 NOTEBOOK_SIZE = 40
 MODEL_ERRORS = {"api error", "not signed in", "no credit"}
+DIALOGUE_SECONDS = 60
+
+
+def action_seconds(skill, default=10):
+    return DIALOGUE_SECONDS if skill == "dialogue" else default
 
 
 def remember(record, history, notebook):
@@ -119,7 +124,9 @@ class HostClient:
     def observe(self):
         return self._request("observe")["observation"]
 
-    def act(self, skill, args, seconds=10, *, record=None):
+    def act(self, skill, args, seconds=None, *, record=None):
+        if seconds is None:
+            seconds = action_seconds(skill)
         return self._request("act", skill=skill, args=args, seconds=seconds, record=record)
 
     def log(self, record):
@@ -183,7 +190,7 @@ def run_session(host, player, *, game_seconds_cap, decision_seconds=10, max_deci
                 player.prepare_record(record)
             logged = False
             if acted:
-                seconds = min(decision_seconds, remaining / rate)
+                seconds = min(action_seconds(decision.skill, decision_seconds), remaining / rate)
                 try:
                     # Send the choice with the action. A lost reply must not lose a decision.
                     if prepared:

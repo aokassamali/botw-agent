@@ -517,6 +517,8 @@ def test_explicit_dialogue_and_event_death(tmp_path):
         game.step(12)
         result = run(game, Dialogue(), budget_frames=100)
         assert result.success and result.interaction_frames == result.frames == 48
+        assert result.info == dict(events=["Demo318_0"], scene_seconds=48 / game.config.step,
+                                   scene_still_running=False, movie_skipped=False)
     with practice(tmp_path, BOTW_FAKE_DIE_AFTER_FRAMES="1", BOTW_FAKE_DEATH_EVENT_ONLY="1") as game:
         result = run(game, Wait(120), budget_frames=20)
         assert result.reason == "died" and result.snapshot.link.life > 0

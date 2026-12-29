@@ -7,8 +7,11 @@ trunk_length and trunk_width control cut and pre-placed logs. trunk_direction is
 for logs already on the ground. settle_frames lets a freshly cut log slide into place.
 stump_size is length along the log, width across it and height above the bank.
 ledge_floor is a measured height raster with x0,z0,spacing,heights (rows by z).
+Ground jumps can only catch rock within 0.8 on the frame X is pressed.
 jump_misses counts ground jumps onto the rock that fail to find a grip.
 ignored_jumps counts ground presses against the rock that never leave the ground.
+bad_grips lists [floor height, side min, side max, "miss" or "shed"] in the wall's
+rightward coordinate. Rock in those strips looks solid to rays but cannot be held.
 unlisted_trees hides the scenery pines from nearby while retaining object collision.
 objects supplies additional boxes seen only by object rays.
 run_physics defaults on for Guardian scenes. It models the measured speeds,
@@ -128,7 +131,7 @@ def height_hit(start, end, height):
 
 class Wall:
     def __init__(self, game, *, start, floor, boxes, inward=(-1, 0), stamina=1000, actors=(), lip_offset=0.65,
-                 attach_frames=1, jump_misses=0, ignored_jumps=0,
+                 attach_frames=1, jump_misses=0, ignored_jumps=0, bad_grips=(),
                  trunk_length=19, trunk_width=1.2, trunk_direction=(1, 0), stump_size=(1, 1, 1.05),
                  settle_frames=0, walk_inertia=0,
                  ledge_floor=None, unlisted_trees=False, run_physics=None, guardian_demo=None, ravine_return=None,
@@ -148,6 +151,7 @@ class Wall:
         self.attach_frames = attach_frames
         self.jump_misses = jump_misses
         self.ignored_jumps = ignored_jumps
+        self.bad_grips = bad_grips
         self.actors = []
         self.guardians = []
         self.guardian_demo = guardian_demo
@@ -473,20 +477,42 @@ class Wall:
         else:
             g.y = floor
 
+    def _bad_grip(self, y, side):
+        return next((kind for level, low, high, kind in self.bad_grips
+                     if abs(level - y) <= 0.6 and low <= side <= high), None)
+
     def _jump_to_rock(self, x, z):
         """A ground jump clears the low rib. Hands reach the face after four frames."""
         g = self.game
         if not self.jump_wall:
             self.jump_wall = self.jumping = True
             self.takeoff = g.y
+            # Check the chest ray before this frame's motion. Getting
+            # close later in the arc cannot rescue a jump from too far out.
+            dx, dz = x - g.x, z - g.z
+            length = math.hypot(dx, dz)
+            chest = g.x, g.y + 1.1, g.z
+            reach = 0.8 / length if length else 0
+            end = g.x + reach * dx, chest[1], g.z + reach * dz
+            self.bad_takeoff = (self.hit(chest, end) is None
+                                or self._bad_grip(g.y, self._local(g.x, g.z)[1]) is not None)
             self.push = None
         elapsed = g.game_frame - g.jump_start
         t = elapsed / 12
         g.y = self.takeoff + 4 * t * (1 - t)
         depth, side = self._local(x, z)
         wall = self._front(self.takeoff + 1.1, side)
+        if self.slabs and depth > wall - 0.15:
+            # Stop the jump at contact with an angled face. Clamping just
+            # depth would slide a perpendicular jump sideways along the rock.
+            old_depth, old_side = self._local(g.x, g.z)
+            gap = self._front(self.takeoff + 1.1, old_side) - 0.15 - old_depth
+            if math.isfinite(gap):
+                fraction = max(0, gap) / (max(0, gap) + depth - (wall - 0.15))
+                side = old_side + fraction * (side - old_side)
+                wall = self._front(self.takeoff + 1.1, side)
         self._place(min(depth, wall - 0.15), side)
-        if 4 <= elapsed <= 8 and wall - depth <= 0.35 and not self.jump_misses:
+        if 4 <= elapsed <= 8 and wall - depth <= 0.35 and not self.jump_misses and not self.bad_takeoff:
             self._place(wall - 0.15, side)
             self.climbing, g.facing = True, self.inward
             self.jump_wall = self.jumping = False
@@ -731,13 +757,18 @@ class Wall:
         # Ruins can have several walls along the same heading. Walking
         # past the end of one must not snap Link back to its far side.
         wall = self._front(g.y + 0.1, r, ahead_of=depth)
+        defect = self._bad_grip(g.y, r) if self.bad_grips else None
+        if defect == "shed" and d > depth + 1e-6 and wall - depth <= 1.2:
+            # A low projection can deflect the push before chest contact.
+            self._place(depth - 0.016, r)
+            return
         if d >= wall - 0.15 and d > depth + 1e-6:
             self._place(wall - 0.15, r)
             if self.push is None or math.dist(self.push, (dx, dz)) > 0.1:
                 self.push = dx, dz
                 self.push_frames = 0
             self.push_frames += 1
-            if self.push_frames >= self.attach_frames:
+            if not defect and self.push_frames >= self.attach_frames:
                 self.climbing, g.facing = True, self.inward
                 self.push = None
         else:

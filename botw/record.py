@@ -50,6 +50,7 @@ class Recorder:
         self._progress = None
         self.frame = self.meta.get("start_frame")
         self.menu_frames = 0
+        self.movie_frames = self.movie_real_seconds = 0
         self._episode = None
         self._offset = 0
 
@@ -80,7 +81,7 @@ class Recorder:
             _append(self._events, event)
 
     def step(self, snapshot: Snapshot, action=None, *, skill=None, args=None, frames=None, interacting=None,
-             menu_frames=0):
+             menu_frames=0, movie_real_seconds=None):
         source = snapshot.link.game_frame
         if self._offset:
             snapshot = replace(snapshot, link=replace(snapshot.link, game_frame=source + self._offset))
@@ -108,6 +109,11 @@ class Recorder:
         if menu_frames:
             row["menu_frames"] = menu_frames
             self.menu_frames += menu_frames
+        if movie_real_seconds is not None:
+            # The final movie step can already show the next text box.
+            row["movie_real_seconds"] = movie_real_seconds
+            self.movie_frames += frames
+            self.movie_real_seconds += movie_real_seconds
         if snapshot.progress is not None and snapshot.progress != self._progress:
             self._progress = row["progress"] = snapshot.progress
         _append(self._steps, row)

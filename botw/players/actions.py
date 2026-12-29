@@ -20,11 +20,11 @@ class Controls(Skill):
     schema = dict(type="object", properties=properties, required=list(properties), additionalProperties=False)
 
     def start(self, ctx):
-        self.started = ctx.frames
+        self.started = ctx.frames - ctx.movie_frames
         ctx.info["before"] = ctx.info["after"] = _condition(ctx.link)
 
     def tick(self, ctx):
-        elapsed = ctx.frames - self.started
+        elapsed = ctx.frames - ctx.movie_frames - self.started
         remaining = self.args["frames"] - elapsed
         if remaining == 0:
             return Status(True, True, "success")

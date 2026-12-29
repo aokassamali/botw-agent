@@ -41,7 +41,7 @@ def _variety(skills):
 def compute(run, cell_size=CELL_SIZE) -> dict:
     """Summarise one load_run result.
 
-    Duration excludes paused menu frames. Each tick's end observation
+    Duration excludes paused menus and uses real seconds for movie playback. Each tick's end observation
     describes the preceding interval. Time shares are frame-weighted. Coverage counts
     distinct floor(x/size), floor(z/size) cells and visits count tick endpoints in
     each, excluding loading screens. Repetition is the fraction of all ticks in
@@ -60,7 +60,7 @@ def compute(run, cell_size=CELL_SIZE) -> dict:
     damage = deaths = repeats = 0
     last_damage = -math.inf
     previous = origin
-    paused = 0
+    clock_offset = 0
     events = iter(run["events"])
     event = next(events, None)
     episode = None
@@ -75,16 +75,18 @@ def compute(run, cell_size=CELL_SIZE) -> dict:
         if elapsed < 0 or elapsed != row.get("frames", elapsed):
             raise ValueError(f"Inconsistent game frame {frame} after {previous}")
         previous = frame
-        menu_frames = row.get("menu_frames", 0)
-        paused += menu_frames
-        elapsed -= menu_frames
-        active = frame - paused
+        # Keep the raw frame check above for replay. Convert the interval
+        # to the player's clock even when the movie flag just went away.
+        charged = (row["movie_real_seconds"] * rate if "movie_real_seconds" in row
+                   else elapsed - row.get("menu_frames", 0))
+        clock_offset += elapsed - charged
+        active = frame - clock_offset
         while event and event["game_frame"] <= frame:
             key, payload = event["kind"], event["payload"]
             if key == "progress":
-                progress.setdefault(payload["step"], max(0, event["game_frame"] - origin - paused) / rate)
+                progress.setdefault(payload["step"], max(0, event["game_frame"] - origin - clock_offset) / rate)
             if key in ("damage", "enemy_damage", "enemy_killed"):
-                last_damage = event["game_frame"] - paused
+                last_damage = event["game_frame"] - clock_offset
             if key == "damage":
                 damage += payload["amount"]
             elif key == "died":
@@ -97,7 +99,7 @@ def compute(run, cell_size=CELL_SIZE) -> dict:
             key = f"{x},{z}"
             counts[key] += 1
             repeats += active - seen.setdefault(key, active) > 60 * rate
-        times[_activity(row, active - last_damage <= 5 * rate)] += elapsed
+        times[_activity(row, active - last_damage <= 5 * rate)] += charged
         if row.get("skill"):
             skills[row["skill"]] += 1
         sample = row.get("progress", {}).get("collectibles")
@@ -106,7 +108,7 @@ def compute(run, cell_size=CELL_SIZE) -> dict:
     if isinstance(collectibles.get("towers"), str):
         names = [name for name in collectibles["towers"].split(", ") if name]
         collectibles = dict(collectibles, towers=len(names), tower_names=names)
-    frames = previous - origin - paused
+    frames = previous - origin - clock_offset
     decisions = len(rows)
     if "player_actions" in run:
         # A player action may take many controller ticks, or none at all.

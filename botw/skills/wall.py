@@ -130,6 +130,8 @@ class Wall:
         self.missed = []
         self.failed_mounts = []
         self.attempts = []
+        # World positions survive a re-scan with a different face normal.
+        self.jump_spots = {}
 
     def point(self, side, y, depth):
         return (self.x + self.fx * depth - self.fz * side, y,
@@ -327,7 +329,9 @@ class Wall:
         return floor is not None
 
     def failed_mount(self, here, side):
-        return any(abs(p.y - here.y) <= LEVEL and abs(p.side - side) < 0.5 for p in self.failed_mounts)
+        # A push can finish beside the intended footing, especially on rubble.
+        return (any(abs(p.y - here.y) <= LEVEL and abs(p.side - side) < 0.5 for p in self.failed_mounts)
+                or any(p and abs(p.y - here.y) <= LEVEL and abs(p.side - side) < 0.5 for _, p in self.attempts))
 
     def mount(self, here, side):
         """Check the whole walk to the rock, including the last step across a shelf."""
@@ -337,24 +341,39 @@ class Wall:
         if depth is None:
             return None
         foot = Landing(side, here.y, depth - 0.4)
-        n = max(1, math.ceil(math.hypot(here.side - side, here.depth - foot.depth)))
-        probes = [(self.point(here.side, here.y + 1, here.depth), self.point(side, here.y + 1, foot.depth))]
+        return foot if self._walkable(here, foot) else None
+
+    def _walkable(self, here, foot):
+        n = max(1, math.ceil(math.hypot(here.side - foot.side, here.depth - foot.depth)))
+        probes = [(self.point(here.side, here.y + 1, here.depth), self.point(foot.side, here.y + 1, foot.depth))]
         for i in range(1, n + 1):
-            s = here.side + (side - here.side) * i / n
+            s = here.side + (foot.side - here.side) * i / n
             d = here.depth + (foot.depth - here.depth) * i / n
             probes.append((self.point(s, here.y + 0.7, d), self.point(s, here.y - 0.7, d)))
         obstacle, *supports = _cast(self.game, probes)
-        return foot if obstacle is None and None not in supports else None
+        return obstacle is None and None not in supports
 
-    def nearby_mount(self, here, origin):
-        """Try supported contacts within a couple of steps at the base."""
-        options = []
-        for ds in (0, -0.6, 0.6, -1.2, 1.2, -1.8, 1.8):
-            foot = self.mount(here, origin.side + ds)
-            if foot and foot.depth + 0.4 >= here.depth:
-                distance = math.hypot(foot.side - here.side, foot.depth + 0.4 - here.depth)
-                options.append((distance, foot))
-        return min(options, key=lambda item: item[0])[1] if options else None
+    def other_mounts(self, here, target):
+        """Enter a different stretch of the base, preferably towards the landing."""
+        sign = 1 if target.side >= here.side else -1
+        for distance in (2.5, 2, 3, 1.5, 3.5, 4, 1, 0.6):
+            for ds in (sign * distance, -sign * distance):
+                side = here.side + ds
+                if self.failed_mount(here, side):
+                    continue
+                depth, = self.fronts([(side, here.y + 0.8)])
+                if depth is None:
+                    continue
+                foot = Landing(side, here.y, depth - 0.4)
+                if foot.travel(target) > self.reach or not self.connected(foot, target):
+                    continue
+                # Approach parallel to the wall before pushing in. A bulge
+                # can block a straight walk from the old contact to the new.
+                for back in (0.8, 0):
+                    via = Landing(side, here.y, foot.depth - back)
+                    if self._walkable(here, via) and (not back or self._walkable(via, foot)):
+                        yield via, foot
+                        break
 
     def _fan(self, here):
         """Measure the local face, which may turn well away from the distant rim."""
@@ -409,6 +428,42 @@ class Wall:
         x, y, z = position
         hit, = self.game.rays([((x, y + LEVEL, z), (x, y - LEVEL, z))])
         return hit is not None and abs(y + LEVEL - 2 * LEVEL * hit - level) <= 0.3
+
+    def drop_clearance(self, position, level):
+        """Distance to missing ledge floor within three units, excluding solid wall."""
+        x, y, z = position
+        bearings = FAN[::3]
+        sides = self.game.rays([((x, y + h, z), (x + 3 * dx, y + h, z + 3 * dz))
+                                for dx, dz in bearings for h in (0.5, 1.1)])
+        barriers = [3 * max(knee, chest) if knee is not None and chest is not None else math.inf
+                    for knee, chest in zip(sides[::2], sides[1::2])]
+        probes = [(d, x + dx * d, z + dz * d) for d in (i / 8 for i in range(1, 25))
+                  for (dx, dz), wall in zip(bearings, barriers) if d < wall]
+        hits = _cast(self.game, (((u, level + 1, v), (u, level - 1, v)) for _, u, v in probes))
+        return next((d for (d, _, _), hit in zip(probes, hits) if hit is None), 3.0)
+
+    def safe_shift(self, start, end, level, clearance):
+        """Check a short sideways walk on the same shelf before moving the feet."""
+        x, _, z = start
+        dx, dz = end[0] - x, end[2] - z
+        n = max(1, math.ceil(math.hypot(dx, dz) / 0.125))
+        points = [(x + dx * i / n, z + dz * i / n) for i in range(1, n + 1)]
+        rays = (((u, level + 0.6, v), (u, level - 0.6, v)) for u, v in points)
+        if any(hit is None or abs(0.6 - 1.2 * hit) > 0.3 for hit in _cast(self.game, rays)):
+            return False
+        # A return through the original rest can traverse a longer stretch.
+        return all(self.drop_clearance((u, level, v), level) >= clearance for u, v in points[::-2])
+
+    def preferred_rest(self, planned):
+        """Reuse a successful standing spot only on the same confirmed patch."""
+        point = self.centre(planned)
+        good = [p for p, held in self.jump_spots.items() if held and abs(p[1] - planned.y) <= 0.3
+                and math.dist(point, p) <= max(1, planned.patch_size / 2)]
+        for p in sorted(good, key=lambda p: math.dist(point, p)):
+            if self.safe_shift(point, p, planned.y, self.drop_clearance(point, planned.y)):
+                q = self.local(p)
+                return Landing(q.side, planned.y, q.depth, planned.patch_size)
+        return planned
 
     def supported(self, position, dx, dz, level, *, descending=False):
         """A drop before the rock is unsafe. A probe inside the rock needs no floor."""

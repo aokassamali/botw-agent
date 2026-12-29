@@ -1,6 +1,7 @@
 """One held game, one bounded decision at a time."""
 
 import math
+import time
 from dataclasses import dataclass, field, replace
 
 from ..game import GameError
@@ -26,11 +27,16 @@ class Result(Status):
     interaction_frames: int = 0
     snapshot: Snapshot | None = None
     menu_frames: int = 0
+    movie_frames: int = 0
+    movie_real_seconds: float = 0
 
     @property
     def active_frames(self):
-        """Keep frames on the engine clock for replay, charge only unpaused time."""
-        return self.frames - self.menu_frames
+        """Only these frames run at the game's fixed rate."""
+        return self.frames - self.menu_frames - self.movie_frames
+
+    def game_seconds(self, rate):
+        return self.active_frames / rate + self.movie_real_seconds
 
 
 class Skill:
@@ -40,6 +46,8 @@ class Skill:
     description = ""
     arguments = {}
     auto_dialogue = True
+    skip_movies = False
+    charge_movie_time = False
 
     def __init__(self, **args):
         self.args = args
@@ -61,6 +69,10 @@ class Skill:
 SKILLS: dict[str, type[Skill]] = {}
 MENU_LIMIT = 32 * MENU_FRAMES
 WORLD_WAIT_LIMIT = 360
+MOVIE_LIMIT = 20
+MOVIE_POLL = 0.05
+SKIP_HOLD = 0.5
+SKIP_ATTEMPTS = 3
 MAX_BRAKES = 5
 
 
@@ -69,17 +81,19 @@ class _Budget(Exception):
 
 
 class Context:
-    """Skills may read the game at a hold. All time passes through advance, once per tick."""
+    """Skills advance once per tick. The runner owns real-time movie playback."""
 
     def __init__(self, game, budget, observer, recorder, skill):
         self.game = game
-        self.budget = budget
+        self.frame_budget = budget
         self.pitch_deadline = None
         self.crossing_deadline = None
         self.observer = observer
         self.recorder = recorder
         self.skill = skill
-        self.frames = self.interaction_frames = self.menu_frames = 0
+        self.frames = self.interaction_frames = self.menu_frames = self.scene_frames = 0
+        self.movie_frames = self.movie_real_seconds = self.skip_attempts = 0
+        self.movie_skipped = False
         self.slowed_frames = 0
         self.brakes = 0
         self.events = []
@@ -108,8 +122,16 @@ class Context:
         return self.snapshot.link
 
     @property
+    def budget(self):
+        # Pitch and crossing deadlines use the raw frame counter.
+        return self.frame_budget + self.movie_frames
+
+    @property
     def remaining(self):
-        return max(0, self.budget - (self.frames - self.menu_frames))
+        spent = self.frames - self.menu_frames - self.movie_frames
+        if self.skill.charge_movie_time:
+            spent += math.ceil(self.movie_real_seconds * self.game.config.step - 1e-8)
+        return max(0, self.frame_budget - spent)
 
     def _missing_state(self, exc):
         # The batch was drained. Never repeat a step just because its
@@ -119,12 +141,24 @@ class Context:
         clock = self.game.step_status()
         if not clock.get("held"):
             raise GameError("Lost frame hold during world transition") from exc
+        if not hasattr(self, "snapshot"):
+            # A new call can begin in the middle of a movie. Retry the
+            # initial read at the same hold before stepping a world load.
+            try:
+                return self.game.state()
+            except GameError as retry:
+                if str(retry) != str(exc):
+                    raise
+        elif self.link.movie:
+            # Video playback can outlive the world. Keep polling on the
+            # movie clock, including while the event name is unavailable.
+            return dict(game_frame=clock["game_frame"], event=self.link.event, movie=True, life=self.link.life)
         return dict(game_frame=clock["game_frame"], loading=True)
 
     def _read(self, state, reset=False):
         event = state.get("event", "")
         life = state.get("life")
-        missing = state.get("loading") and not (event or state.get("game_menu"))
+        missing = state.get("loading") and not (event or state.get("movie") or state.get("game_menu"))
         snapshot = None
         if not (event or state.get("movie") or state.get("game_menu") or missing or (life is not None and life <= 0)):
             try:
@@ -149,15 +183,16 @@ class Context:
             # A Demo can outlast the world or end before the camera returns.
             # Keep the script suspended, including between those two holds.
             old = None if reset else self.snapshot
-            pos = {} if missing else self.game.pos()
+            pos = {} if missing or (old and state.get("movie")) else self.game.pos()
             if "x" not in pos:
                 pos = dict(zip("xyz", old.link.position if old else (0, 0, 0)))
             link = LinkState.from_replies(pos, state, old.link if old else None, step=self.game.config.step)
             snapshot = Snapshot(link, old.camera if old else (0, 0, 1))
             if reset:
                 self.pouch = {"items": []}
-        if event and (reset or self.link.event != event):
-            self.events.append(event)
+        scene = snapshot.link.scene_name
+        if scene and (reset or self.link.scene_name != scene):
+            self.events.append(scene)
         snapshot.target = self.target
         snapshot.progress = self.progress
         return snapshot
@@ -291,13 +326,26 @@ class Context:
                 raise GameError(f"Lost frame hold during {self.skill.name} ({step})")
         except GameError as exc:
             state = self._missing_state(exc)
+        self._observe_step(state, n, commands if action is None else action, paused=paused)
+        return status
+
+    def _observe_step(self, state, n, action, *, paused=False, movie_seconds=None):
         if state["game_frame"] != self.link.game_frame + n:
             raise GameError(f"Lost frame hold during {self.skill.name} ({state})")
         self.frames += n
-        paused = paused or bool(state.get("game_menu"))
-        if paused:
+        paused = movie_seconds is None and (paused or bool(state.get("game_menu")))
+        if movie_seconds is not None:
+            self.movie_frames += n
+            self.movie_real_seconds += movie_seconds
+            if self.pitch_deadline is not None:
+                self.pitch_deadline += n
+            if self.crossing_deadline is not None:
+                self.crossing_deadline += n
+        elif paused:
             self.menu_frames += n
-        interacting = bool(self.link.event or self.link.movie or paused or self.no_world_since is not None)
+        elif self.link.scene_name:
+            self.scene_frames += n
+        interacting = bool(self.link.scene_name or paused or self.no_world_since is not None)
         if interacting:
             self.interaction_frames += n
         previous = self.link
@@ -310,14 +358,66 @@ class Context:
             self.last_life = life
         self.skill.after_step(self, previous)
         if self.recorder is not None:
-            self.recorder.step(self.snapshot, commands if action is None else action,
+            self.recorder.step(self.snapshot, action,
                                skill=self.skill.name, args=self.skill.args, frames=n, interacting=interacting,
-                               menu_frames=n if paused else 0)
-        return status
+                               menu_frames=n if paused else 0, movie_real_seconds=movie_seconds)
+
+    def play_movie(self, clock, on_event):
+        """Keep feeding frames to the video player, timing both playback and input in real seconds."""
+        self.held = frozenset()
+        self.game.release()
+        left = MOVIE_LIMIT - self.movie_real_seconds
+        if self.skill.charge_movie_time:
+            left = min(left, self.remaining / self.game.config.step)
+        last = clock.monotonic()
+        deadline = last + left
+        after_hold = False
+        commands = ("release all",)
+        while self.link.movie and not self.link.dead and last < deadline - 1e-9:
+            stride = on_event(self.link) if on_event else None
+            now = clock.monotonic()
+            hold = (self.skill.skip_movies and not after_hold and self.skip_attempts < SKIP_ATTEMPTS
+                    and deadline - now >= SKIP_HOLD)
+            if hold:
+                self.game.hold("minus")
+                commands += ("hold minus",)
+                self.skip_attempts += 1
+            # A hold is one recorded input. Keep stepping during it, then
+            # release before reading the flag. Leave a neutral poll between holds.
+            end = min(deadline, clock.monotonic() + (SKIP_HOLD if hold else MOVIE_POLL))
+            frames = 0
+            try:
+                while True:
+                    n = min(2, stride or 2)
+                    step = self.game.step(n)
+                    if not (step.get("held") and step.get("parked") and step.get("frames") == n):
+                        raise GameError(f"Lost frame hold during movie ({step})")
+                    frames += n
+                    remaining = end - clock.monotonic()
+                    if remaining > 0:
+                        clock.sleep(min(MOVIE_POLL, remaining))
+                    if clock.monotonic() >= end - 1e-9:
+                        break
+            finally:
+                if hold:
+                    self.game.release("minus")
+            try:
+                state = self.game.state()
+            except GameError as exc:
+                state = self._missing_state(exc)
+            now = clock.monotonic()
+            self._observe_step(state, frames, commands, movie_seconds=now - last)
+            last = now
+            # The port reports a movie flag, with no separate skip event.
+            # Its first clear read may be on the neutral step after release.
+            if (hold or after_hold) and not self.link.movie:
+                self.movie_skipped = True
+            after_hold = hold
+            commands = ("release minus",) if hold else ()
 
     def close_menu(self):
         """Back out of nested screens even at a budget cut. Stop pressing B once control returns."""
-        if not self.link.menu:
+        if not self.link.menu or self.link.movie:
             return
         self.game.release()
         # A cut can catch a screen mid-transition, when the first press is ignored.
@@ -346,7 +446,7 @@ class PolicySkill(Skill):
         return ctx.advance(4, *commands, action=action)
 
 
-def run(game, skill, *, budget_frames, recorder=None, observer=None, on_event=None) -> Result:
+def run(game, skill, *, budget_frames, recorder=None, observer=None, on_event=None, movie_clock=time) -> Result:
     """Drive one skill, including any dialogue interruptions. Leave the game held and neutral.
 
     on_event(link) runs at each event hold. It may request a shorter stride to
@@ -370,6 +470,13 @@ def run(game, skill, *, budget_frames, recorder=None, observer=None, on_event=No
                     break
                 ctx._advanced = False
                 try:
+                    if ctx.link.movie:
+                        ctx.play_movie(movie_clock, on_event)
+                        until_press = 0
+                        if ctx.link.movie and not ctx.link.dead:
+                            status = Status(True, False, "scene still running", dict(scene_still_running=True))
+                            break
+                        continue
                     if ctx.no_world_since is not None:
                         left = WORLD_WAIT_LIMIT - (ctx.frames - ctx.no_world_since)
                         if left <= 0:
@@ -380,7 +487,7 @@ def run(game, skill, *, budget_frames, recorder=None, observer=None, on_event=No
                         ctx.held = frozenset()
                         ctx.advance(min(left, 2 if ctx.crossing_deadline is not None else 8), "release all")
                         continue
-                    in_event = ctx.link.event or ctx.link.movie
+                    in_event = ctx.link.scene_name
                     ctx.event_stride = on_event(ctx.link) if in_event and on_event else None
                     if in_event and skill.auto_dialogue:
                         ctx.held = frozenset()
@@ -412,11 +519,16 @@ def run(game, skill, *, budget_frames, recorder=None, observer=None, on_event=No
             game.journey = game.tree_swing = None
             game.trunks = {}
         info = {**ctx.info, **status.info}
+        if ctx.movie_frames or ctx.link.movie:
+            info.update(movie=ctx.link.movie, movie_real_seconds=ctx.movie_real_seconds,
+                        movie_skipped=ctx.movie_skipped)
+        if status.reason == "budget" and ctx.link.scene_name:
+            info["scene_still_running"] = True
         if ctx.moved:
             info.update(life_before=ctx.life_before, life_after=ctx.last_life, life_lost=ctx.life_lost)
         if ctx.events:
             info["events"] = ctx.events
         return Result(True, status.success, status.reason, info, ctx.frames, ctx.interaction_frames, ctx.snapshot,
-                      ctx.menu_frames)
+                      ctx.menu_frames, ctx.movie_frames, ctx.movie_real_seconds)
     finally:
         game.release()

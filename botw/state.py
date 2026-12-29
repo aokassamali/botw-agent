@@ -92,6 +92,11 @@ class LinkState:
     def dead(self):
         return _dead(self.life, self.event)
 
+    @property
+    def scene_name(self):
+        # The port supplies the event name but only a flag for video.
+        return self.event or ("movie" if self.movie else "")
+
     @classmethod
     def from_replies(cls, pos, state, previous=None, *, step=20):
         """Velocity is a world-space finite difference in units per simulated second."""
@@ -399,14 +404,11 @@ class EventTracker:
         def emit(kind, **payload):
             events.append(Event(kind, link.game_frame, link.hour, payload))
 
-        def active(s):
-            return s.event or ("movie" if s.movie else "")
-
-        if not old or active(old) != active(link):
-            if old and active(old):
-                emit("event_end", name=active(old))
-            if active(link):
-                emit("event_start", name=active(link))
+        if not old or old.scene_name != link.scene_name:
+            if old and old.scene_name:
+                emit("event_end", name=old.scene_name)
+            if link.scene_name:
+                emit("event_start", name=link.scene_name)
         if old and not (old.dead or old.loading or link.loading):
             if old.life is not None and link.life is not None and link.life != old.life:
                 emit("damage" if link.life < old.life else "healed", amount=abs(link.life - old.life))

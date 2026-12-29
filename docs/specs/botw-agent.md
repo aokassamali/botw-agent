@@ -1557,6 +1557,43 @@ The warm way to Owa Daim, found and partly built (2026-12-28, later):
   foot, one had its jump press ignored by the game at the top ledge (Link
   0.35 from the rock, still on the ground after the press; the cause of
   that is not known yet).
+- The ledge jump that "the game ignored" was not ignored. Measured: in the
+  failed run Link was sliding backward off the rock's foot at the moment of
+  the press (velocity pointing straight away from the rock), and a sliding
+  Link cannot jump. Put on the two resting spots by teleport, the jump held
+  the wall 16 times of 16 from the good run's spot and 3 of 16 from the
+  failed run's, half a unit along the same ledge, on any bearing; rays show
+  the face equally upright at both. So what decides a ledge jump is where
+  along the ledge Link takes off, and a retry has to move, not repeat.
+- Scenes. `dialogue` now lasts up to 60 game seconds a call and says what
+  it saw (a 156-second scene by the tower: three calls with names and
+  times, where the GPT session spent sixteen empty ones). The tower
+  sequence itself showed something the frame budget cannot handle: part of
+  it is a pre-rendered movie, and a movie plays in real time however fast
+  the game is stepped (730 game frames in 1.2 real seconds, picture still
+  fading in). A press of 3 game frames lasts 5 real milliseconds at that
+  speed, so no short press registers; buttons have to be held in real
+  time. Tested by hand with held presses, one at a time: X then + skips
+  the movie (as on the console: X brings up the "Skip" prompt, + confirms;
+  the movie flag clears about a second later); X then minus does not, X
+  alone does not, minus alone does not, A then minus does not. (My first
+  reading, "minus skips it", was wrong: the + had already worked and the
+  flag cleared while minus was held.) Movies are now paced by the clock in
+  every skill, so the whole tower sequence completes in seven `dialogue`
+  calls and control returns; the skip itself is being corrected to X then
+  +. For training this means an episode must not start a movie, or it
+  stalls for a minute or more of real time.
+- Climb round, checked live. A first version went 0 of 12, and the fault
+  was in my brief: I had asked for the jump from a standing start, which
+  put the press 1.0 to 1.7 from the rock, and every press that had ever
+  held was within 0.72. Corrected (walk in until the rock is within 0.7,
+  then press; give up the spot if it is not reached or the rock sheds
+  him; after a miss move half a unit along the ledge, up to four attempts)
+  it went 22 of 24, no deaths, every arrival at full health but one.
+  Evaluation 20: 7 of 10, 5 of 5, 4 of 4, no deaths. 992 offline tests.
+  The two failures: one "blocked on the fallen trunk" (once in 24, as
+  before), and the top ledge once more, where four attempts from four
+  spots all failed (two shed, two missed).
 - The falls correction still paints the dry slope below two ankle-deep hill
   ponds as shallow water (soft, so it only costs a detour). It will apply
   to deadly water only.

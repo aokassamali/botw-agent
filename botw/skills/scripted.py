@@ -106,12 +106,27 @@ class Wait(Scripted):
 
 class Dialogue(Skill):
     name = "dialogue"
-    description = "Advance the current dialogue or item box until control returns."
-    schema = _schema()
+    description = "Advance the current dialogue, item message or movie until control returns."
+    charge_movie_time = True
+    arguments = {"skip": "Hold the skip button during movies only, default false."}
+    schema = _schema(arguments, skip=["boolean", "null"])
+
+    def __init__(self, skip=False):
+        if type(skip) is not bool:
+            raise ValueError("skip must be a boolean")
+        super().__init__(skip=skip)
+        self.skip_movies = skip
 
     def tick(self, ctx):
-        # The runner applies the same 3-in-12 rule before every skill tick.
-        return _ok()
+        # The runner handles the scene before calling tick.
+        return _ok() if ctx.events else _fail("nothing to advance")
+
+    def finish(self, ctx, status):
+        running = bool(ctx.link.scene_name)
+        if running and status.reason in ("budget", "scene still running"):
+            status.reason = "still running"
+        ctx.info.update(events=ctx.events, scene_seconds=ctx.scene_frames / ctx.game.config.step + ctx.movie_real_seconds,
+                        scene_still_running=running, movie_skipped=ctx.movie_skipped)
 
 
 def _turn(ctx, yaw, pitch="keep"):

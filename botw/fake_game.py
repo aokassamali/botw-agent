@@ -121,6 +121,9 @@ class _Story:
         self.event = ""
         self.load_event_at = None
         self.wait, self.taps = 60, 0
+        self.pending_movie = False
+        self.movie_started = self.minus_since = None
+        self.movie_seen = False
         self.gap = 0
         self.climbing = 0
         self.profile = game.save_dir / "save_0"
@@ -224,8 +227,31 @@ class _Story:
         d = math.hypot(dx, dz)
         return 0.15 < d < 1.8 and dz < 0 and (dx * self.facing[0] + dz * self.facing[1]) > 0.9 * d
 
+    def _start_movie(self):
+        self.pending_movie = False
+        self.movie_started = self.game.movie_clock.monotonic()
+        self.minus_since = None
+        self.movie_seen = False
+
+    def update_movie(self):
+        """Video and its skip button run on a separate clock, even at a step hold."""
+        if self.movie_started is None:
+            return
+        g = self.game
+        now = g.movie_clock.monotonic()
+        skipped = g.movie_skippable and self.minus_since is not None and now - self.minus_since >= 0.3 - 1e-9
+        if skipped or now - self.movie_started >= g.movie_seconds - 1e-9:
+            self.movie_started = self.minus_since = None
+            self.taps = g.movie_text_taps
+            if not self.taps:
+                self.event = ""
+
     def _dialogue(self, pressed):
         g = self.game
+        if self.movie_started is not None:
+            if "minus" in self.previous and self.minus_since is None:
+                self.minus_since = g.movie_clock.monotonic()
+            return
         if self.event == "Demo025_0" and self.broken == "ready":
             return
         if self.wait:
@@ -240,6 +266,9 @@ class _Story:
                 return
             self.taps -= 1
             self.wait = 6
+            return
+        if self.pending_movie:
+            self._start_movie()
             return
         event, self.event = self.event, ""
         if event == "Demo102_0":
@@ -436,6 +465,11 @@ class FakeGame:
     BOTW_FAKE_AUTOSAVE_AFTER_FRAMES writes a slot during play when the switch is on.
     BOTW_FAKE_DIALOGUE_AFTER_FRAMES starts a four-press Demo318_0 in the practice scene.
     BOTW_FAKE_DIALOGUE_WAIT delays the first accepted press during this event.
+    BOTW_FAKE_SCENE_FRAMES gives an in-engine Demo004_0 a fixed length.
+    BOTW_FAKE_MOVIE_SECONDS plays a real-time video during Demo004_0.
+    BOTW_FAKE_MOVIE_TEXT_TAPS adds text before and after the video.
+    BOTW_FAKE_MOVIE_SKIPPABLE=1 accepts minus held for 0.3 real seconds.
+    BOTW_FAKE_MISS_ONCE=movie_state loses one state read during playback.
     BOTW_FAKE_WALL supplies a 3D practice scene as JSON (see fake_wall.py).
     Use BOTW_FAKE_MISS_ONCE=reload or BOTW_FAKE_BREAK_STAGE=reload to drop loads.
     """
@@ -448,7 +482,8 @@ class FakeGame:
         no_enemy=False, ground_offset=0.0, corridor=False, broken="", miss_once="",
         no_save_command=False, no_save_sites=False, ignore_save_request=False, load_event_delay=0,
         legacy_state=False, hang_after_frames=0, die_after_frames=0, death_event_only=False,
-        autosave_after_frames=0, no_autosave_command=False, dialogue_after_frames=0, dialogue_wait=0, wall=None,
+        autosave_after_frames=0, no_autosave_command=False, dialogue_after_frames=0, dialogue_wait=0,
+        scene_frames=0, movie_seconds=0, movie_text_taps=0, movie_skippable=False, movie_clock=time, wall=None,
     ):
         self.port = port
         self.step = step
@@ -467,6 +502,11 @@ class FakeGame:
         self.die_after_frames = die_after_frames
         self.dialogue_after_frames = dialogue_after_frames
         self.dialogue_wait = dialogue_wait
+        self.scene_frames = scene_frames
+        self.movie_seconds = movie_seconds
+        self.movie_text_taps = movie_text_taps
+        self.movie_skippable = movie_skippable
+        self.movie_clock = movie_clock
         self.death_event_only = death_event_only
         self.autosave = True
         self.autosave_after_frames = autosave_after_frames
@@ -546,6 +586,10 @@ class FakeGame:
             die_after_frames=int(env.get("BOTW_FAKE_DIE_AFTER_FRAMES", 0)),
             dialogue_after_frames=int(env.get("BOTW_FAKE_DIALOGUE_AFTER_FRAMES", 0)),
             dialogue_wait=int(env.get("BOTW_FAKE_DIALOGUE_WAIT", 0)),
+            scene_frames=int(env.get("BOTW_FAKE_SCENE_FRAMES", 0)),
+            movie_seconds=float(env.get("BOTW_FAKE_MOVIE_SECONDS", 0)),
+            movie_text_taps=int(env.get("BOTW_FAKE_MOVIE_TEXT_TAPS", 0)),
+            movie_skippable=env.get("BOTW_FAKE_MOVIE_SKIPPABLE") == "1",
             death_event_only=env.get("BOTW_FAKE_DEATH_EVENT_ONLY") == "1",
             autosave_after_frames=int(env.get("BOTW_FAKE_AUTOSAVE_AFTER_FRAMES",
                                               120 if "BOTW_COPY_INDEX" in env else 0)),
@@ -677,7 +721,16 @@ class FakeGame:
                 self.story._write()
             if (self.story and self.story.phase == "practice"
                     and previous_play < self.dialogue_after_frames <= self.play_frames):
-                self.story.event, self.story.wait, self.story.taps = "Demo318_0", self.dialogue_wait, 4
+                if self.movie_seconds > 0:
+                    self.story.event, self.story.wait, self.story.taps = "Demo004_0", 0, self.movie_text_taps
+                    if self.movie_text_taps:
+                        self.story.pending_movie = True
+                    else:
+                        self.story._start_movie()
+                elif self.scene_frames > 0:
+                    self.story.event, self.story.wait, self.story.taps = "Demo004_0", self.scene_frames - 1, 0
+                else:
+                    self.story.event, self.story.wait, self.story.taps = "Demo318_0", self.dialogue_wait, 4
             if previous_play < self.die_after_frames <= self.play_frames:
                 if not self.death_event_only:
                     self.life = 0
@@ -694,6 +747,8 @@ class FakeGame:
                 self.facing = dx / distance, dz / distance
         self.sticks = {k: s for k, s in self.sticks.items() if s[2] > self.game_frame}
         self.buttons = {k: end for k, end in self.buttons.items() if end > self.game_frame}
+        if self.story and "minus" not in self.buttons:
+            self.story.minus_since = None
 
     def _queued(self, name, **fields):
         return dict(queued=name, frame=self.frame, apply_frame=self.game_frame + 1, **fields)
@@ -876,6 +931,8 @@ class FakeGame:
                       if ready and key in values else dict(found=False)) for key in names}
 
     def _command(self, name, *args):
+        if self.story:
+            self.story.update_movie()
         if self.held and name in ("stick", "hold", "press") and self.story and not (self.story.event or self.story.loading):
             # An in-place load stays held. Start fault injection again with the next action.
             self._restoring = False
@@ -928,11 +985,16 @@ class FakeGame:
             event = self.story.event if self.story and now >= self._world_at else ""
             if self.wall and self.wall.demo_left:
                 event = self.wall.demo_event
+            movie = event == "Demo102_0" or (self.story is not None and self.story.movie_started is not None)
+            if self.story and self.story.movie_started is not None:
+                if self.story.movie_seen and self.story.fail("movie_state"):
+                    raise ValueError("No world loaded")
+                self.story.movie_seen = True
             state = dict(frame=self.frame, game_frame=self.game_frame, uptime_s=now - self._start, fps=fps,
                          hour=self.hour, hour_held=False,
                          game_menu=now < self._world_at or bool(self.story and self.story.menu),
                          save_requests=self.save_requests, save_writes=self.save_writes,
-                         event=event, movie=event == "Demo102_0", overlay_menu=False)
+                         event=event, movie=movie, overlay_menu=False)
             if not self.legacy_state:
                 state.update(draw=self.draw, title=self._world_at == math.inf,
                              loading=now < self._world_at < math.inf or bool(self.story and self.story.loading))
@@ -997,6 +1059,8 @@ class FakeGame:
             self.buttons[args[0]] = math.inf
             return self._queued(name, button=args[0])
         elif name == "release":
+            if self.story and (not args or args[0] in ("minus", "all")):
+                self.story.minus_since = None
             if self.jump_start == self.game_frame and (not args or args[0] in ("x", "all")):
                 self.jump_start = None  # Cancelled at the hold, before the first frame.
             if "right" in self.buttons and args and args[0] == "right":

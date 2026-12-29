@@ -1,6 +1,8 @@
 """The player-facing instructions and action reference."""
 
-CONTROLS = """You control the character in a video game through the actions below. The game is paused while you think.
+from .base import DIALOGUE_SECONDS
+
+CONTROLS = """You control the character in a video game through the actions below. The game is paused while you think, except for movies.
 Call exactly one action each time. The usual limit is {seconds:g} game seconds ("budget").
 Paused menu time is free. Actions close menus before returning.
 On a wall, go_to finishes the current climb to a rest before stopping. You can simply call
@@ -27,8 +29,12 @@ TRAVEL_TIMEOUT = (' The timeout ("budget") is {seconds:g} game seconds. On a wal
 
 DESCRIPTIONS = {
     "wait": "Stay still for the requested number of frames. Time passes and dialogue advances.",
-    "dialogue": "Press A repeatedly to advance dialogue or an item message until control returns. "
-                "Ends immediately if nothing is open.",
+    "dialogue": "Press A to advance dialogue and messages until control returns, "
+                f"for up to {DIALOGUE_SECONDS} game seconds. Movies play in real time, up to 20 seconds per call. "
+                "During a movie, skip=true holds the skip button (−). It has no effect on other scenes. "
+                "Reports scene names, time spent and whether a movie was skipped. "
+                '"still running" means the scene continues after this call. '
+                '"nothing to advance" means no scene or message was open.',
     "look_around": "Turn the camera a quarter turn four times, taking a picture at each stop. "
                    'Ends facing the original view. "turn failed" means the camera could not turn. '
                    '"view changed" means it did not return to its starting direction.',
@@ -72,6 +78,7 @@ DESCRIPTIONS = {
 
 ARGUMENTS = {
     "wait": dict(frames="Number of frames to wait, zero or more."),
+    "dialogue": dict(skip="Hold the skip button during movies only. Defaults to false."),
     "go_to": dict(x="East-west coordinate, or null with a target.", z="North-south coordinate, or null with a target.",
                   y="Optional height.", arrival="Horizontal and vertical tolerance, positive, default 3.",
                   target="An id from the nearby list, or null to use x and z.",
@@ -114,6 +121,6 @@ def player_skill(name, schema, seconds=10):
         elif key == "rune":
             spec = dict(type="string")
         properties[key] = dict(spec, description=ARGUMENTS[name][key])
-    timeout = TRAVEL_TIMEOUT if name == "go_to" else TIMEOUT
+    timeout = {"dialogue": "", "go_to": TRAVEL_TIMEOUT}.get(name, TIMEOUT)
     return dict(name=name, description=DESCRIPTIONS[name] + timeout.format(seconds=seconds),
                 schema=dict(schema, properties=properties))
