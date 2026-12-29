@@ -39,6 +39,7 @@ class Climber:
         self.falling = False
         self.blocked_at = None
         self.center = self.rest = None
+        self.settle_since = self.brake_edge = None
         self.last_standing = None
         self.last_y = self.air_y = None
         self.jumps = []
@@ -61,6 +62,7 @@ class Climber:
         self.chain = ()
         self.blocked_at = None
         self.center = self.rest = None
+        self.settle_since = self.brake_edge = None
         self.last_standing = None
         self.last_y = self.air_y = None
         self.jumps = []
@@ -139,6 +141,7 @@ class Climber:
         self.attach_frames = 0
         self.highest = source.y
         self.grip_direction = None
+        self.base_direction = None
         self.jump_frame = None
         self.closest = math.inf
         self.pitch = dict(start=self.wall.centre(source), end=self.wall.centre(target), travel=source.travel(target))
@@ -148,6 +151,7 @@ class Climber:
 
     def _ascent(self, ctx, here, ledges, base):
         wall = self.wall
+        direct = None
         # No walking approach on a ledge. Test the grip at the feet
         # after choosing the pitch, even if the far scan suggests another mount.
         foot = wall.mount(here, here.side) if base else here
@@ -164,6 +168,15 @@ class Climber:
                     chain = wall.choose(foot)
                     if chain:
                         break
+            # On uneven rubble the hypothetical walk-up point can have
+            # no floor at Link's height even with the face at arm's length.
+            # Use the real footing for the push, never a walk over the gap.
+            if not chain and not wall.failed_mount(here, here.side):
+                direct = self._grip(here, here.y, inward=True)
+                if direct:
+                    chain = wall.choose(here, from_grip=True)
+                    if chain:
+                        foot = here
         if not chain:
             if base and not foot:
                 # Keep an explanation even when no walkable approach was
@@ -172,7 +185,7 @@ class Climber:
                 if options:
                     wall.attempts.append((min(options, key=here.travel), None))
             return False
-        if base:
+        if base and not direct:
             # Only line up on the floor. On a shelf do the traverse on the rock.
             aligned = wall.mount(here, chain[0].side)
             if aligned and wall.connected(aligned, chain[0]):
@@ -180,6 +193,10 @@ class Climber:
         self.base = base
         self.foot = foot
         self._pitch(ctx, foot if base else here, chain[0], ledges=ledges, chain=chain)
+        if direct:
+            self.base_direction = direct
+            self._trace(ctx, outcome="base grip from current footing", direction=direct,
+                        rock_distance=wall.grip_distance(ctx.link.position, *direct))
         return True
 
     def _rescan(self, ctx, here):
@@ -263,7 +280,8 @@ class Climber:
         rubble = (not landed and self.vertical > 0 and not self.joining and self.base
                   and abs(here.y - self.source.y) < MIN_RISE
                   and self.highest - self.source.y < MIN_RISE and self.wall.at_base(here))
-        self._trace(ctx, pitch=self.pitch, outcome="landed" if landed else "new footing" if rubble else "missed")
+        self._trace(ctx, pitch=self.pitch, outcome="landed" if landed else "new footing" if rubble else "missed",
+                    velocity=ctx.link.velocity, facing=ctx.link.facing_b, camera=ctx.snapshot.camera)
         if not landed and not rubble:
             self.wall.missed.append((self.source, target))
         joining, self.joining = self.joining, False
@@ -272,16 +290,28 @@ class Climber:
         if not joining and here.y >= self.source.y + MIN_RISE - LEVEL:
             self.trail.append(self.source)
         # The rim can be lower than the shelf. Keep the original target
-        # and its height, and take the first guarded step on this very hold.
+        # and its height, but release the mantle input before walking.
         self.rest = None
+        self.brake_edge = None
         if landed and target.patch_size and not at_base:
             self.center = target
+            self.settle_since = ctx.link.game_frame
             self.center_from = here
             self.center_frames = self.center_progress = 0
             self.center_best = math.inf
-            # A long climb can consume almost the whole pitch overrun.
-            # Never turn a budget cut partway through centring into a rest.
-            ctx.pitch_deadline = max(ctx.pitch_deadline or 0, ctx.frames + CENTER_FRAMES)
+
+    def _advance(self, ctx, frames, *commands, jump=False):
+        since = ctx.link.game_frame
+        step = ctx.advance(frames, *commands, centering=self.center is not None, grip=jump, replan=True)
+        if step.info.get("brake"):
+            self.settle_since = since
+            self.brake_edge = step.info["edge"]
+            # A cancelled press doesn't count. A jump already sent can
+            # still read ground for a frame, so keep its in-air bearing.
+            if self.jump_frame is None:
+                self.attach_frames = 0
+                self.grip_direction = None
+        return step
 
     def _walk(self, ctx, x, z, *, strength=1, jump=False):
         """All ledge motion, including the push onto rock, is a single guarded frame."""
@@ -296,7 +326,7 @@ class Climber:
             return None
         walk.steer_toward(ctx.game, x, z, frames=1, strength=strength)
         commands = ("press x 1",) if jump else ()
-        return ctx.advance(1, "release b", *commands, centering=self.center is not None, grip=jump)
+        return self._advance(ctx, 1, "release b", *commands, jump=jump)
 
     def _at_rest(self, ctx, distance):
         self.rest, self.center = self.center, None
@@ -331,9 +361,15 @@ class Climber:
             strength = max(0.18, 0.8 * min(1, distance))
             for turn in (0, math.pi / 4, -math.pi / 4):
                 dx, dz = math.cos(bearing + turn), math.sin(bearing + turn)
+                if self.brake_edge:
+                    if self._toward_drop(ctx.link.position, dx, dz):
+                        continue
+                    strength = min(0.4, strength)
                 step = self._walk(ctx, px + dx, pz + dz, strength=strength)
                 if step is not None:
                     self.center_frames += 1
+                    if not step.info.get("brake"):
+                        self.brake_edge = None
                     return step
             floor = self.wall.floor_under(ctx.link.position, target.y)
             if near and floor:
@@ -353,19 +389,32 @@ class Climber:
         return self._jump_stop(ctx, f"{len(self.jumps)} failed jumps of {JUMP_LIMIT} frames "
                                    f"(rock distances {distances})")
 
+    def _toward_drop(self, position, dx, dz):
+        if not self.brake_edge:
+            return False
+        x, _, z = position
+        a, _, b = self.brake_edge
+        return dx * (a - x) + dz * (b - z) > 0
+
+    def _grip(self, here, level, *, inward=False):
+        position = self.wall.centre(here)
+        for dx, dz in self.wall.grip(here):
+            if inward and dx * self.wall.fx + dz * self.wall.fz < 0.5:
+                continue
+            if (not self._toward_drop(position, dx, dz)
+                    and self.wall.grip_distance(position, dx, dz) is not None
+                    and self.wall.supported(position, dx, dz, level)):
+                return dx, dz
+
     def _ledge_jump(self, ctx, here):
         """One bearing from this rest. Never walk around to find a second contact."""
         if self.grip_direction is None:
             if len(self.jumps) >= JUMP_TRIES:
                 return self._failed_jumps(ctx)
-            level = (self.rest or self.source).y
-            for direction in self.wall.grip(here):
-                if (self.wall.grip_distance(ctx.link.position, *direction) is not None
-                        and self.wall.supported(ctx.link.position, *direction, level)):
-                    self.grip_direction = direction
-                    break
-            else:
+            self.grip_direction = self._grip(here, (self.rest or self.source).y)
+            if not self.grip_direction:
                 return self._jump_stop(ctx, f"no safe grip within {JUMP_REACH} units")
+            self.brake_edge = None
 
         return self._grip_step(ctx, here, press=self.attach_frames == JUMP_LEAD)
 
@@ -381,6 +430,8 @@ class Climber:
         step = self._walk(ctx, x + dx, z + dz, strength=0.8, jump=press)
         if step is None:
             return None if self.base else self._jump_stop(ctx, "unsafe step to wall")
+        if step.info.get("brake"):
+            return step
         self.attach_frames += 1
         if self.attach_frames == 1:
             self._trace(ctx, outcome="pushing into rock", direction=self.grip_direction, pitch=self.pitch,
@@ -422,7 +473,7 @@ class Climber:
             x, _, z = ctx.link.position
             walk.steer_toward(ctx.game, x + dx, z + dz, frames=1, strength=0.8)
             return ctx.advance(1, "release b")
-        if self.left_ground:
+        if self.left_ground or self.brake_edge:
             return ctx.advance(1, "stick l 0 0")
         # Some holds still read ground just after X. Keep the lead-in's
         # support check until the first airborne or climbing frame.
@@ -463,6 +514,7 @@ class Climber:
                 self.chain = ()
                 return ctx.advance(1, "stick l 0 0")
             self.foot = other
+            self.base_direction = None
             self.attach_frames = 0
         if self.target.y < here.y:
             # Never walk off to reach a lower landing. Verify both the
@@ -495,10 +547,12 @@ class Climber:
         self.attach_frames += n
         x, _, z = self.wall.point(self.foot.side, here.y, max(self.foot.depth + 0.4, here.depth + 0.4))
         px, _, pz = ctx.link.position
+        if self.base_direction:
+            x, z = px + self.base_direction[0], pz + self.base_direction[1]
         length = math.hypot(x - px, z - pz)
         self.grip_direction = (x - px) / length, (z - pz) / length
         walk.steer_toward(ctx.game, x, z, frames=n)
-        return ctx.advance(n, "release b")
+        return self._advance(ctx, n, "release b")
 
     def _recover(self, ctx, here, reason):
         wall = self.wall
@@ -581,6 +635,7 @@ class Climber:
         if self.last_standing:
             self.route.block_wall(self.last_standing, (self.wall.fx, self.wall.fz))
         self.target = self.center = self.rest = None
+        self.settle_since = self.brake_edge = None
         self.chain = ()
         self.attached = self.returning = self.joining = False
 
@@ -594,6 +649,29 @@ class Climber:
         here = self.wall.local(ctx.link.position)
         if self.attached:
             self._finish(ctx, here)
+        if self.center:
+            # A long climb can consume almost the whole pitch overrun.
+            # Keep the remaining centring allowance across neutral holds.
+            allowance = CENTER_FRAMES - self.center_frames + int(self.settle_since is not None)
+            ctx.pitch_deadline = max(ctx.pitch_deadline or 0, ctx.frames + allowance)
+        if self.settle_since is not None:
+            step = ctx.wait_for_stop(self.settle_since, centering=self.center is not None)
+            if step:
+                return step
+            self.settle_since = None
+            if self.brake_edge:
+                if self.center and not self.exit_wall and not self.returning:
+                    grip = self._grip(here, here.y)
+                    if grip:
+                        # We can start the next pitch without moving along
+                        # the lip. Recheck this grip after the stamina wait.
+                        self._trace(ctx, outcome="grip after brake", direction=grip, edge=self.brake_edge,
+                                    landing=self.wall.describe(self.center))
+                        self.center = None
+                        self.rest = here
+                elif self.target and self.base and self.jump_frame is None:
+                    self.target = None
+                    self.chain = ()
         if self.center:
             step = self._center(ctx, here)
             if step is not None:

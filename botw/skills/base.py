@@ -59,6 +59,7 @@ class Skill:
 SKILLS: dict[str, type[Skill]] = {}
 MENU_LIMIT = 32 * MENU_FRAMES
 WORLD_WAIT_LIMIT = 360
+MAX_BRAKES = 5
 
 
 class _Budget(Exception):
@@ -78,6 +79,7 @@ class Context:
         self.skill = skill
         self.frames = self.interaction_frames = self.menu_frames = 0
         self.slowed_frames = 0
+        self.brakes = 0
         self.events = []
         self.event_stride = None
         self.interrupted_at = None
@@ -171,6 +173,7 @@ class Context:
         if not drop:
             return n, None, None
         right, up = controls["l.x"], controls["l.y"]
+        self.walk_input = right, up
         if drop.brake:
             right = up = 0
         else:
@@ -190,8 +193,22 @@ class Context:
                        goal=self.target[::2] if self.target else None,
                        outcome="braked at drop" if braking else "slowed at drop",
                        measured_speed=math.hypot(vx, vz) / self.game.config.step,
+                       velocity=self.link.velocity, facing=self.link.facing_b, camera=self.snapshot.camera,
+                       requested_stick=self.walk_input if drop else None, brakes=self.brakes,
                        turn_clearance=narrow, slowed_frames=self.slowed_frames,
                        **(vars(drop) if drop else {})))
+
+    def wait_for_stop(self, since, *, centering=False):
+        """Take a fresh stationary reading before steering after a mantle or brake."""
+        elapsed = self.link.game_frame - since
+        # The first observation of a new call has no previous position,
+        # so its default zero velocity cannot prove a stop.
+        speed = math.hypot(*self.link.velocity) / self.game.config.step
+        if self.frames and elapsed > 0 and self.link.facing_b and speed <= 0.001:
+            return None
+        if elapsed >= 60:
+            return Status(True, False, "no route", dict(why="could not settle on the ground"))
+        return self.advance(1, "stick l 0 0", "release b", "release x", centering=centering)
 
     def advance(self, n, *commands, menu=False, quick=False, action=None, retreat=False, centering=False,
                 replan=False, timber=False, grip=False, narrow=False, _closing=False) -> Status:
@@ -234,7 +251,9 @@ class Context:
                     self.held = action.buttons - cancel
                     action = replace(action, left=left, buttons=self.held)
                 if drop.brake:
-                    status = Status(not replan, False, "no route", dict(why="unsafe drop ahead", **vars(drop)))
+                    self.brakes += 1
+                    status = Status(not replan or self.brakes >= MAX_BRAKES, False, "no route",
+                                    dict(why="unsafe drop ahead", **vars(drop)))
             if drop or narrow:
                 self._trace_footing(n, drop, narrow)
         try:

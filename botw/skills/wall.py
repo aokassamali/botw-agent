@@ -318,9 +318,12 @@ class Wall:
                                   self.point(here.side, here.y - MIN_RISE, d))])
         return floor is not None
 
+    def failed_mount(self, here, side):
+        return any(abs(p.y - here.y) <= LEVEL and abs(p.side - side) < 0.5 for p in self.failed_mounts)
+
     def mount(self, here, side):
         """Check the whole walk to the rock, including the last step across a shelf."""
-        if any(abs(p.y - here.y) <= LEVEL and abs(p.side - side) < 0.5 for p in self.failed_mounts):
+        if self.failed_mount(here, side):
             return None
         depth, = self.fronts([(side, here.y + 0.8)])
         if depth is None:
@@ -463,7 +466,7 @@ class Wall:
             room += 1
         return room
 
-    def choose(self, here):
+    def choose(self, here, *, from_grip=False):
         """Search the ascending graph. Test the preferred chain, then remove unverified edges."""
         room = lru_cache(None)(self._room)
 
@@ -473,7 +476,10 @@ class Wall:
                 return ()
             options = []
             for b in self.landings:
-                if b.y < a.y + MIN_RISE or a.travel(b) > self.reach or (a, b) in self.failed:
+                if b.y < a.y + MIN_RISE or a.travel(b) > self.reach:
+                    continue
+                failure = self.failed.get((a, b))
+                if failure and not (from_grip and a == here and failure == "start blocked from outside"):
                     continue
                 if self.missed_pitch(a, b):
                     continue
@@ -497,7 +503,9 @@ class Wall:
 
         while chain := best(here):
             for a, b in zip((here, *chain), chain):
-                if not self.connected(a, b):
+                # A confirmed grip at the current feet needs no approach
+                # through rubble behind Link. Still check the whole face.
+                if not self.connected(a, b, attached=from_grip and a == here):
                     best.cache_clear()
                     break
             else:

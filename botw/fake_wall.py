@@ -12,6 +12,7 @@ objects supplies additional boxes seen only by object rays.
 run_physics defaults on for Guardian scenes. It models the measured speeds,
 steering carry, sprint fatigue and the slow recovery after exhausting the wheel.
 coast adds the measured stick response and six frames of travel after release.
+mantle_carry is a one-off horizontal coast [dx,dz] on the first top-out.
 shoves supplies external motion after input, [xmin,xmax,frames,dx,dz] in world units per frame.
 walk_inertia is the fraction of walking velocity carried into the next frame.
 ravine_return optionally supplies a rim position and event duration after a deep fall.
@@ -108,14 +109,15 @@ class Wall:
                  attach_frames=1, jump_misses=0, trunk_length=19, trunk_width=1.2, trunk_direction=(1, 0),
                  settle_frames=0, walk_inertia=0,
                  ledge_floor=None, unlisted_trees=False, run_physics=None, guardian_demo=None, ravine_return=None,
-                 objects=(), coast=False, shoves=()):
+                 objects=(), coast=False, shoves=(), mantle_carry=None):
         self.game = game
         self.floor = floor
         self.ledge_floor = ledge_floor
         self.unlisted_trees = unlisted_trees
         self.objects = objects
         self.shoves = shoves
-        self.coast = coast
+        self.coast = coast or bool(mantle_carry)
+        self.mantle_carry = mantle_carry
         self.boxes = [b for b in boxes if len(b) == 6]
         self.slabs = [_Slab(b) for b in boxes if len(b) != 6]
         self.lip_offset = lip_offset
@@ -135,7 +137,7 @@ class Wall:
                 if not life:
                     hp = 500
             self.actors.append((name, x, y, z, hp))
-        self.run_physics = coast or (bool(self.guardians) if run_physics is None else run_physics)
+        self.run_physics = self.coast or (bool(self.guardians) if run_physics is None else run_physics)
         self.eyes = {}
         for i in self.guardians:
             _, x, y, z, _ = self.actors[i]
@@ -461,6 +463,10 @@ class Wall:
             floor = self.ground(g.x, g.z, max(y, g.y))
             if floor is not None and abs(floor - y) <= step + 0.1:
                 g.y, self.climbing = floor, False
+                if up > 0 and self.mantle_carry:
+                    self.roll, self.mantle_carry = self.mantle_carry, None
+                    self.roll_frames = 6
+                    self.heading = math.atan2(self.roll[1], self.roll[0])
             elif math.isfinite(after):  # Traversed the side of a bump.
                 g.y = y
                 self._place(after - 0.15, side)
@@ -558,6 +564,7 @@ class Wall:
             return
         if self.climbing:
             self.heading = None
+            self.roll_frames = 0
             if self.tree_contact:
                 if "b" in g.buttons or self.stamina <= 0:
                     self.tree_contact = False

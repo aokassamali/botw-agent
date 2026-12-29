@@ -972,7 +972,7 @@ def test_air_over_a_step_is_not_a_failed_wall(tmp_path, gain):
         assert not any(row.get("outcome") == "fell" for row in trace)
 
 
-def test_run_13_moves_immediately_from_low_rim_to_the_planned_landing(tmp_path):
+def test_run_13_settles_then_moves_from_low_rim_to_the_planned_landing(tmp_path):
     # The exposed nose at 229.90 rises 0.37 to the scanned shelf. Approximate
     # the slope by steps shallow enough to walk without another grab.
     boxes = [[-980, 207.4, 2280, -919.9, 250, 2350], [-980, 246, 2280, -914, 250, 2350],
@@ -988,8 +988,9 @@ def test_run_13_moves_immediately_from_low_rim_to_the_planned_landing(tmp_path):
     assert planned == pytest.approx((-918.3, 230.27, 2318.4))
     assert landed["position"] == pytest.approx((-916.85, 229.90, 2318.4))
     i = next(i for i, s in enumerate(steps) if s["position"][1] == 229.90)
-    assert steps[i + 1]["frames"] == 1 and steps[i + 1]["position"][0] < steps[i]["position"][0]
-    assert guard.call_count == len(steps) - i - 1
+    assert steps[i + 1]["frames"] == 1 and "stick l 0 0" in steps[i + 1]["action"]
+    assert steps[i + 2]["position"][0] < steps[i]["position"][0]
+    assert guard.call_count == len(steps) - i - 2
     assert all(call.args[-1] == planned[1] for call in guard.call_args_list)
     assert all(s["mode"] == "ground" and s["life"] == 12 for s in steps[i:])
     assert result.reason == "budget" and result.info["rest"][1] == planned[1]
@@ -997,14 +998,14 @@ def test_run_13_moves_immediately_from_low_rim_to_the_planned_landing(tmp_path):
     assert result.info["next_pitch"]["start"] == result.info["rest"]
 
 
-def resume_top_out(game, start, landing, goal=(-925, 2304, 273.3), *, patch_size=3):
+def resume_top_out(game, start, landing, goal=(-925, 2304, 273.3), *, patch_size=3, inward=(-1, 0)):
     """The measured floors start at ground contact. Seed the incoming pitch only."""
     game.data("set god_mode false")
     game.step(0)
     skill = GoTo(*goal)
     route = Route(game, *goal[:2], goal_y=goal[2])
     climber = Journey.resume(route, None, start)
-    wall = Wall(game, start[0], start[2], -1, 0, goal[2], pitch_reach(1000))
+    wall = Wall(game, start[0], start[2], *inward, goal[2], pitch_reach(1000))
     climber._begin(wall)
     source = wall.local((start[0], start[1] - 12, start[2]))
     target = replace(wall.local(landing), patch_size=patch_size)
@@ -1014,12 +1015,14 @@ def resume_top_out(game, start, landing, goal=(-925, 2304, 273.3), *, patch_size
     return skill
 
 
-def measured(tmp_path, number, start):
+def measured(tmp_path, number, start, *, diagonal=False, **options):
     # The recorded rays give the walking floor. The back wall and rim
     # complete this small section of the scene for the next grip.
     floors = json.loads((Path(__file__).parent / "fixtures" / "ledge-floors.json").read_text())
+    wall = ([-980, 190, 2290, -931.08, 273.3, 2320, 0, 1, 0] if diagonal else
+            [-990, 190, 2250, -918.25, 273.3, 2360])
     return scene(tmp_path, start=start, ledge_floor=floors[f"ledge {number}"], boxes=[
-        [-990, 190, 2250, -918.25, 273.3, 2360], [-990, 268, 2250, -913.4, 273.3, 2360]])
+        wall, [-990, 268, 2250, -913.4, 273.3, 2360]], **options)
 
 
 def test_diagonal_grip_and_new_rim_before_retreating_from_the_fourth_ledge(tmp_path):
@@ -1059,14 +1062,15 @@ def test_run_58_jump_from_rest_over_low_rock_at_diagonal_face(tmp_path):
         skill = resume_top_out(game, start, start)
         trace = []
         skill.trace = trace.append
-        # A cut at takeoff must follow the jump through to the next rest.
-        result = run(game, skill, budget_frames=9, recorder=log)
+        # One neutral hold, eight frames into the face, then cut at takeoff.
+        result = run(game, skill, budget_frames=10, recorder=log)
         assert result.reason == "budget" and result.info["rest"][1] == 273.3
         assert result.snapshot.link.life == 12 and result.snapshot.link.mode == "ground"
     rows = load_run(log.run_dir)["steps"]
     assert_only_ground_jumps(rows)
-    assert [i for i, r in enumerate(rows) if "press x 1" in r["action"]] == [8]
-    assert 12 <= next(i + 1 for i, r in enumerate(rows) if r["mode"] == "climb") <= 16
+    assert "stick l 0 0" in rows[0]["action"]
+    assert [i for i, r in enumerate(rows) if "press x 1" in r["action"]] == [9]
+    assert 12 <= next(i for i, r in enumerate(rows) if r["mode"] == "climb") <= 16
     push, = [r for r in trace if r.get("outcome") == "pushing into rock"]
     assert push["direction"] == pytest.approx((-math.sqrt(0.5), math.sqrt(0.5)), abs=0.01)
     assert not any(r.get("outcome") in ("could not attach", "fell") for r in trace)
@@ -1084,7 +1088,7 @@ def test_descent_cannot_walk_out_onto_a_sloping_lip(tmp_path):
         trace = []
         skill.trace = trace.append
         result = run(game, skill, budget_frames=300)
-        assert result.reason == "no route" and result.frames == 0
+        assert result.reason == "no route" and result.frames == 1
         assert any(t.get("outcome") == "unsafe descent" for t in trace)
         assert result.snapshot.link.position == start and result.snapshot.link.life == 12
 
@@ -1105,7 +1109,7 @@ def test_passed_landing_rests_on_the_measured_floor_without_turning_back(tmp_pat
     with game, patch.object(walk, "steer_toward", side_effect=carry) as motion:
         skill = resume_top_out(game, tip, planned, patch_size=2)
         result = run(game, skill, budget_frames=1)
-        assert result.reason == "budget" and result.frames == motion.call_count == 1
+        assert result.reason == "budget" and result.frames == 2 and motion.call_count == 1
         assert result.info["rest"] == pytest.approx((-915.58, 258.063, 2303.48), abs=0.001)
         assert result.info["next_pitch"]["start"] == result.info["rest"]
         assert result.info["next_pitch"]["end"][1] == 273.3
@@ -1122,7 +1126,7 @@ def test_stalled_centring_requires_patch_radius_and_floor_height(tmp_path, dista
     with game:
         skill = resume_top_out(game, start, (start[0] - distance, level, start[2]), patch_size=patch_size)
         result = run(game, skill, budget_frames=1)
-        assert result.frames == 30 and result.snapshot.link.life == 12
+        assert result.frames == 31 and result.snapshot.link.life == 12
         if rest:
             assert result.reason == "budget" and result.info["rest"] == pytest.approx(start, abs=0.001)
             assert result.info["next_pitch"]["start"] == result.info["rest"]
@@ -1161,7 +1165,8 @@ def test_measured_lip_moves_to_the_planned_landing_before_grabbing(tmp_path, tip
     push = next(r for r in trace if r.get("outcome") == "pushing into rock")
     assert push["position"][2] < 2305
     rows = load_run(log.run_dir)["steps"]
-    assert math.dist(rows[0]["position"], planned) < math.dist(tip, planned)
+    assert "stick l 0 0" in rows[0]["action"] and rows[0]["position"] == pytest.approx(tip)
+    assert math.dist(rows[1]["position"], planned) < math.dist(tip, planned)
     assert_only_ground_jumps(rows)
     assert all(row["life"] == 12 for row in rows)
 
@@ -1183,14 +1188,14 @@ def test_measured_ledge_three_centring_progress_and_limits(tmp_path, speed, fram
         result = run(game, skill, budget_frames=1)
     assert result.snapshot.link.life == 12 and result.snapshot.link.mode == "ground"
     if reason:
-        assert result.frames == frames and result.reason == "no route"
+        assert result.frames == frames + 1 and result.reason == "no route"
         assert result.info["why"] == reason and result.info["landing"] == pytest.approx(planned)
         assert trace[-1]["outcome"] == "could not reach centre"
     else:
         assert result.reason == "budget" and 40 < result.frames <= 240
         assert math.dist(result.info["rest"], planned) <= 0.25
         rest = next(r for r in trace if r.get("outcome") == "at rest")
-        assert rest["center_frames"] == result.frames
+        assert rest["center_frames"] == result.frames - 1
 
 
 def test_disconnected_rest_stays_still(tmp_path):
@@ -1202,7 +1207,98 @@ def test_disconnected_rest_stays_still(tmp_path):
         skill = resume_top_out(game, start, (9.5, 60, 0), goal=(18, 0, 80))
         result = run(game, skill, budget_frames=300)
     assert result.reason == "no route" and result.info["why"] == "no safe step to ledge centre"
-    assert result.frames == 0 and result.snapshot.link.position == start
+    assert result.frames == 1 and result.snapshot.link.position == start
+
+
+def test_mantle_carry_on_a_two_unit_shelf_settles_before_centring(tmp_path):
+    class LateFacing(StateObserver):
+        # Suppress the first stationary facing reading after the drift.
+        missed = False
+
+        def read(self, game, **kwargs):
+            view = super().read(game, **kwargs)
+            if not self.missed and view.link.position[1] == 22 and not any(view.link.velocity):
+                self.missed = True
+                view.link = replace(view.link, facing_b=None)
+            return view
+
+    game = scene(tmp_path, start=(0, 0, 0), floor=0, inward=(1, 0), mantle_carry=(0, 0.45), attach_frames=1000, boxes=[
+        [8, 0, -30, 80, 42, 30], [5, 39, -30, 80, 42, 30], [6, 0, -1, 8, 22, 1]])
+    observer = LateFacing()
+    result, steps, trace = journey(tmp_path, game, (18, 0, 42), observer=observer)
+    assert result.success, result.info
+    assert observer.missed
+    assert all(s["life"] == 12 for s in steps)
+    assert [t["position"][1] for t in trace if t.get("outcome") == "landed"] == [22, 42]
+    i = next(i for i, s in enumerate(steps) if s["mode"] == "ground" and s["position"][1] == 22)
+    coast = steps[i + 1:i + 9]
+    assert all("stick l 0 0" in s["action"] and s["mode"] == "ground" for s in coast)
+    assert coast[-1]["position"][2] - steps[i]["position"][2] == pytest.approx(0.45)
+    assert coast[-1]["position"] == coast[-2]["position"] == coast[-3]["position"]
+    assert any("press x 1" in s["action"] for s in steps[i + 9:])
+    assert not any(t.get("outcome") == "fell" for t in trace)
+
+
+@pytest.mark.parametrize("x,within_reach", [(8.25, True), (7.35, False)])
+def test_brake_during_centring_rechecks_the_stopped_position(tmp_path, x, within_reach):
+    start = (x, 60, 0)
+    # A sideways shove on the first step after settling sends him towards
+    # the exposed side. The same shelf has rock straight ahead.
+    with exposed_shelf(tmp_path, start=start, shoves=[[x - 0.05, x + 0.05, 1, 0, 0.85]],
+                       attach_frames=1000) as game, Recorder(tmp_path, {}) as log:
+        skill = resume_top_out(game, start, (9.2, 60, 0), (18, 0, 80), inward=(1, 0))
+        trace = []
+        skill.trace = trace.append
+        result = run(game, skill, budget_frames=1200, recorder=log)
+    assert result.success and result.info["brakes"] == 1, result.info
+    brake, = [t for t in trace if t.get("outcome") == "braked at drop"]
+    push, = [t for t in trace if t.get("outcome") == "pushing into rock"]
+    if within_reach:
+        grip, = [t for t in trace if t.get("outcome") == "grip after brake"]
+        assert brake["position"] == grip["position"] == push["pitch"]["start"] == pytest.approx((x, 60, 0.85))
+        assert brake["frame"] < grip["frame"]
+    else:
+        assert not any(t.get("outcome") == "grip after brake" for t in trace)
+        assert math.dist(push["pitch"]["start"], (9.2, 60, 0)) <= 0.25
+    assert all(s["life"] == 12 for s in load_run(log.run_dir)["steps"])
+
+
+@pytest.mark.parametrize("tip,planned", [
+    ((-915.256, 258.240, 2305.246), (-915.922, 258.188, 2304.003)),  # run 73
+    ((-915.117, 258.173, 2305.013), (-915.967, 258.159, 2303.693)),  # run 75
+])
+def test_eastward_drift_on_measured_fourth_ledge_recovers_across_calls(tmp_path, tip, planned):
+    # Approximate the drift even *after* the neutral hold, so the guard
+    # has to recover. The rock above the measured floor runs diagonally.
+    with measured(tmp_path, 4, tip, diagonal=True, attach_frames=1000,
+                  shoves=[[-915.4, -914.75, 4, 0.079, -0.097]]) as game:
+        skill = resume_top_out(game, tip, planned, patch_size=2)
+        trace = []
+        skill.trace = trace.append
+        first = run(game, skill, budget_frames=300)
+        assert first.reason == "budget" and first.info["rest"][1] == 273.3
+        assert 0 < first.info["brakes"] < 5
+        assert any(t.get("outcome") == "ledge jump" for t in trace)
+        assert not any(t.get("outcome") == "fell" for t in trace)
+        last = run(game, GoTo(-925, 2304, 273.3), budget_frames=300)
+        assert last.success and last.info["brakes"] == 0 and last.snapshot.link.life == 12
+
+
+def test_rubble_below_the_nominal_mount_uses_the_current_footing(tmp_path):
+    # A narrow stone at the foot leaves the nominal point 0.4 out from
+    # the face almost a unit below Link. The wall is already within reach.
+    start = (8.85, 0.95, 0)
+    game = scene(tmp_path, start=start, floor=0, inward=(1, 0), attach_frames=1000, boxes=[
+        [12, 0, -30, 100, 38, 30], [6, 35, -30, 100, 38, 30],
+        [9, 0, -1.5, 12, 18, 1.5], [8.75, 0, -1.4, 9, 0.95, 1.4]])
+    result, steps, trace = journey(tmp_path, game, (18, 0, 38), budget=300)
+    assert result.reason == "budget" and result.info["rest"][1] == 18, result.info
+    grip, = [t for t in trace if t.get("outcome") == "base grip from current footing"]
+    assert grip["rock_distance"] == pytest.approx(0.15)
+    jump, = [t for t in trace if t.get("outcome") == "base jump"]
+    assert jump["takeoff"] == pytest.approx(start)
+    assert [i for i, s in enumerate(steps) if "press x 1" in s["action"]] == [60]
+    assert result.info["brakes"] == 0 and all(s["life"] == 12 for s in steps)
 
 
 def test_step_on_rubble_does_not_blacklist_the_only_ledge(tmp_path):

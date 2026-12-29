@@ -1404,6 +1404,26 @@ The warm way to Owa Daim, found and partly built (2026-12-28, later):
   dump on the box (never committed): asked of Codex, with freezing water,
   lava and poison as hard limits. This also answers the open point above
   ("water cannot be seen before the first swim").
+- First GPT session (2026-12-29, `codex exec` on Asad's ChatGPT plan, "make
+  progress", new game, 25 decisions, 215 game seconds, about 10 seconds
+  of wall time a decision): no malformed replies, no deaths, no visible
+  change in the plan's Codex allowance (81% before and after). It named
+  the Great Plateau Tower as its goal in its first reason and walked
+  toward it, got through the slate scene by trying buttons after
+  `dialogue` timed out four times, and then walked on with one heart.
+- It had one heart because our `interact` skill, walking 64 units to the
+  axe, sprinted off the cliff by the cave's lookout: a fall of 26.5 units
+  cost 7 quarter hearts and 9 more units 1 more. The cliff guard did not
+  hold in that skill's walk. With Codex: the guard in every skill that
+  moves Link, no sprinting within 6 units of a drop over 20, and health
+  accounting in every result.
+- That fall also places fall damage: none at 23.3 units, seven quarter
+  hearts at 26.5.
+- With "a brake is not an ending" (stand still after topping out, then
+  re-measure; jump-grab from where he stands if rock is in reach) and the
+  foot attach judged from his footing: twelve end-to-end Owa Daim runs,
+  12 arrived, no deaths, full health, no brake needed in any. The first
+  clean set.
 - Fall damage, measured by walking Link off real ledges with flat tops
   and landings (god mode off; `recordings/owa-wall/fall2-low.log`): falls
   of 6.9, 6.9, 13.5, 13.7, 13.8, 15.0, 15.1, 23.3 and 23.3 units cost no

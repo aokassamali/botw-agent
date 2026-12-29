@@ -176,6 +176,16 @@ def _lookahead(origin, path, stop_before=()):
     return chosen
 
 
+def _beyond_drop(position, goal, edge):
+    """Is the measured drop between the feet and the goal on this bearing?"""
+    px, _, pz = position
+    x, z = goal
+    ex, _, ez = edge
+    dx, dz = ex - px, ez - pz
+    return ((x - ex) * dx + (z - ez) * dz > 0
+            and abs((x - px) * dz - (z - pz) * dx) <= 0.5 * math.hypot(dx, dz))
+
+
 def _climb_back(ctx, footing):
     # A warm sample on the wall is not the floor. Check both the last
     # foothold and a downward ray before letting go over a possible drop.
@@ -242,7 +252,7 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
     anchor = ctx.link.position
     stalls = 0
     jump = False
-    climb_since = None
+    contact = climb_since = None
     airborne_contact = None
     backing_down = False
     falling = False
@@ -251,6 +261,7 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
     blocker = None
     blocked_steps = set()
     last_brake = None
+    settle_since = None
     backoff = []
     backoff_until = None
 
@@ -288,7 +299,7 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
             reason = "no route"
         elif hazards.nearby_enemy:
             why = "enemy nearby"
-        elif route.walking.edges:
+        elif last_brake and _beyond_drop(ctx.link.position, route.goal, last_brake):
             why = "unsafe drop ahead"
         else:
             why = "no way found from here" if reason == "no route" else "unable to move"
@@ -315,6 +326,12 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
             ctx.pitch_deadline = ctx.budget + PITCH_OVERRUN
         if mode == "ground":
             unrecorded = False
+            # Short terrain climbs don't have a Climber pitch, but the
+            # switch back to camera-relative steering is the same.
+            grab = airborne_contact or (contact if climb_since is not None else None)
+            if remember and grab and not climber.wall and py > grab[0][1]:
+                settle_since = ctx.link.game_frame
+                climb_since = None
             # A mantle also goes through air. Only the landing tells us
             # whether this contact belongs in the failed wall map.
             if airborne_contact is not None:
@@ -347,7 +364,7 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
             ctx.info["guardian_sight_frames"] = max(watch.maximum, ctx.info.get("guardian_sight_frames", 0))
             if watch.target_seen:
                 ctx.info["why"] = "target is in Guardian sight"
-        if mode == "ground" and climber.wall and (climber.attached or climber.center):
+        if mode == "ground" and climber.wall and (climber.attached or climber.center or climber.settle_since is not None):
             step = climber.land(ctx)
             if step is not None:
                 yield step
@@ -506,6 +523,15 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
                     return blocked("no route")
                 continue
 
+        if settle_since is not None and mode == "ground":
+            step = ctx.wait_for_stop(settle_since)
+            if step:
+                yield step
+                continue
+            settle_since = None
+            route.via = None
+            path.clear()
+
         if backoff:
             while backoff and math.dist((px, pz), backoff[0][::2]) <= 0.5:
                 backoff.pop(0)
@@ -513,8 +539,11 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
                     and not air.entry and not hazards.freezing):
                 walk.steer_toward(ctx.game, *backoff[0][::2], frames=4, strength=0.65)
                 walking_since = frame
+                since = ctx.link.game_frame
                 step = ctx.advance(4, "release b", replan=True)
                 if step.info.get("brake"):
+                    settle_since = since
+                    last_brake = step.info["edge"]
                     backoff.clear()
                 yield step
                 continue
@@ -690,6 +719,12 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
             n = min(n, max(1, math.ceil(distance / air.speed)))
             strength = min(1.0, max(0.45, distance / (n * air.speed)))
         narrow = route.near_edge(ctx.link.position, path)
+        if last_brake:
+            # A turn or residual velocity can trigger a brake even when
+            # the new aim leads away. Walk the first step out of danger.
+            ex, _, ez = last_brake
+            if (ax - px) * (ex - px) + (az - pz) * (ez - pz) <= math.hypot(ex - px, ez - pz) ** 2:
+                narrow = True
         if narrow:
             n = min(n, 2)
             strength = min(strength, 0.4)
@@ -708,6 +743,7 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
         if mode == "ground":
             walking_since = frame
         origin = ctx.link.position
+        since = ctx.link.game_frame
         step = ctx.advance(n, *commands, replan=True, narrow=narrow)
         if step.info.get("brake"):
             ex, ey, ez = step.info["edge"]
@@ -716,11 +752,12 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
             if route.trace:
                 route.trace(dict(position=origin, frame=frame, goal=route.goal, outcome="remembered edge",
                                  aim=(ax, az), edge=edge, drop=step.info["drop"]))
-            # A substituted goal can ignore the exclusion. Do not spend
-            # the budget issuing the same unsafe step from a standstill.
-            if last_brake == edge and not retreat_once():
+            # Stop early only for a repeated plan straight across the
+            # drop to a goal beyond it. Other headings get fresh scans.
+            if last_brake == edge and _beyond_drop(origin, route.goal, edge) and not retreat_once():
                 return _fail("no route", **step.info)
             last_brake = edge
+            settle_since = since
             path.clear()
             jump = False
         else:
@@ -833,6 +870,9 @@ class GoTo(Scripted):
 
     def finish(self, ctx, status):
         _record_life(ctx)
+        ctx.info["brakes"] = ctx.brakes
+        if status.info.get("brake"):
+            status.info["edge_distance"] = status.info.pop("distance")
         ctx.info.setdefault("cold_damage", 0)
         ctx.info.setdefault("guardian_sight_frames", 0)
         if getattr(self, "crossing", None):

@@ -156,6 +156,48 @@ def test_unchecked_sprint_plan_is_braked_and_edge_marked(tmp_path, ignores_edge)
     assert plans[-1] == {mark["edge"]: mark["drop"]}
 
 
+def test_velocity_brake_replans_from_stopped_feet_away_from_drop(tmp_path):
+    # The plan leads west, but Link is moving east at the first hold.
+    game = scene(tmp_path, (0, 0, 0), [[-80, -80, -50, 3.8, 0, 50]],
+                 shoves=[[-1, 3.75, 8, 0.36, 0]])
+    trace = []
+    with game, Recorder(tmp_path, {}) as log:
+        game.data("set god_mode false")
+        skill = go_to(-15, 0)
+        skill.trace = trace.append
+        result = run(game, skill, budget_frames=160, recorder=log)
+    assert result.success and result.info["brakes"] == 1
+    brake, = [t for t in trace if t.get("outcome") == "braked at drop"]
+    plan = next(t for t in trace if "path" in t and t["frame"] > brake["frame"])
+    assert plan["path"][0][0] < plan["position"][0] < brake["position"][0]
+    rows = load_run(log.run_dir)["steps"]
+    assert all(s["mode"] == "ground" and s["life"] == 12 for s in rows)
+    assert rows[2]["position"] == pytest.approx(plan["position"])
+    assert rows[2]["velocity"] == pytest.approx((0, 0, 0))
+    assert rows[3]["frames"] == 2 and -0.08 <= rows[3]["velocity"][0] / 30 < 0
+
+
+@pytest.mark.parametrize("bad_plans", [2, 5])
+def test_brake_replans_away_from_drop_but_limits_bad_plans_per_call(tmp_path, bad_plans):
+    plans = []
+
+    def plan(route, position, frame, **kw):
+        plans.append(position)
+        return [(12, 0, 0)] if len(plans) <= bad_plans else [(-15, 0, 0)]
+
+    with bank(tmp_path, 3.8, drop=25) as game, patch.object(Route, "path", plan):
+        game.data("set god_mode false")
+        result = run(game, go_to(-15, 0), budget_frames=150)
+    assert result.info["brakes"] == bad_plans and result.snapshot.link.life == 12
+    assert all(p == (0, 0, 0) for p in plans[:bad_plans])
+    if bad_plans == 5:
+        assert result.reason == "no route" and result.info["why"] == "unsafe drop ahead"
+        assert result.info["distance"] == pytest.approx(15 + result.snapshot.link.position[0])
+        assert result.info["edge_distance"] == 4
+    else:
+        assert result.success
+
+
 @pytest.mark.parametrize("strength,speed,coast,lookahead", [
     (0.4, 0.079, 0.13, 0.746), (0.6, 0.110, 0.16, 0.900), (0.8, 0.186, 0.30, 1.344),
     (1, 0.277, 0.48, 1.888), (1, 0.404, 0.60, 2.516),
