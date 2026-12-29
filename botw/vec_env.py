@@ -217,6 +217,11 @@ class VecEnv:
         """The currently held games, with None for copies that cannot accept input."""
         return [s.game if s.ready and not self._closing.is_set() else None for s in self._slots]
 
+    @property
+    def pids(self):
+        """For memory sampling, include processes still launching or reloading."""
+        return [s.game.pid if s.game else None for s in self._slots]
+
     def _schedule(self, slot, cause):
         slot.episode += 1
         slot.frames = 0
@@ -336,8 +341,8 @@ class VecEnv:
             failure.reported = True
             raise CopyFailed(failure.index, failure.failed)
 
-    def reset(self):
-        """Launch all copies in parallel, returning observations at their initial holds."""
+    def reset(self, *, wait=True):
+        """Launch in parallel. With wait=False, poll() for the initial holds."""
         if self._closing.is_set():
             raise GameError("Environment closed")
         if self._started is None:
@@ -347,11 +352,17 @@ class VecEnv:
         for s in self._slots:
             self._schedule(s, "reset" if s.episode >= 0 else None)
         try:
-            self._collect(wait=True)
+            self._collect(wait=wait)
         finally:
             if self._started is None:
                 self._started = time.monotonic()
         return [s.obs for s in self._slots]
+
+    def poll(self):
+        """Current holds without advancing or waiting. Pending copies return None."""
+        self._check_running()
+        self._collect()
+        return [s.obs if s.ready else None for s in self._slots]
 
     def wait_ready(self):
         """Wait for all pending resets and return observations without advancing any game."""
@@ -370,7 +381,10 @@ class VecEnv:
             raise GameError(f"Unexpected step reply {step}, expected game frame {expected}")
 
     def step(self, actions, *, wait=False):
-        """Send all ready actions together. wait=True waits for restarts before dispatch."""
+        """Send ready actions together. wait=True waits for restarts before dispatch.
+
+        A None action leaves a copy parked even if its reset finished since poll().
+        """
         self._check_running()
         actions = list(actions)
         if len(actions) != self.copies:
@@ -378,7 +392,7 @@ class VecEnv:
         self._collect(wait)
         batches = {}
         for s, action in zip(self._slots, actions):
-            if s.ready:
+            if s.ready and action is not None:
                 if not isinstance(action, Action):
                     raise TypeError(f"Expected an Action for copy {s.index}")
                 n = min(self.action_frames, self.episode_frames - s.frames)
@@ -386,8 +400,8 @@ class VecEnv:
         replies = Game.ask_all(batches, timeout=self.step_timeout)
         results = []
         for s, action in zip(self._slots, actions):
-            if not s.ready:
-                results.append(StepResult(None, False, None, False, s.info()))
+            if not s.ready or action is None:
+                results.append(StepResult(s.obs, False, None, s.ready, s.info()))
                 continue
             response = replies[s.game]
             n = min(self.action_frames, self.episode_frames - s.frames)

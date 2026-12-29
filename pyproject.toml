@@ -2,6 +2,9 @@
 name = "botw"
 version = "0.1.0"
 requires-python = ">=3.10"
+# The training loop (M11) passes arrays to the learner. The learner's own
+# framework (PyTorch on the PC so far) is Asad's choice and not pinned here.
+dependencies = ["numpy"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
