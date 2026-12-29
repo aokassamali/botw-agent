@@ -1,6 +1,6 @@
 # BotW agent: teach a model to play, then let a language model decide
 
-Status: approved 2026-12-27. M1 to M8 done (M8: waypoints 7 of 10, fights 5 of 5, twice in a row; the seventh waypoint is not dependable); see Milestones.
+Status: approved 2026-12-27. M1 to M8 done (M8: waypoints 7 of 10, fights 5 of 5, twice in a row; the seventh waypoint is not dependable). Cold sense added after M8; M9 built and in live testing. See Milestones.
 
 ## Goal
 
@@ -176,6 +176,19 @@ Every player uses the same skills and the same starting save.
   to play is itself a measurement.
 - Language model sessions run one copy with drawing on, because it needs
   screenshots. They run on the development box.
+- **More than one language model** (added 2026-12-28, Asad): arm B is run with
+  at least two models, a Claude model and a GPT model, same instruction,
+  skills and save, to see whether different models have different ideas of
+  fun. Each model is its own row in the results.
+- **How the models are reached, and what they cost** (2026-12-28). Asad has no
+  budget for model calls beyond what his plans include. Claude: the Anthropic
+  API on his plan's monthly API credit ($100), Haiku 5.5 or Sonnet 5.6 at the
+  low thinking setting; the choice between them is made from a measured
+  shakedown, not from the estimate. GPT: `codex exec` on his ChatGPT plan, one
+  call per decision, with Codex's built-in instructions replaced by ours
+  (checked: `model_instructions_file`). Model credentials stay on his PC; the
+  box never sees them. What differs between the two routes (Codex still sends
+  its own tool definitions; the API route sends ours) is a stated limit.
 
 ### Measures
 
@@ -486,13 +499,15 @@ progress, plus the random baseline.
 2. **Source build before training** (M2 to M4, then M10). This is the order
    above and my recommendation. The other choice is to skip it and train on
    the release build at the measured cost, with the model seeing less.
-3. **Language model and its budget.** Decided at M9 with a cost estimate.
+3. **Language model and its budget.** Decided 2026-12-28: see Players. No
+   money beyond his plans' included credit and usage.
 
 ## Stretch, not committed
 
 - Move the skills into a small open language model on a rented GPU, as the
   Inkling project did.
-- A ChatGPT Skydive arm. It is reported as Mac-only, so it needs a Mac.
+- A ChatGPT Skydive arm. It is reported as Mac-only, so it needs a Mac. (A GPT
+  model through `codex exec` is now in the main plan; see Players.)
 - A human reference read off a public playthrough video: where people go
   first and what they spend time on.
 - Step 15 for a third more game time per dollar, once combat is checked at
@@ -1070,6 +1085,468 @@ ten waypoints (7 of 10, fights 5 of 5, extras 4 of 4).
   in ordinary water and costs life in icy water. One known weakness: a pond
   with an outflow lower than its surface would mark the ground downstream as
   water too.
+
+Cold sense, added 2026-12-28 (patch 0010, after M8):
+
+- The game keeps the air temperature at Link's position. It was found by
+  dumping the world manager and what it points to at four warm and four cold
+  spots and comparing. `state` now reports it as `temp`, with a `zone` number
+  (0 on the warm plateau; 1 and 3 seen in cold air). It is in `LinkState`, in
+  the state vector (308 numbers now) and in the language model's summary.
+- Measured: 13 to 17 on warm plateau ground, falling about 0.03 per unit of
+  height. The plateau's cold area is -2.0 by day and -4.0 at night. Walking
+  across the edge, the reading moves at about 0.6 per frame, so it takes
+  about half a second to go from 15 to -2; after a teleport it jumps within
+  10 frames. Damage is half a heart after 208 frames of unbroken cold, then
+  every 200; 20 frames outside the cold restarts the count. The value at
+  which damage starts is not known, only that 13 is safe and -2 is not.
+- `go_to` now reacts to the reading falling: it backs out to warm ground
+  (letting go of a wall or steering out of a slide if it has to), marks the
+  contact as blocked for the planner, waits 40 frames and plans again to the
+  same goal. It gives up with "hazard" only from warm ground. Without the
+  patch it falls back to the old damage-based rule.
+- Result on the real game, three runs of the three cold waypoints after the
+  last change: Keh Namut and the Korok rock end "hazard" (or "no route") on
+  warm ground at 12 of 12 life in every run but one (8 of 12 at the Korok
+  rock, cause not confirmed). Before, they ended at 6 of 12 and dead.
+- **Owa Daim is still not reached, and this is where the work stopped** (two
+  fix rounds, the stop rule). Cold is no longer the reason: Link meets the
+  cold, backs out and goes round to the east on warm ground. There, near
+  (-870, 2090), he goes back and forth across a steep gully for about 3,200
+  frames: the planner tries south, finds the slope blocks it, tries
+  north-west, then south again. One hit of 7 quarter hearts there had no
+  enemy near (probably a fall, not confirmed). The first fix round also
+  showed what not to do: sending Link to a guessed point beside the cold
+  edge parked him next to a Bokoblin camp and got him killed; that was
+  removed. Asad's decision (2026-12-28), after first saying to move on: do
+  not leave it, find out why. What was found is in the next note.
+- Full eval with the cold sense in: 6 of 10 then 7 of 10 waypoints, fights
+  5 of 5 and extras 4 of 4 both times. The run of 6 lost Ja Baij to the
+  Guardian again. So the M8 score is unchanged and still rests on Ja Baij.
+
+Why Owa Daim is not reached (measured on the real game, 2026-12-28):
+
+Owa Daim is not a walking problem. The game put two obstacles in front of
+it on purpose, and a third way round that is cold.
+
+- Where it is. The shrine (-925, 274, 2312) stands on a rock shelf. North
+  and west of the shelf is a mesa (height 290 to 335) that is cold on top
+  everywhere measured; a walkable slope runs from the mesa down onto the
+  shelf, and the shelf itself is warm (15.7). East and south of the shelf
+  the wall drops 83 units, straight down, to a flat warm strip at height
+  190 (x -920 to -893, z 2280 to 2345).
+- Obstacle 1, a ravine. That strip is cut off. East of it is a ravine 12 to
+  15 units wide with its floor at height 120 to 130 (70 below), running
+  from z 2245 to the south end; beyond the ravine is the warm low ground
+  (height 190) that Link can walk to from the start. South of the strip the
+  ground is also 60 below. Pine trees stand at the ravine's edge. In the
+  game the meant way across is to fell a tree with an axe so that it falls
+  over the gap (remembered from the game, not yet tried here).
+- Obstacle 2, a wall taller than his stamina. One full stamina wheel lifts
+  Link about 28 units (measured 32 to 35 stamina per unit, 0.036 units a
+  frame; a jump while climbing costs 310 stamina for about 3 units, so
+  jumps are worse). The wall is 83. It is meant to be climbed in five
+  pitches with a rest on small ledges, found by climbing with god mode on:
+  floor 190 -> ledge at 207.5 (x -916.5 to -920.4, z 2320.7 to 2324.4) ->
+  ledge at 230.1 (-919.6, 2321.3) -> ledge at 248.2 (-917.5, 2308.7),
+  reached by climbing up and to the right -> ledge at 259 (x -921 to -915,
+  z 2303 to 2307) -> top at 273. The second and third ledges sit under the
+  lip of the top, so the ground rays, which look straight down from above,
+  cannot see them. Rays started lower do find them, but they also report
+  surfaces inside the rock that Link could never reach (one at 255 turned
+  out to be inside the pillar), so they cannot be trusted alone.
+- The cold way. Through the cold hill and over the mesa is about 250 units
+  of cold ground with a climb in it, about 1,250 frames. Cold takes 2
+  quarter hearts every 200 frames, so that is 12 quarter hearts, exactly
+  all Link has at the start. It needs food eaten on the way or a source of
+  warmth.
+- What the walking skill does wrong, apart from the above: it has no
+  memory of ground it has already tried, so on the low ground it goes back
+  and forth instead of ending "no route" with a reason; it starts a climb
+  without a full stamina wheel; and it answers "no route" at once, without
+  letting time pass, while Link is falling.
+- Not confirmed: whether there is another way onto the strip; cold at the
+  foot of the mesa's east wall. (The tree bridge was confirmed later the
+  same day, see the next note.)
+
+The warm way to Owa Daim, found and partly built (2026-12-28, later):
+
+- The tree bridge is real. Three pines stand 4 to 5 units from the ravine's
+  east rim, at (-872.2, 2295.2), (-871.4, 2303.6) and (-868.9, 2310.1). Cut
+  from its east side with the axe, the pine at (-871.4, 2303.6) fell west
+  and its trunk lay across the whole gap, 14.5 units, onto the strip. Two
+  hits fell a pine (three presses, the first often misses). Link then
+  walked across it by hand, 18 units on the trunk without leaving mode
+  "ground", and stood on the strip. The trunk is about 1.2 wide and its
+  line has to be followed closely (two earlier tries slipped off the side
+  after 6 and 9 units). The line that works: through the trunk actor's
+  position, along the direction Link faced when he cut it. Getting on: a
+  jump over the stump, then a jump at the trunk's cut end.
+- What trees are to the game: scenery until Link is within about 10 units,
+  then an actor. Walking into a trunk makes Link climb it. A felled tree
+  becomes two new actors, `..._Trunk` and `..._Stump`. Our rays see neither
+  standing trunks nor the fallen one (they look at ground layers only), so
+  the port's `rays` is getting an option to include objects and trees.
+- Two Bokoblins live on the strip at the wall's foot. With god mode off
+  they took Link from 12 to 3 quarter hearts while the walking skill kept
+  trying to grab the wall. The fight skill beat them when called.
+- The wall: with a new port command (`rays`, patch 0011: any ray from any
+  point to any point) the walking skill finds the real ledges and climbs
+  the 83 units by itself: five pitches, a rest for a full wheel on each
+  ledge, lowest stamina 238, about 3,450 frames, no fall, ending at the
+  shrine door. In 10-second calls, as the language-model players use it,
+  it finishes the pitch it is on before returning and remembers the
+  journey between calls (the memory lives with the game, not the skill).
+- The fourth ledge is about 3 by 5 units with a 68-unit drop on three
+  sides. Link topped out on its lip and, lining up for the last pitch,
+  walked off it (with god mode off: dead). It also once chose a "ledge"
+  that is inside the rock. After the third fix round, with god mode off
+  and in 10-second calls: go_to answered "enemy nearby" until the test had
+  fought both Bokoblins, then climbed four pitches with no fall and full
+  life and stood in the middle of the fourth ledge. The last pitch did not
+  start: the new guard against stepping off also refused to let him lean
+  on the rock he has to grab. With Codex.
+- The tree attack skill works on the real game after its fix: three
+  presses, tree down, and the result gives the trunk, the stump and the
+  direction it fell. The port's `rays objects` (patch 0011) sees standing
+  trunks and the fallen trunk: a ridge 1.0 to 1.2 above the ground from
+  (-873, 2303.7) to (-892, 2306.3), on the line predicted from the trunk's
+  position and Link's facing at the cut.
+- Regression found by the full skills evaluation on this code: waypoints 6
+  of 10 (was 7), fights 5 of 5, extras 4 of 4. The walk to Ja Baij shrine
+  ends "no route" after 51 seconds: Link hopping up a 2-unit rock step
+  passes through "climb" and "air" for a moment, and that is now recorded
+  as a fall from a wall, which blocks everything beyond it. With Codex.
+- After the fourth fix round, god mode off, 10-second calls, from the
+  wall's foot: go_to climbed all five pitches and arrived at the shrine.
+  (It used a ledge at (-917.4, 254.6, 2327.4) that I had told Codex was
+  inside the rock. It is real: Link stood on it. My earlier note was about
+  a different point 3 units west.) The fight skill twice ended "enemy
+  missing" with the enemy alive. Cause found later the same day
+  (reproduced 5 times in 9 fights): the axe's hit launches the Bokoblin,
+  it flies off the island at about 0.7 units a frame and leaves the actor
+  list. The enemy really is gone; the skill's wording was wrong.
+- Full skills evaluation on the fourth-round code: waypoints 6 of 10,
+  fights 5 of 5, extras 4 of 4 (eat now passes in no game time, because
+  menu frames are no longer counted). Ja Baij no longer quits early; Link
+  now dies 29 units short of it, shot by a decayed Guardian.
+- Guardians near Ja Baij (measured 2026-12-28): three decayed ones. Each
+  is three actors: `Enemy_Guardian_A_Fixed_Moss` (the body, e.g. (-500.0,
+  177.0, 1995.0)), `GuardianBeamCannon` (the eye, 3.9 above, e.g.
+  (-501.21, 180.88, 1996.04)) and `GuardianWeakPoint`. The other cannons
+  are at (-446.45, 180.14, 2029.55) and (-459.48, 180.37, 1949.08).
+  - Sight: a ray from the cannon (started 1.0 out) to Link's ground +1.0.
+    At 15 test spots: no shot at any spot it calls hidden (4 of 4); it
+    calls seen three spots that were shot (40 to 54.5 units) which a ray
+    from the body missed. Shots land at 54.5 units at least.
+  - Timing, awake Guardian, Link standing still: the hit lands 138 to 144
+    frames after he appears. Sight broken for 40 frames: 124 more frames
+    after he comes back; broken for 90: 112. Hidden for good: no hit.
+  - A Guardian that has not noticed Link did not shoot in 400 frames at
+    16 to 36 units (from the west, in plain sight); at 12 units it woke
+    and hit after 284 frames. Once awake it stayed awake for 1,800 frames
+    with Link far away. In other runs one was already awake at 24 to 26
+    units; what wakes it at range is not understood.
+  - The measured map (2-unit cells, all three cannons) has no fully
+    hidden way to the shrine. The best way is about 115 units round the
+    south with one seen stretch of 14 to 18 units through a gap in the
+    south wall, then a 5-unit wall climbed in shadow.
+  - First Guardian rule from Codex (50 frames of sight at most, cover to
+    cover): Link stayed alive but paced in one 6-unit patch for 6,700
+    frames, 90 units short, because nothing plans further than the local
+    grids. The longer-range route search and a no-progress stop are with
+    Codex.
+- Guardian route, second version from Codex (a map of the whole area,
+  a committed chain of covers, limit 80 frames, eye on the cannon), live:
+  Link followed the chain for about 100 units round the south to the last
+  cover before the open crossing, in about 1,250 frames, then failed the
+  crossing three runs out of three, alive ("Guardian route blocked after
+  repeated attempts"). Once he overshot a waypoint and stood in the open
+  for 199 frames; once he sprinted in circles of radius 2 round a cover
+  point until the wheel was empty. Measured next to the site: a plain run
+  is 0.277 units a frame; a sprint about 0.40, draining a full wheel in
+  about 66 frames (26 units), after which Link crawls. The 14.8-unit
+  crossing needs 54 frames at a plain run. With Codex next.
+- What wakes the Guardians: a one-time cutscene (the game's event
+  "Demo333_0"), triggered in the wall gap at about (-484.9, 177.7,
+  2010.0), in the middle of the open crossing. For about 110 frames the
+  world is unloaded (every read fails) and Link cannot move. Standing
+  still there afterwards, the first hit came 162 frames after control
+  returned; forward cover is 39 frames away at a run. A second pass in
+  the same game has no cutscene. With the third version of the crossing
+  code Link ran into the cutscene, then retreated and gave up, alive.
+  The rule that an interruption restarts the sight count and is not a
+  failed attempt is with Codex.
+- Ja Baij past the awake Guardians, fourth version of the crossing code
+  (god mode off, from 70 units west): 3 walks of 3 arrived, about 1,440
+  frames, 69 frames in sight at most. The cutscene interrupts the first
+  crossing; Link steps back to cover and crosses again.
+- Full skills evaluation after that: still waypoints 6 of 10 (fights 5
+  of 5, extras 4 of 4). The Ja Baij walk from the evaluation's start now
+  stops 296 units short with "no progress": a rule I asked for with the
+  tree fix (let go of anything grabbed outside a planned climb) fires on
+  ordinary rock steps and hillsides. All five places it fired are plain
+  terrain by rays. With Codex. Owa Daim, Keh Namut and the Korok rock
+  still fail on the cold, as before.
+- With the terrain-grab rule narrowed to real standing objects (plain ray
+  misses, object ray hits), the evaluation's Ja Baij walk gets through
+  again and reaches the last cover, but runs out of time 41.7 units short
+  (4,991 frames; alone it arrives in 5,621). Still 6 of 10. Three places
+  lose the time: 1,100 frames dropping into and climbing back out of a
+  gully round (-695, 1955) (floor 176 to 180 between decks at 192; map
+  in `recordings/owa-wall/gully-map.txt`), 800 frames because the three
+  Guardians are found one at a time and each find re-plans the route, and
+  150 frames stepping back after the wake cutscene. With Codex.
+- After those three fixes the evaluation's Ja Baij walk passes inside its
+  limit (230.85 s of 249.59 s), the first time that waypoint has passed.
+  But the tower site, which always passed, failed in the same run ("no
+  way found from here", 38 units left), so the count is still 6 of 10.
+  Cause, from the trace: the new gully memory, as I worded it ("ground he
+  climbed out of is not entered again"), also fires on a rock mound a few
+  units high 12 units from the goal, and closes the way down its far
+  side. Narrowed to places that take a real climb to leave; with Codex.
+- Next evaluation: tower site passes again and Ja Baij passes (225.5 s),
+  but the cave exit, the easiest walk, ended in a death after 14.6 s, so
+  still 6 of 10. Reproduced alone, same frame: a new "walk round an
+  object" step (added for a run that stopped behind an object) turned
+  Link back from a thing 0.2 units wide beside the cliff path; the
+  detour's first waypoint lay 1.3 units from the edge, he ran at it,
+  overshot and fell. Second death of this kind after the pillar top. The
+  fix asked for is a guard in the walking step itself (never move to
+  where the ground is missing within a turn's carry, walk near edges),
+  so that no planner mistake can walk him off; with Codex. (The extras
+  in that evaluation are void: I started a probe while it was running
+  and the two games interfered.)
+- Fight now reports health (`life_before`, `life_after`, `life_lost`,
+  `hits`) on every ending and stops with "low life" at or under
+  `leave_at` (default 4 quarter hearts) while an enemy lives; it does not
+  eat or run by itself. Live: six meetings from full health reported
+  their losses (0 to 4); six begun at 6 quarter hearts ended once with
+  both enemies beaten unhurt and five times with "low life" at 4 or 2,
+  the enemies listed with distances, and no death.
+- With the guard in the walking step (brake before missing ground, walk
+  near edges, every path checked for clearance): cave exit passes again
+  (27.2 s), Ja Baij passes (211.7 s), fights 5 of 5, extras 4 of 4; but
+  the tower site ran out of time 30 units short (213 s; it took 150 s
+  before), so still 6 of 10. The guard and the clearance treat any drop
+  over 6 units as dangerous, and the plateau is full of those; the walk
+  was turned off its usual slope into a hollow for 1,350 frames.
+- Fall damage, measured by walking Link off real ledges with flat tops
+  and landings (god mode off; `recordings/owa-wall/fall2-low.log`): falls
+  of 6.9, 6.9, 13.5, 13.7, 13.8, 15.0, 15.1, 23.3 and 23.3 units cost no
+  health. The deaths seen were falls of 35 units and more; where damage
+  starts between 23 and 35 is not measured (no suitable ledge found
+  yet). Dropping Link from a teleport never hurts him at any height, so
+  that proves nothing. Danger for the guard is now a drop over 20 units
+  or no ground at all; with Codex.
+- Fight, measured (eight meetings with the two Bokoblins at the wall's
+  foot, full health, god mode off): Link ended with 6, 4, 12, 12, 12, 8,
+  6 and 5 quarter hearts of 12. Thirteen hits of 2 or 4 quarters; most
+  land as he walks straight in with the enemy 3.4 to 4.6 units away, the
+  rest while he swings at 1.5. Twice two hits came within 24 frames. So
+  full health survives, and a fight begun at 8 or less can kill him.
+- End-to-end try (fell the pine, go_to the shrine): the tree fell, go_to
+  measured the trunk as a bridge and walked to it, then refused at the
+  stump ("no continuous footing"), because the stump and the bit of ground
+  between it and the trunk confused its footing check. With Codex. A
+  trunk falls away from Link (along the line from him to the tree), not
+  along the way he faces.
+- The whole warm way, on the real game, god mode off (2026-12-28, after
+  the trunk fix): from the east side of the ravine a test script walked
+  Link to the east side of the rim pine, called attack (3 swings), then
+  called go_to for the shrine in 10-second calls and nothing else. Call 1
+  crossed the trunk; calls 2 to 6 climbed the five pitches; call 7
+  arrived. 3,445 frames, about 115 game seconds, full life, no fall. The
+  Bokoblins did not come that time.
+- Ten end-to-end runs in all (2026-12-28): 3 clean arrivals (3,200 to
+  3,450 frames), 1 arrival after 17,816 frames, 2 safe stops on a ledge,
+  and after a change I asked for ("rest where he stands on the ledge"): 2
+  safe stops and 3 deaths, all falling from ledge 4. Causes, measured:
+  - Ledge 4 is a level band only 1.5 to 2 units wide, with a rim that
+    slopes away for 2 units to a 68-unit drop and a small rock rib that
+    cuts off its south-east tip. Link tops out on that tip, 0.1 to 0.4
+    from the lip. Resting there, or pushing into rock from there, slides
+    him off. The floor of ledges 3 and 4 at 0.25 spacing is in
+    `recordings/owa-wall/ledge-floors.json`.
+  - At the wall's foot, walking up the rubble counted as a "missed" pitch
+    twice, which removed ledge 1 as an option.
+  - On the strip there is a pine at (-902.5, 2311.0) that is not in the
+    actor list and that plain rays do not see (`rays objects` does). Link
+    walked into it, climbed it and hung there, ten calls in a row.
+  All three went to Codex as one brief, with a ledge-map design of mine
+  (measure the floor at 0.25 on topping out, rest on the cell with most
+  room). Six runs with it: none arrived; five safe stops on ledge 1 and
+  one death from ledge 2. Two of my rules were wrong: Link tops out on
+  the sloping rim below the real floor, so "level = where he landed"
+  took the rim for the floor; and my support rule refused the attach
+  points that had always worked. Decision: withdraw the ledge map and go
+  back to the fourth-round behaviour (walk at once to the pitch's planned
+  landing, rest and push from there), whose only failure was a 40-step
+  cap on that walk.
+  Six runs with that restored: no fall from a ledge; one arrival; four
+  safe stops on ledge 4, each within 0.7 of the planned landing on good
+  floor (the walk's new "no progress" rule refuses a spot the old rule
+  accepted); one death in the Bokoblin fight at the foot. Also seen: one
+  slip off the trunk's cut end into the ravine; the game put Link back on
+  the rim with one heart gone (event "Demo048_0").
+  With the rest rule put back (within reach of the planned landing on
+  good floor counts as resting): twelve runs, nine arrived at full life in
+  3,220 to 3,410 frames, and every run that got past the trunk arrived.
+  The other three stopped safely at the trunk: a new "line up before
+  mounting" step sidesteps back and forth across the line and gives up.
+  With Codex. (One run started at 10 quarter hearts: the probe's own
+  teleport drop, not the felling.)
+  With the trunk joined by walking its line from four units back: twelve
+  more runs, eight arrived at full life. One stopped at the trunk (a
+  third of a unit off the line three times running), one on ledge 4
+  ("could not attach": the wall there runs diagonally and the scan's
+  wall direction was square), one behind an unnamed "object" after two
+  fights. One death: Link reached the pillar's top, the action budget
+  ended there, and the next go_to call walked him off the top. Cause, from
+  the trace: a failed-wall mark made on ledge 4 (15 units lower) bent the
+  walk on top, and the detour ran along the top's east lip: its first
+  waypoint is real ground but within half a unit of the edge (measured,
+  `recordings/owa-wall/top-map.txt`), and he ran at it and turned. (My
+  first reading, that those cells were never measured, was wrong; the
+  rays say they are ground.) Both with Codex; keeping a turn's carry
+  (1.3 units) clear of drops is a rule for all walking.
+  With waypoints kept clear of drops, the failed-wall mark limited to its
+  own height, a local reading of the wall's direction and a looser trunk
+  mount: twelve more runs, ten arrived (three after two fights each; life
+  at the end 11, 8 and 3 in those). One stopped at the trunk: the stump
+  pushes him half a unit off the line at the same place on every approach.
+  One death, off ledge 4: after a failed grab the climber walked to new
+  footing and pushed again, out to the tip, and fell.
+  With the grab made by a jump on ledges and the approach bent round the
+  stump: twelve more runs, eleven arrived, no deaths, no stops at the
+  trunk or on a ledge (three runs fought twice and ended with 4, 8 and 7
+  quarter hearts). The one stop was at the wall's foot, standing on
+  rubble three units up: two pushes did not grab ("no safe attach for
+  ledge at y 207.4"). The foot still grabs by pushing; a jump there after
+  a failed push is the obvious next step.
+- Grabbing a wall, measured on ledge 4 (god mode on, five footings by
+  five bearings, `recordings/owa-wall/grab3.log`): walking into the rock
+  grabbed it 17 times of 25, took 16 to 60 frames, and twice walked Link
+  along the face and off the ledge; from the planned landing 4 of 5
+  pushes never reached the rock. Walking in with a jump grabbed it 25
+  times of 25 within 16 frames and never walked off. (My first run of
+  this probe was wrong: teleports do not take while he hangs on a wall,
+  so later trials were Link still climbing.) Attach by a jump on ledges;
+  with Codex.
+- Stopping distance, measured on flat ground (three trials each, identical;
+  `recordings/owa-wall/stop1.log`). Speed in units a frame, then how far
+  Link carries on after the stick is let go: stick 0.4: 0.079, 0.13;
+  stick 0.6: 0.110, 0.16; stick 0.8: 0.186, 0.30; full run: 0.277, 0.48;
+  sprint: 0.404, 0.60. He stops within 6 frames. Throwing the stick into
+  reverse stops a run sooner (0.21) but a sprint later (1.02).
+- Where Link can stand (first rough measurement, 2026-12-28): placed on
+  open slopes whose tilt was worked out from rays over 4 units, he stood
+  still for 90 frames on every slope up to 46.6 degrees (14 spots from 16
+  to 47 degrees) and had already slid 1.5 units within 30 frames at 49.8
+  degrees. So the game's limit is between about 47 and 50 degrees. The
+  probe was crude above 50 (several placements did not take); refine it
+  before a rule depends on the exact number. The climbing skill does not
+  use tilt yet.
+  Second, finer measurement (90 spots, one placement each, tilt measured
+  again under his feet with rays half a unit apart, 120 frames with the
+  stick at rest; `recordings/owa-wall/slope2.log`): from 44 to 49.5
+  degrees he stood at 34 spots of 37 (the other three slipped under a
+  unit, each beside steeper ground); from 50.4 degrees up he slid at 11 of
+  16, usually 4 to 20 units. All seven spots at 49 to 49.5 held and the
+  one at 50.4 slid 10.8 units, so the limit is 50 degrees, give or take
+  the degree of noise in the tilt reading. A few spots read as 53 to 58
+  still held him (a bump or shelf under his feet), so a steep reading
+  means "expect to slide", not "will slide".
+- The eat action never worked in the M9 session: 26 of 32 calls ended on
+  the 10-second cut and the other 6 said "no food". Cause, read from the
+  code: every menu step waits 240 frames and eating takes ten of them, so
+  eating needs about 2,800 frames and is always cut at 300, with the menu
+  left open. And with no name given it only looks for an apple or a cooked
+  dish, so it said "no food" while Link carried mushrooms. Not fixed yet.
+  Rechecked 2026-12-28 on the real game with the current code: it works.
+  At 4 quarter hearts with a Hylian shroom and two apples, three calls
+  ate one item each (shroom first) and each gave 2 quarter hearts; the
+  fourth said "no food". Each call still steps about 2,800 frames with
+  the game paused in the menu, and is no longer cut short.
+- A fact about our test teleport: `goto` requests are applied one at a
+  time over the following frames, so a retry loop queues several and Link
+  is put back in the air again and again for a second or two. Send one and
+  wait.
+
+Open design point, raised by Asad 2026-12-28: things under a roof (caves,
+shrines under rocks, building interiors, bridges).
+
+- Seen in the first Haiku session: a terminal in the starting cave, 43 units
+  under the rock Link stood on. The walking skill's map has one height per
+  spot, read from straight above, so it took the roof for the target's
+  ground, stood on it and reported 0.4 left. The model asked again about 60
+  times.
+- Finding hidden things and solving what guards them (a rock to blow up, a
+  shrine quest) is the player's work, not the walking skill's. The skill's
+  work is to get to a place when there is a physical way, under a roof
+  included, and to say truthfully why not.
+- What that needs, not built yet: (1) walk to a point with its height, on a
+  map that can hold more than one level (rays started at Link's own level,
+  plus the any-direction rays of patch 0011); (2) results that give the
+  height difference and the reason ("target is 43 below, under solid
+  ground"); (3) the list of nearby things must not show what Link has no
+  line of sight to (Asad's decision, 2026-12-28: hide them). Today it shows
+  everything within its radius, through rock. Passing through the game's
+  own shrine sensor is a possible later exception, not decided.
+- Also decided 2026-12-28: the attack skill may target trees, so a player
+  can fell one (the tree bridge at Owa Daim). The walking skill never fells
+  a tree by itself.
+
+M9 so far (2026-12-28), before the 2-hour session:
+
+- Built: a host on the box that owns the game and runs one action for up to
+  10 game seconds, and a player on Asad's PC that asks the model, through an
+  SSH tunnel. Three ways to reach a model: the Anthropic API, `claude -p`
+  and `codex exec`. A full record per decision, a closing question, resume
+  after a dropped connection, and a `controls` action for raw buttons.
+- What the model is told was cut back to what a new player could see: no
+  game or character name, no place names, only owned runes and items, only
+  things in the world that a player could see as separate objects. Even so,
+  GPT named Link, Hyrule Castle and Death Mountain from one screenshot, so
+  the models know which game this is.
+- Two short sessions on the real game with Haiku 5.5 at the low setting and
+  "make progress": 40 and 60 decisions, no malformed replies, no deaths.
+  Measured cost: $0.0006 a decision (about 4,000 fresh input tokens, 3,900
+  cached, 300 out), 3 to 5 game seconds per decision. A 2-hour session should
+  cost $0.50 to $1.50 on Haiku and about 20 times that on Sonnet 5.6.
+- What the sessions showed about our side: the first list of nearby things
+  included Link's own slate and armor and invisible engine markers, and the
+  model spent 20 of 40 turns trying to pick up its own slate. Fixed. The
+  second still listed things other characters hold. In the second session
+  the model picked up five branches and the axe, equipped the axe, and got
+  through the slate tutorial by pressing the right button itself with
+  `controls` after `dialogue` could not.
+
+M9 live check, done 2026-12-28 (Haiku 5.5, low setting, "make progress",
+new game, no shrine help): the session ran to the 2-game-hour cap with a full
+log, so the check passes.
+
+- 661 decisions, 7,202 game seconds, $0.60, no malformed replies, no
+  fallbacks, no retries. About 11 game seconds per decision.
+- How far it got: out of the starting cave and no further. 56 map cells of
+  20 units visited, all within about 200 units of the cave. No tower, no
+  shrine found, 13 deaths, 162 quarter hearts of damage. 92% of its actions
+  repeated an earlier one.
+- What it did: 475 of 661 actions were walks. Of those, 303 ended on the
+  10-second cut-off and 166 "no route". It spent most of the first hour
+  trying to reach a terminal inside the cave from the rock above it (see
+  the open design point on things under a roof), and part of the second
+  with half a heart, unable to eat because the eat action left the menu
+  open. At the end it was carrying a stone toward a stand.
+- Its closing answer said the same: most of the time went to walks that
+  failed, and "I don't experience enjoyment the way a person does", naming
+  the recovery from the menu loop and the stone as the most purposeful
+  parts.
+- What it says about our side, in order of cost: the walking skill and the
+  nearby list (both being fixed: line of sight, height in results, ending at
+  once when the target is straight above or below); the eat action leaving
+  the menu open (not yet looked at); nothing about the model's choices can
+  be read from this session until those are fixed.
 
 The control socket offers more than the docs list (full list saved in
 `~/savagewind-linux/cloud-results/control-commands.txt`):

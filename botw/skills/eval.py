@@ -106,7 +106,7 @@ def _trial(game, recorder, group, name, *goal, trace=None):
         limit += seconds
         skill.trace = trace
         result = run(game, skill, budget_frames=int(seconds * rate), recorder=recorder, observer=observer)
-        frames += result.frames
+        frames += result.active_frames
         return result
 
     def actor_id(actor):
@@ -142,11 +142,19 @@ def _trial(game, recorder, group, name, *goal, trace=None):
         result = play(LookAround(), 120)
         detail = f"yaw error {result.info.get('yaw_error', 'unknown')}"
     link = result.snapshot.link
-    return dict(group=group, name=name, success=result.success, reason=result.reason,
-                seconds=frames / rate, limit=limit, mode=link.mode, life=link.life, detail=detail)
+    row = dict(group=group, name=name, success=result.success, reason=result.reason,
+               seconds=frames / rate, limit=limit, mode=link.mode, life=link.life, detail=detail)
+    if group == "waypoints" and not result.success:
+        if result.info.get("why"):
+            row["why"] = result.info["why"]
+            row["detail"] += f", {row['why']}"
+        if "best_distance" in result.info:
+            row["best_distance"] = result.info["best_distance"]
+            row["detail"] += f" (best {row['best_distance']:.2f})"
+    return row
 
 
-def _start(config, entry, fake):
+def start_game(config, entry, fake):
     if fake:
         from ..fake_game import fake_config
         return Game(fake_config(config.root, step=config.step, extra_env={"BOTW_FAKE_SCENE": entry})).launch()
@@ -180,7 +188,7 @@ def evaluate(config, *, only=None, waypoints=None, waypoint_set="original", fake
                         write = partial(_trace, trace, trial[0]) if trace is not None else None
                         first = game is None
                         if first:
-                            game = _start(config, entry, fake)
+                            game = start_game(config, entry, fake)
                         try:
                             _reset(game, first)
                         except GameError as exc:

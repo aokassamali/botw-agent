@@ -10,6 +10,9 @@ from .vec_env import Observer
 
 Point = tuple[float, float, float]
 MODES = ("ground", "air", "climb", "swim", "glide")
+# A fallback for a single reading. On the plateau the cold targets are
+# -4 to -2, but the thermometer takes several strides to reach them.
+COLD_BELOW = 5.0
 CELL_SIZE = 20
 START = (-1029.9, 251.8, 1806.0)
 LANDMARKS = {
@@ -78,6 +81,12 @@ class LinkState:
     dash: int | None = None
     facing_a: tuple[float, float] | None = None
     facing_b: tuple[float, float] | None = None
+    temperature: float | None = None
+    zone: int | None = None
+
+    @property
+    def cold(self):
+        return self.temperature is not None and self.temperature < COLD_BELOW
 
     @property
     def dead(self):
@@ -109,7 +118,8 @@ class LinkState:
                    sprinting=not dead and bool(dash and dash & 2), facing=forward,
                    velocity=velocity, event=event, menu=state.get("game_menu", False),
                    movie=state.get("movie", False), loading=loading, flags=flags, air=pos.get("air"), dash=dash,
-                   facing_a=_unit(pos.get("facing_a")), facing_b=forward)
+                   facing_a=_unit(pos.get("facing_a")), facing_b=forward,
+                   temperature=state.get("temp"), zone=state.get("zone"))
 
 
 @dataclass(frozen=True)
@@ -120,6 +130,14 @@ class Thing:
     position: Point  # world-axis displacement from Link
     distance: float
     life: int | None = None
+
+    @property
+    def guardian(self):
+        return self.kind == "enemy" and self.name.startswith("Enemy_Guardian")
+
+    @property
+    def ordinary_enemy(self):
+        return self.kind == "enemy" and not self.guardian
 
 
 @dataclass(frozen=True)
@@ -214,6 +232,7 @@ class Layout:
     life_scale: float = 120
     enemy_life_scale: float = 1000
     stamina_scale: float = 1000
+    temperature_scale: float = 20
 
     def __post_init__(self):
         if (type(self.grid) is not int or self.grid < 1 or self.grid % 2 == 0
@@ -307,7 +326,19 @@ class Snapshot:
                 key = f"ground[{row},{col}]"
                 features[key + ".present"] = h is not None
                 features[key + ".height"] = (h or 0) / layout.height_scale
+        # Append to preserve the indices of the original 307 features.
+        features["temperature"] = (link.temperature or 0) / layout.temperature_scale
         return features
+
+
+def transition_snapshot(game, state, previous=None):
+    """Read a hold during Continue when Link or the physics world can be absent."""
+    pos = game.pos() if not state.get("loading") else {}
+    if not pos:
+        state = dict(state, loading=True)
+        pos = dict(zip("xyz", previous.link.position if previous else (0, 0, 0)))
+    link = LinkState.from_replies(pos, state, step=game.config.step)
+    return Snapshot(link, previous.camera if previous else (0, 0, 1))
 
 
 class StateObserver(Observer):

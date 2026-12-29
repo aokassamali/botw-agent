@@ -96,7 +96,7 @@ def test_vector_masks_rotation_and_consistent_names():
     snap = Snapshot(link, (1, 0, 0), enemies, grid, (12, 19, 31))
     vector = snap.vector(layout)
     names = layout.names()
-    assert len(set(names)) == len(names) == len(vector) == 33 + 3 * 7 + 3 * 3 * 2
+    assert len(set(names)) == len(names) == len(vector) == 34 + 3 * 7 + 3 * 3 * 2
     assert all(type(v) is float and math.isfinite(v) for v in vector)
     values = dict(zip(names, vector))
     # Looking along +x makes +z camera right. Each ray is still in world order in the snapshot.
@@ -117,6 +117,21 @@ def test_vector_masks_rotation_and_consistent_names():
     rotated = replace(snap, camera=(1, 0, 1))
     assert rotated.vector(layout)[names.index("ground[2,2].present")] == 0
     assert layout.names() == names
+
+
+@pytest.mark.parametrize("temp,zone,cold", [(None, None, False), (-3.5, 3, True), (0, 0, True),
+                                            (5.0, 3, False), (15.4, 0, False)])
+def test_temperature_from_state_and_vector(temp, zone, cold):
+    state = dict(game_frame=1)
+    if temp is not None:
+        state.update(temp=temp, zone=zone)
+    link = LinkState.from_replies(dict(x=1, y=2, z=3), state)
+    assert (link.temperature, link.zone, link.cold) == (temp, zone, cold)
+    layout = Layout()
+    vector = Snapshot(link, (0, 0, 1)).vector(layout)
+    assert len(layout.names()) == len(vector) == 308
+    assert layout.names()[-1] == "temperature"
+    assert vector[-1] == (temp or 0) / 20
 
 
 def test_state_observer_multiple_copies_and_episodes(tmp_path):

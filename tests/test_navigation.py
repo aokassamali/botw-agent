@@ -6,8 +6,9 @@ from unittest.mock import Mock
 import pytest
 
 from botw.game import Ground
+from botw.skills.guardian_map import Region
 from botw.skills.hazards import Hazards
-from botw.skills.navigation import Route, Swim
+from botw.skills.navigation import MAX_SPIKES, Journey, Route, Swim
 from botw.skills.planner import plan, plan_coarse
 from botw.state import LinkState, Snapshot
 
@@ -41,6 +42,142 @@ def test_escape_drop_only_on_first_step_without_another_exit():
     assert plan(grid, 3, 0, blocked={(2, 3)})[-1] == (3, -13, 0)
 
 
+def test_drop_to_open_ground_is_usable_but_a_wall_beyond_the_local_scan_is_not():
+    route = route_to(90)
+
+    def scan(n, spacing, **kwargs):
+        grid = flat(spacing)
+        for j, row in enumerate(grid.heights):
+            for i in range(n):
+                x, _ = grid.point(i, j)
+                if 13 <= x < end:
+                    row[i] = -6 if x <= 17 else -12
+        return grid
+
+    route.game.ground.side_effect = scan
+    end = 120
+    assert route.path((0, 0, 0), 0)[-1][1] == -12
+    end = 48
+    path = route.path((0, 0, 0), 80)
+    assert all(y == 0 for _, y, _ in path)
+
+
+def test_climbing_out_rules_out_repeating_the_descent_on_the_next_call():
+    route = route_to(20)
+    game = route.game
+    game.journey = None
+    lip, foot = (0, 0, 0), (5, -6, 0)
+    Journey.resume(route, None, foot)
+    memory = route.walking
+    for frame, point, mode in [(0, foot, "ground"), (4, foot, "climb"), (165, (1, -0.1, 0), "air")]:
+        assert not memory.footing(point, mode, frame, route.goal)
+    assert memory.footing(lip, "ground", 173, route.goal)
+    game.journey.pause(lip)
+    route = Route(game, 20, 0)
+    Journey.resume(route, None, lip)
+    assert route.walking.drops == [(lip, foot, "climbed out")]
+    for spacing in (2.5, 8):
+        grid = flat(spacing)
+        for row in grid.heights:
+            row[17:] = [-6] * 16
+        assert (17, 16) in route.walking.low_ground(grid)
+        assert (16, 16) not in route.walking.low_ground(grid)
+    grid = flat()
+    for row in grid.heights:
+        row[18:] = [-6] * 15
+    game.ground.return_value = grid
+    game.ground.side_effect = None
+    path = route.path(lip, 0)
+    assert path[-1] == (20, -6, 0)
+    entries = [b for a, b in zip([lip, *path], path) if a[1] > b[1]]
+    assert len(entries) == 1 and math.dist(entries[0][::2], foot[::2]) > 10
+
+
+def test_ramp_can_enter_the_same_floor_as_a_failed_drop():
+    route = route_to(30, arrival=1)
+    grid = flat()
+    grid.heights = [[None] * grid.n for _ in range(grid.n)]
+    grid.heights[16][16:] = [0, 0] + [-6] * 15
+    for j in range(17, 21):
+        grid.heights[j][16] = -1.5 * (j - 16)
+        grid.heights[j][18] = -6
+    grid.heights[20][17] = -6
+    route.game.ground.side_effect = [grid, grid]
+    lip, foot = (0, 0, 0), (5, -6, 0)
+    route.walking.drops = [(lip, foot, "climbed out")]
+    path = route.path(lip, 0)
+    assert path[-1] == (30, -6, 0) and foot in path
+    assert all(abs(a[1] - b[1]) <= 1.5 for a, b in zip([lip, *path], path))
+
+
+def test_drop_without_ground_progress_is_marked_at_the_original_lip_after_200_frames():
+    route = route_to(20)
+    memory = route.walking
+    lip, bottom = (0, 0, 0), (-3, -12, 0)
+    for frame, point, mode in [(80, lip, "ground"), (84, (1, -3, 0), "ground"),
+                               (90, (2, -7, 0), "air"), (114, bottom, "ground"), (289, bottom, "ground")]:
+        assert not memory.footing(point, mode, frame, route.goal)
+    assert memory.footing(bottom, "ground", 290, route.goal)
+    assert memory.drops == [(lip, bottom, "no progress after drop")]
+    assert not memory.footing(bottom, "ground", 500, route.goal)
+
+
+def test_tower_site_steps_and_a_brief_grip_do_not_close_the_floor():
+    memory = route_to(-568.7).walking
+    goal = (-568.7, 1697.4)
+    # A total 6.25 down, but the individual drops and grip are small.
+    readings = [
+        (0, (-571.39, 183.88, 1707.01), "ground"),
+        (12, (-574.2, 181.7, 1708.8), "ground"),
+        (24, (-576.7, 180.3, 1706.3), "ground"),
+        (28, (-577.0, 179.7, 1705.8), "air"),
+        (40, (-578.40, 177.63, 1704.48), "ground"),
+        (44, (-578.4, 177.7, 1704.5), "climb"),
+        (72, (-578.0, 178.8, 1705.3), "air"),
+        (80, (-577.6, 179.9, 1708.6), "ground"),
+        (256, (-574.6, 181.2, 1709.4), "ground"),
+    ]
+    for frame, position, mode in readings:
+        assert not memory.footing(position, mode, frame, goal)
+    assert not memory.drops and not memory.pending_drop
+
+
+def test_drop_progress_follows_the_route_even_when_a_detour_leads_away():
+    route = route_to(20)
+    memory = route.walking
+    lip, bottom = (0, 0, 0), (-3, -8, 0)
+    path = [bottom, (-3, -8, 10), (20, -8, 10)]
+    memory.footing(lip, "ground", 0, route.goal)
+    memory.footing((-1, -4, 0), "air", 8, route.goal, path)
+    path.clear()  # The walker discards the previous plan in the air.
+    for frame in (24, 240):
+        assert not memory.footing(bottom, "ground", frame, route.goal)
+    assert not memory.drops and not memory.pending_drop
+
+
+def test_drop_to_within_arrival_counts_even_when_the_exact_goal_cell_is_blocked():
+    route = route_to(12, arrival=5)
+    grid = flat()
+    for row in grid.heights:
+        row[18:] = [-6, -6] + [None] * 13
+    route.game.ground.side_effect = [grid, grid]
+    path = route.path((0, 0, 0), 0)
+    assert path[-1] == (7.5, -6, 0)
+
+
+def test_a_walkable_slope_and_short_steps_are_reversible_without_a_known_exit():
+    route = route_to(20, arrival=1)
+    grid = flat()
+    for row in grid.heights:
+        row[17:] = [-1.5, -4.5, -6, -7.5] + [None] * 12
+    route.game.ground.side_effect = lambda n, spacing, **kw: grid if spacing == 2.5 else flat(8)
+    route.walking.drops = [((0, 0, 0), (7.5, -6, 0), "climbed out")]
+    # The current samples have a ramp beside the old grip, even though
+    # the rest of the way to the destination is not yet visible.
+    path = route.path((0, 0, 0), 0)
+    assert path[-1] == (10, -7.5, 0)
+
+
 def test_large_drop_and_delayed_life_change_are_a_landing():
     hazards = Hazards((200, 0), 20)
     for frame, y, life in [(0, 7, 12), (8, 0, 12), (16, 0, 10)]:
@@ -68,6 +205,35 @@ def test_spikes_survive_a_shifted_scan_and_exclude_missing_neighbours():
     route.game.ground.side_effect = [flat(x=20), flat(x=20)]
     route.spikes.add((20, 0))
     assert route.path((20, 0, 0), 64) == [(21, 0, 0)]
+
+
+def test_subcell_scan_shifts_deduplicate_and_bound_spikes(monkeypatch):
+    route = route_to(21)
+    for i in range(8):
+        grid = flat(x=i / 20)
+        grid.heights[16][20] = 3
+        route.game.ground.side_effect = [grid, grid]
+        route.path((grid.x, 0, 0), i)
+    assert route.spikes == {(10, 0)}
+    monkeypatch.setattr("botw.skills.navigation._spikes",
+                        lambda grid: ((x, z) for x in range(-40, 41) for z in range(10, 20)))
+    route.game.ground.side_effect = [flat(), flat()]
+    route.path((0, 0, 0), 32)
+    assert len(route.spikes) == MAX_SPIKES and (10, 0) in route.spikes
+
+
+def test_local_scan_missing_end_of_covered_leg_keeps_the_surveyed_chain():
+    route = route_to(20)
+    memory = route.watch.memory
+    memory.guardians[(0, 0, -20)] = (0, 3.9, -20)
+    memory.region = Region((0, 0, 20, 0), {(x, 0): 0 for x in range(0, 21, 2)}, {})
+    grid = flat()
+    for row in grid.heights:
+        row[19:] = [None] * 14  # The local scan can see only the first five units.
+    route.game.ground.side_effect = [grid, grid]
+    assert route.path((0, 0, 0), 0) == [(2, 0, 0)]
+    assert memory.searches == 1 and memory.chain[-1] == (18, 0, 0)
+    assert not memory.failed
 
 
 @pytest.mark.parametrize("spacing,search", [(2.5, plan), (8, plan_coarse)])
@@ -180,3 +346,20 @@ def test_enemies_in_only_passage_get_a_retry_without_another_scan(enemy):
     path = route.path((0, 0, 0), 0, enemies=[(enemy, 0)])
     assert (enemy, 0, 0) in path and path[-1] == (40, 0, 0)
     assert route.game.ground.call_count == 2
+
+
+def test_repeated_walk_failure_changes_the_next_calls_path():
+    route = route_to(20)
+    game = route.game
+    game.journey = None
+    start = (0, 0, 0)
+    for _ in range(2):
+        route = Route(game, 20, 0)
+        Journey.resume(route, None, start)
+        step = route.path(start, 0)[0]
+        assert step == (2.5, 0, 0)
+        route.stalled(32, step)
+        game.journey.pause(start)
+    route = Route(game, 20, 0)
+    Journey.resume(route, None, start)
+    assert route.path(start, 0)[0][2] != 0

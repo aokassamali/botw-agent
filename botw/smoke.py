@@ -21,7 +21,7 @@ from .game import Compositor, Game, GameConfig, GameError, GameGone, GameTimeout
 from .record import Recorder, load_run
 from .report import comparison, write_report
 from .saves import DEATH_EVENT, SavePool, autosave, continue_after_death, new_game, play_opening, save_now
-from .state import Layout, LinkState, Progress, Snapshot, StateObserver
+from .state import Layout, Progress, StateObserver, transition_snapshot
 from .vec_env import Action, Start, VecEnv
 from .walk import ARRIVAL, MAX_FRAMES, STALL_FRAMES, stride_toward, walk_to
 
@@ -737,16 +737,6 @@ def _find_wander_target(grid, rng, *, relax):
     return grid.x + 15 * math.cos(angle), grid.y, grid.z + 15 * math.sin(angle)
 
 
-def _transition_snapshot(game, state, previous):
-    # Link and the physics world may not exist during Continue. Do not cast rays there.
-    pos = game.pos() if not state.get("loading") else {}
-    if not pos:
-        state = dict(state, loading=True)
-        pos = dict(zip("xyz", previous.link.position))
-    link = LinkState.from_replies(pos, state, step=game.config.step)
-    return Snapshot(link, previous.camera)
-
-
 def _wander(game, recorder, duration, seed):
     rng = random.Random(seed)
     observer = StateObserver()
@@ -776,7 +766,7 @@ def _wander(game, recorder, duration, seed):
         if ready:
             snapshot = observer.read(game, reset=True)
         else:
-            snapshot = _transition_snapshot(game, game.state(), snapshot)
+            snapshot = transition_snapshot(game, game.state(), snapshot)
         recorder.step(snapshot, skill="continue", args={"press_a": pressed, "ready": ready}, frames=frames)
         capture()
 
@@ -840,7 +830,7 @@ def _wander(game, recorder, duration, seed):
         _step_frame(reply, frames, {}, recorder.frame)
         held = action.buttons
         if state.get("life", 1) <= 0 or state["event"] == DEATH_EVENT or state.get("loading"):
-            snapshot = _transition_snapshot(game, state, snapshot)
+            snapshot = transition_snapshot(game, state, snapshot)
         else:
             snapshot = observer.read(game, reset=link.loading)
             progress = snapshot.progress = Progress.read(game, progress, position=snapshot.link.position)
@@ -1134,6 +1124,10 @@ def main(argv=None):
     options = dict(warp=args.warp, time=args.time, weather=args.weather, step=args.step,
                    cpus=args.cpus, gpu=args.gpu)
     if args.fake:
+        # A single ephemeral port does not reserve the next N ports for
+        # parallel launches. Each pipe is tied to its own child's ready line.
+        if args.copies and args.port is None:
+            options["control_stdio"] = True
         if args.check not in ("saves", "record") and args.save is None and args.warp is None:
             options["warp"] = "plateau"
         with tempfile.TemporaryDirectory() as tmp:

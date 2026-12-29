@@ -34,7 +34,7 @@ class Recorder:
     step checks the game's counter against the requested duration, including during loads.
     """
 
-    def __init__(self, run_dir, meta):
+    def __init__(self, run_dir, meta, *, on_events=None):
         now = datetime.now(timezone.utc)
         self.meta = dict(label="run", build=None, seed=None, start=None, layout=Layout(), step=20)
         self.meta.update(meta, started=now.isoformat())
@@ -46,8 +46,10 @@ class Recorder:
         self._steps = (self.run_dir / "steps.jsonl").open("x", encoding="utf-8")
         self._events = (self.run_dir / "events.jsonl").open("x", encoding="utf-8")
         self._tracker = EventTracker()
+        self._on_events = on_events
         self._progress = None
         self.frame = self.meta.get("start_frame")
+        self.menu_frames = 0
         self._episode = None
         self._offset = 0
 
@@ -77,7 +79,8 @@ class Recorder:
         for event in self._tracker.update(baseline):
             _append(self._events, event)
 
-    def step(self, snapshot: Snapshot, action=None, *, skill=None, args=None, frames=None, interacting=None):
+    def step(self, snapshot: Snapshot, action=None, *, skill=None, args=None, frames=None, interacting=None,
+             menu_frames=0):
         source = snapshot.link.game_frame
         if self._offset:
             snapshot = replace(snapshot, link=replace(snapshot.link, game_frame=source + self._offset))
@@ -90,6 +93,7 @@ class Recorder:
         nearest = min((t.distance for t in snapshot.things if t.kind == "enemy"), default=None)
         # The world can disappear during Continue. Never log a stale position as a visit.
         row = dict(game_frame=link.game_frame, frames=frames, hour=link.hour,
+                   temperature=link.temperature, zone=link.zone,
                    position=None if link.loading else link.position,
                    mode=link.mode, moving=link.moving, sprinting=link.sprinting, velocity=link.velocity,
                    life=link.life, max_life=link.max_life, stamina=link.stamina, event=link.event,
@@ -101,12 +105,17 @@ class Recorder:
             row.update(episode=self._episode, source_game_frame=source)
         if interacting is not None:
             row["interacting"] = interacting
+        if menu_frames:
+            row["menu_frames"] = menu_frames
+            self.menu_frames += menu_frames
         if snapshot.progress is not None and snapshot.progress != self._progress:
             self._progress = row["progress"] = snapshot.progress
         _append(self._steps, row)
         for event in events:
             _append(self._events, event)
         self.frame = link.game_frame
+        if events and self._on_events:
+            self._on_events(events)
         return events
 
     def screenshot(self, game):
@@ -139,9 +148,29 @@ def load_run(run_dir):
     rows = lines("steps.jsonl")
     positions = {meta.get("start_frame"): meta.get("start_position")}
     positions.update((row["game_frame"], row["position"]) for row in rows)
-    shots = [dict(game_frame=int(p.stem), position=positions.get(int(p.stem)), path=f"shots/{p.name}")
-             for p in (root / "shots").glob("*.png") if p.stem.isdigit()]
+    shots = []
+    for path in (root / "shots").glob("*.png"):
+        # Player shots carry both the decision number and the held frame.
+        match = re.fullmatch(r"(?:decision-\d+-)?(\d+)", path.stem)
+        if match:
+            frame = int(match[1])
+            shots.append(dict(game_frame=frame, position=positions.get(frame), path=f"shots/{path.name}"))
     summary = root / "summary.json"
-    return dict(meta=meta, steps=rows, events=lines("events.jsonl"),
-                shots=sorted(shots, key=lambda s: s["game_frame"]),
-                summary=json.loads(summary.read_text(encoding="utf-8")) if summary.exists() else None)
+    run = dict(meta=meta, steps=rows, events=lines("events.jsonl"),
+               shots=sorted(shots, key=lambda s: (s["game_frame"], s["path"])),
+               summary=json.loads(summary.read_text(encoding="utf-8")) if summary.exists() else None)
+    session = root / "session.json"
+    if session.exists():
+        run["session"] = json.loads(session.read_text(encoding="utf-8"))
+    if (root / "decisions.jsonl").exists():
+        # Keep the large request/response logs on disk. A stop counts as a
+        # decision, but only executed skills contribute to skill variety.
+        actions = []
+        with (root / "decisions.jsonl").open(encoding="utf-8") as stream:
+            for line in stream:
+                if line.endswith("\n"):
+                    record = json.loads(line)
+                    if "decision" in record:
+                        actions.append(record.get("action") if record.get("acted") else None)
+        run["player_actions"] = actions
+    return run

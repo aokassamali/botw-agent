@@ -1,0 +1,429 @@
+diff --git a/docs/CONTROL.md b/docs/CONTROL.md
+index 8be96b2..46ce322 100644
+--- a/docs/CONTROL.md
++++ b/docs/CONTROL.md
+@@ -53,7 +53,7 @@ The game gets no input while the console is open. The same key or Esc closes it.
+ Tab completes a command, Ctrl+V pastes from the system clipboard, `clear` empties the screen. The console is in English,
+ like the command names and replies it shows.
+ 
+-Except for `step`, `nearby` and `ground` (socket only), it runs the same commands as the socket with the same rights.
++Except for `step`, `nearby`, `ground` and `rays` (socket only), it runs the same commands as the socket with the same rights.
+ A normal start offers only the player safe commands below, with no socket. Text a command asks to copy (`pos`,
+ `report`) goes to the system clipboard. `exit` closes the game the way the window's close button does.
+ 
+@@ -80,6 +80,7 @@ Most of them rely on addresses found in game version 1.9.0 and are untested on o
+ | `ping` | Check that the game answers (data: `pong` = true) |
+ | `step [<frames 0-100000> \| off]` | Developer socket only. Advance this many game frames and hold. `step 0` just holds, `step off` lets it run again. With no argument show `game_frame`, `frame` and whether the game is held (`held`) |
+ | `nearby <radius> [max]` | Developer socket, while held. List actors within the radius of Link (over 0 to 1000 world units), nearest first, up to `max` (1–256, default 64). See "Surroundings" below |
++| `rays [objects] <count> x1 y1 z1 x2 y2 z2 ...` | Developer socket, while held. Cast 1–256 segments in world coordinates. See "Surroundings" below |
+ | `ground <n> [spacing] [up] [down]` | Developer socket, while held. Return ground heights on an n by n grid around Link (`n` odd, 1–33). See "Surroundings" below |
+ | `save` | While running or held, queue one request for the game's own autosave. Returns `available` immediately. See "Saving" below |
+ | `autosave [on\|off]` | Show or change the game's autosave switch in memory while running or held. See "Saving" below |
+@@ -152,9 +153,9 @@ writes. To check for a new slot or an overwrite, also check that its `game_data.
+ 
+ ### Surroundings
+ 
+-Send `step 0` first and check that both `held` and `parked` are true. The game's main thread answers these two
++Send `step 0` first and check that both `held` and `parked` are true. The game's main thread answers these three
+ commands at that same frame boundary. Each needs a loaded world and Link. Later commands wait for the answer.
+-An error after two seconds cancels the request. Neither command advances the frame.
++An error after two seconds cancels the request. No command here advances the frame.
+ 
+ `nearby 150` gives Link's `x`, `y`, `z`, the `total` in range before the limit, the `count` returned and an `actors`
+ list. Each entry has `name`, `id`, `x`, `y`, `z` and `dist` (straight-line distance in three dimensions). Only names
+@@ -165,7 +166,13 @@ starting with `Enemy_` also have `life`. Link himself is left out.
+ `n`, Link's `x`, `y`, `z`, the time spent casting in microseconds (`micros`) and a flat list of `heights`.
+ Entry `j*n + i` is the first ground y from `y + up` to `y - down`, or `null` for a miss. Columns increase along x
+ and rows along z, with Link in the middle. The game functions used for the rays are checked against version 1.9.0.
+-If the check fails, `ground` answers `unsupported game version`.
++If the check fails, `ground` and `rays` answer `unsupported game version`.
++
++`rays 1 10 30 5 10 -30 5` casts from (10,30,5) to (10,-30,5) on the same layers as `ground`.
++Supply six coordinates per segment, up to 256 segments and 32768 bytes per line. The reply gives
++`micros` and `hits`, in request order. A hit is the fraction along the segment to the first contact
++(0 at the start, 1 at the end). A miss is `null`.
++Use `rays objects 1 10 30 5 10 -30 5` to include movable objects, small objects and trees on the same ray.
+ 
+ ### Named places
+ 
+@@ -258,7 +265,7 @@ Reply: one JSON object.
+ ```
+ 
+ A command that gives no data answers `{"ok":true,"data":{}}`. Commands run between frames on the thread that presents,
+-except for the two surroundings queries handled by the parked main thread.
++except for the surroundings queries handled by the parked main thread.
+ Normally a reply can take up to one frame. Unknown commands answer an error that says so.
+ 
+ The `game_frame` in `step` and `state` counts the game's updates (VFR). The `frame` field still counts presents.
+diff --git a/runtime/control.c b/runtime/control.c
+index c2a1c41..7be15d9 100644
+--- a/runtime/control.c
++++ b/runtime/control.c
+@@ -30,7 +30,7 @@
+ #include "game_sites.h"
+ #include "kernel.h"
+ 
+-enum { MAX_COMMANDS = 128, MAX_CLIENTS = 4, MAX_LINE = 4096, MAX_PENDING = 64, MAX_JSON = 1024 * 1024 };
++enum { MAX_COMMANDS = 128, MAX_CLIENTS = 4, MAX_LINE = 32768, MAX_PENDING = 64, MAX_JSON = 1024 * 1024 };
+ #ifdef _WIN32
+ typedef SOCKET ControlSocket;
+ #define BAD_SOCKET INVALID_SOCKET
+@@ -821,17 +821,20 @@ static void surroundings_reply(ControlReply *r, const SurroundingsQuery *q, cons
+         text(&r->data, "]");
+         return;
+     }
+-    coordinates(r, out->pos);
++    if (!q->rays) coordinates(r, out->pos);
+     if (q->n) {
+         control_field_int(r, "n", q->n);
+         control_field_num(r, "spacing", q->spacing);
+         control_field_num(r, "up", q->up);
+         control_field_num(r, "down", q->down);
+-        field(r, "heights");
++    }
++    if (q->n || q->rays) {
++        int count = q->rays ? q->rays : q->n * q->n;
++        field(r, q->rays ? "hits" : "heights");
+         text(&r->data, "[");
+-        for (int k = 0; k < q->n * q->n; k++) {
++        for (int k = 0; k < count; k++) {
+             if (k) text(&r->data, ",");
+-            json_number(&r->data, out->heights[k], 3);
++            json_number(&r->data, out->hits[k], q->rays ? -1 : 3);
+         }
+         text(&r->data, "]");
+         control_field_int(r, "micros", (int64_t)out->micros);
+@@ -1047,7 +1050,7 @@ static bool buffered(int slot) {
+             c->used = 0; c->dropping = false;
+         } else if (!c->dropping) {
+             if (c->used == MAX_LINE) {
+-                if (!enqueue(slot, "line exceeds 4096 bytes")) return false;
++                if (!enqueue(slot, "line exceeds 32768 bytes")) return false;
+                 c->used = 0; c->dropping = true;
+             } else c->line[c->used++] = ch;
+         }
+diff --git a/runtime/control.h b/runtime/control.h
+index fd77f28..b644674 100644
+--- a/runtime/control.h
++++ b/runtime/control.h
+@@ -4,7 +4,7 @@
+ //
+ // Threads: the server thread only reads lines and queues them. Commands run on the presenter in control_frame()
+ // at a present or in control_queue_run() at a hold. The game's main thread stops separately in control_step_gate(),
+-// where it handles nearby and ground without advancing a frame.
++// where it handles nearby, ground and rays without advancing a frame.
+ #pragma once
+ #include <stdbool.h>
+ #include <stddef.h>
+@@ -59,7 +59,7 @@ void control_queue_run(bool timeout);  // NVN queue thread, outside a present
+ void control_interrupt(void);  // wake both sides of a step for reboot or shutdown
+ void control_step_gate(void);  // the main thread, at the start of rt_vfr_update
+ void control_step(int argc, char **argv, ControlReply *r);  // the socket's step command (registered with the developer commands)
+-void control_surroundings(int argc, char **argv, ControlReply *r);  // nearby, ground and pouch at the game thread gate
++void control_surroundings(int argc, char **argv, ControlReply *r);  // nearby, ground, rays and pouch at the game thread gate
+ void control_temperature(ControlReply *r);  // optional world fields for state
+ bool control_link_fields(ControlReply *r, uint64_t info);  // optional actor fields for pos
+ void control_flag(int argc, char **argv, ControlReply *r);
+diff --git a/runtime/control_game.c b/runtime/control_game.c
+index 41ab599..27591c3 100644
+--- a/runtime/control_game.c
++++ b/runtime/control_game.c
+@@ -559,6 +559,7 @@ void control_game_init(void) {
+     static const ControlCmd dev[] = {
+         {"step", "[<frames 0-100000> | off]", "Advance this many game frames then hold, resume (off) or show status (socket only)", control_step, 0},
+         {"nearby", "<radius> [max]", "List the nearest actors around Link while held (socket only)", control_surroundings, 0},
++        {"rays", "[objects] <count> x1 y1 z1 x2 y2 z2 ...", "Cast world segments while held (socket only)", control_surroundings, 0},
+         {"ground", "<n> [spacing] [up] [down]", "Sample ground heights around Link while held (socket only)", control_surroundings, 0},
+         {"save", "", "Ask the game for an autosave on its next tick in play", cmd_save, 0},
+         {"autosave", "[on|off]", "Show or change the game's autosave switch in memory", cmd_autosave, 0},
+diff --git a/runtime/control_surroundings.c b/runtime/control_surroundings.c
+index 9e61f04..f06c626 100644
+--- a/runtime/control_surroundings.c
++++ b/runtime/control_surroundings.c
+@@ -1,9 +1,10 @@
+-// Developer socket: read the actor ring and cast vertical rays at the main thread's frame boundary.
++// Developer socket: read the actor ring and cast rays at the main thread's frame boundary.
+ #include "control_surroundings.h"
+ #include "control.h"
+ #include "control_mem.h"
+ #include "game_sites.h"
+ #include "hle.h"
++#include <float.h>
+ #include <math.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -30,6 +31,19 @@ const char *control_parse_surroundings(int argc, char **argv, SurroundingsQuery
+     if (!strcmp(argv[0], "pouch")) {
+         q->pouch = true;
+         if (argc != 1) return "Usage: pouch";
++    } else if (!strcmp(argv[0], "rays")) {
++        const char *usage = "Usage: rays [objects] <count> x1 y1 z1 x2 y2 z2 ...";
++        q->objects = argc > 1 && !strcmp(argv[1], "objects");
++        int count = q->objects ? 2 : 1;
++        if (argc <= count || !positive_int(argv[count], RAYS_MAX, &q->rays) || argc != count + 1 + 6 * q->rays)
++            return usage;
++        for (int i = 0; i < q->rays; i++) {
++            for (int k = 0; k < 6; k++) {
++                double v;
++                if (!number(argv[count + 1 + 6*i + k], -FLT_MAX, FLT_MAX, &v)) return usage;
++                q->segments[i][k] = (float)v;
++            }
++        }
+     } else if (!strcmp(argv[0], "nearby")) {
+         if (argc < 2 || argc > 3 || !number(argv[1], 0, 1000, &q->radius) || !q->radius ||
+             (argc == 3 && !positive_int(argv[2], NEARBY_MAX, &q->limit)))
+@@ -168,24 +182,29 @@ static void ray_call(Cpu *c, uint64_t sp, enum RayFunction fn, uint64_t arg1, ui
+     guest_call(c, ray_functions[fn].address);
+ }
+ 
+-static float cast_ray(Cpu *c, uint64_t sp, float x, float z, float top, float bottom) {
++static float cast_ray(Cpu *c, uint64_t sp, const float segment[6], bool objects) {
+     static const int layers[] = {8, 9, 10, 2};  // ground, smooth, rough and ground objects
+     uint64_t obj = sp + 0x200, from = sp + 0x400, to = sp + 0x420;
+     memset((void *)(uintptr_t)obj, 0, 0x100);
+     ray_call(c, sp, RAY_INIT, 0, 15);  // no group handler, HitAll
+     for (size_t k = 0; k < sizeof layers / sizeof *layers; k++) ray_call(c, sp, RAY_LAYER, layers[k], 0);
+-    memcpy((void *)(uintptr_t)from, (float[3]){x, top, z}, 3 * sizeof(float));
+-    memcpy((void *)(uintptr_t)to, (float[3]){x, bottom, z}, 3 * sizeof(float));
++    if (objects) {
++        ray_call(c, sp, RAY_LAYER, 0, 0);   // movable objects
++        ray_call(c, sp, RAY_LAYER, 1, 0);   // small objects
++        ray_call(c, sp, RAY_LAYER, 12, 0);  // trees
++    }
++    memcpy((void *)(uintptr_t)from, segment, 3 * sizeof(float));
++    memcpy((void *)(uintptr_t)to, segment + 3, 3 * sizeof(float));
+     ray_call(c, sp, RAY_ENDPOINTS, from, to);
+     ray_call(c, sp, RAY_CAST, 0, 0);  // Entity
+     bool hit = c->x[0] & 1;
+     float fraction;
+     memcpy(&fraction, (void *)(uintptr_t)(obj + 0x40), sizeof fraction);
+     ray_call(c, sp, RAY_DESTROY, 0, 0);
+-    return hit ? top + fraction * (bottom - top) : NAN;
++    return hit ? fraction : NAN;
+ }
+ 
+-static const char *ground(const SurroundingsQuery *q, Surroundings *out) {
++static const char *cast_rays(const SurroundingsQuery *q, Surroundings *out) {
+     if (!rays_supported()) return "unsupported game version";
+     Cpu *c = kernel_current_cpu();
+     if (!c) return "No guest CPU";
+@@ -195,15 +214,19 @@ static const char *ground(const SurroundingsQuery *q, Surroundings *out) {
+     float top = out->pos[1] + q->up, bottom = out->pos[1] - q->down;
+     int n = q->n;
+     uint64_t start = plat_now_ns();
+-    for (int j = 0; j < n; j++) {
+-        float z = out->pos[2] + (j - n / 2) * q->spacing;
+-        for (int i = 0; i < n; i++) {
+-            if (control_query_cancelled()) {
+-                *c = saved;
+-                return "ground cancelled";
+-            }
+-            float x = out->pos[0] + (i - n / 2) * q->spacing;
+-            out->heights[j * n + i] = cast_ray(c, sp, x, z, top, bottom);
++    int count = q->rays ? q->rays : n * n;
++    for (int k = 0; k < count; k++) {
++        if (control_query_cancelled()) {
++            *c = saved;
++            return q->rays ? "rays cancelled" : "ground cancelled";
++        }
++        if (q->rays) {
++            out->hits[k] = cast_ray(c, sp, q->segments[k], q->objects);
++        } else {
++            float x = out->pos[0] + (k % n - n / 2) * q->spacing;
++            float z = out->pos[2] + (k / n - n / 2) * q->spacing;
++            float fraction = cast_ray(c, sp, (float[6]){x, top, z, x, bottom, z}, false);
++            out->hits[k] = top + fraction * (bottom - top);
+         }
+     }
+     out->micros = (plat_now_ns() - start) / 1000;
+@@ -279,5 +302,5 @@ const char *control_read_surroundings(const SurroundingsQuery *q, Surroundings *
+     if (!link_actor(info, &link)) return "No Link";
+     if (!control_mem_peek(info + 0x88, out->pos, sizeof out->pos) ||
+         !isfinite(out->pos[0]) || !isfinite(out->pos[1]) || !isfinite(out->pos[2])) return "Cannot read Link position";
+-    return q->n ? ground(q, out) : nearby(q, out, link);
++    return (q->n || q->rays) ? cast_rays(q, out) : nearby(q, out, link);
+ }
+diff --git a/runtime/control_surroundings.h b/runtime/control_surroundings.h
+index deeb838..ae713f3 100644
+--- a/runtime/control_surroundings.h
++++ b/runtime/control_surroundings.h
+@@ -3,13 +3,16 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
+-enum { NEARBY_MAX = 256, GROUND_MAX = 33, POUCH_MAX = 420 };
++enum { NEARBY_MAX = 256, GROUND_MAX = 33, RAYS_MAX = 256, POUCH_MAX = 420 };
+ typedef struct {
+     bool pouch;
+     double radius;
+     int limit;
+-    int n;  // zero for nearby
++    int n;  // grid size for ground
+     double spacing, up, down;
++    int rays;
++    bool objects;
++    float segments[RAYS_MAX][6];
+ } SurroundingsQuery;
+ 
+ typedef struct {
+@@ -33,7 +36,7 @@ typedef struct {
+     int count, total;
+     NearbyActor actors[NEARBY_MAX];
+     PouchEntry items[POUCH_MAX];
+-    float heights[GROUND_MAX * GROUND_MAX];  // NaN for a miss
++    float hits[GROUND_MAX * GROUND_MAX];  // height for ground, fraction for rays, NaN for a miss
+     uint64_t micros;
+ } Surroundings;
+ 
+diff --git a/tools/test_control.c b/tools/test_control.c
+index 5e08df4..e7927c9 100644
+--- a/tools/test_control.c
++++ b/tools/test_control.c
+@@ -107,6 +107,7 @@ void control_game_init(void) {
+         {"nearby", "", "socket only", control_surroundings, 0},
+         {"pouch", "", "socket only", control_surroundings, 0},
+         {"ground", "", "socket only", control_surroundings, 0},
++        {"rays", "", "socket only", control_surroundings, 0},
+         {"sneaky", "", "developer only, no flags written", cmd_secret},
+     };
+     control_register(cmds, (int)(sizeof cmds / sizeof *cmds));
+@@ -182,24 +183,31 @@ void guest_call(Cpu *c, uint64_t addr) {
+         }
+         return;
+     }
+-    const int order[] = {RAY_INIT, RAY_LAYER, RAY_LAYER, RAY_LAYER, RAY_LAYER, RAY_ENDPOINTS, RAY_CAST, RAY_DESTROY};
+-    const int layers[] = {8, 9, 10, 2};
+-    int ray = ray_calls / 8, k = ray_calls++ % 8;
+-    CHECK(have_core && addr == ray_functions[order[k]].address);
++    const int layers[] = {8, 9, 10, 2, 0, 1, 12};
++    const int end[] = {RAY_ENDPOINTS, RAY_CAST, RAY_DESTROY};
++    int n = query.args.objects ? 7 : 4;
++    int ray = ray_calls / (n + 4), k = ray_calls++ % (n + 4);
++    int fn = k == 0 ? RAY_INIT : k <= n ? RAY_LAYER : end[k - n - 1];
++    CHECK(have_core && addr == ray_functions[fn].address);
+     CHECK(!(c->sp & 15) && c->x[0] == c->sp + 0x200);
+     if (k == 0) {
+         CHECK(!c->x[1] && c->x[2] == 15);
+         CHECK(!memcmp((void *)(uintptr_t)c->x[0], (char[256]){0}, 256));
+-    } else if (k < 5) CHECK(c->x[1] == layers[k - 1]);
+-    else if (k == 5) {
++    } else if (k <= n) CHECK(c->x[1] == layers[k - 1]);
++    else if (k == n + 1) {
+         float from[3], to[3];
+         memcpy(from, (void *)(uintptr_t)c->x[1], sizeof from);
+         memcpy(to, (void *)(uintptr_t)c->x[2], sizeof to);
+-        CHECK(from[0] == 2 * (ray % 3 - 1) && from[2] == 2 * (ray / 3 - 1));
+-        CHECK(to[0] == from[0] && to[2] == from[2] && from[1] == 30 && to[1] == -30);
+-    } else if (k == 6) {
++        if (query.args.rays) {
++            CHECK(from[0] == ray && from[1] == -12.5f && from[2] == 30);
++            CHECK(to[0] == 12 && to[1] == 5 && to[2] == 1234);
++        } else {
++            CHECK(from[0] == 2 * (ray % 3 - 1) && from[2] == 2 * (ray / 3 - 1));
++            CHECK(to[0] == from[0] && to[2] == from[2] && from[1] == 30 && to[1] == -30);
++        }
++    } else if (k == n + 2) {
+         CHECK(!c->x[1]);
+-        float fraction = (float)ray / 8;
++        float fraction = (float)(ray % 9) / 8;
+         memcpy((void *)(uintptr_t)(c->x[0] + 0x40), &fraction, sizeof fraction);
+         c->x[0] = ray == 1 ? 2 : 3;  // bit zero decides
+         if (interrupt) send_line("exit");
+@@ -517,6 +525,7 @@ static void test_pouch(void) {
+ }
+ 
+ static void test_surroundings(void) {
++    send_line("rays 1 0 1 2 3 4 5");
+     send_line("ground 1");
+     send_line("nearby 20");
+     send_line("step 0");
+@@ -526,6 +535,7 @@ static void test_surroundings(void) {
+     run_batch();
+     reply_has("send step 0 first");
+     reply_has("send step 0 first");
++    reply_has("send step 0 first");
+     reply_has("\"parked\":true");
+     reply_has("No world");
+     reply_has("No world");
+@@ -561,6 +571,8 @@ static void test_surroundings(void) {
+     reply_has("\"held\":false");
+ 
+     held_reply("ground 1", "unsupported game version");
++    held_reply("rays 1 0 1 2 3 4 5", "unsupported game version");
++    held_reply("rays objects 1 0 1 2 3 4 5", "unsupported game version");
+     CHECK(code_reads == 1 && !ray_calls);
+     reset_ray_support();
+     held_reply("ground 1", "unsupported game version");
+@@ -581,6 +593,10 @@ static void test_surroundings(void) {
+     cpu.x[7] = 77;
+     Cpu saved = cpu;
+     const char *bad[] = {"ground 2", "ground 35", "ground 3 nan", "ground 3 1 0", "ground 3 1 1 401",
++                         "rays objects", "rays objects 0", "rays objects 257", "rays objects 1 0 1 2 3 4",
++                         "rays object 1 0 1 2 3 4 5", "rays objects 1 0 1 2 3 4 5 6",
++                         "rays", "rays 0", "rays 257", "rays 1 1 2 3 4 5", "rays 1 1 2 3 4 5 6 7",
++                         "rays 1 1 2 3 4 5 nan", "rays 1 1 2 3 4 5 1e100",
+                          "nearby 0", "nearby inf", "nearby 1001", "nearby 5 257", "nearby 2 1x"};
+     send_line("step 0");
+     for (size_t k = 0; k < sizeof bad / sizeof *bad; k++) send_line(bad[k]);
+@@ -593,12 +609,25 @@ static void test_surroundings(void) {
+     reply_has("\"held\":false");
+     CHECK(ray_calls == 9 * 8 && !memcmp(&cpu, &saved, sizeof cpu));
+ 
++    char rays[MAX_LINE + 1] = "rays 256";
++    for (int i = 0; i < 256; i++)
++        sprintf(rays + strlen(rays), " %d -12.5 30 12 5 1234", i);
++    ray_calls = 0;
++    held_reply(rays, "\"hits\":[0,null,0.25,0.375,0.5,0.625,0.75,0.875,1,");
++    CHECK(ray_calls == 256 * 8 && !memcmp(&cpu, &saved, sizeof cpu));
++    ray_calls = 0;
++    held_reply("rays objects 2 0 -12.5 30 12 5 1234 1 -12.5 30 12 5 1234", "\"hits\":[0,null],\"micros\":");
++    CHECK(ray_calls == 22 && !memcmp(&cpu, &saved, sizeof cpu));
++    ray_calls = 0;
++    held_reply("rays 1 0 -12.5 30 12 5 1234", "\"hits\":[0],\"micros\":");
++    CHECK(ray_calls == 8 && !memcmp(&cpu, &saved, sizeof cpu));
++
+     for (int exiting = 0; exiting < 2; exiting++) {
+         stall = true;
+         interrupt = exiting;
+         ray_calls = 0;
+         send_line("step 0");
+-        send_line("ground 3 2");
++        send_line(exiting ? rays : "ground 3 2");
+         if (!exiting) send_line("step off");
+         run_batch();
+         reply_has("\"parked\":true");
+@@ -650,6 +679,7 @@ int main(int argc, char **argv) {
+         expect("step", true, "step: socket only");
+         expect("nearby 10", true, "nearby: socket only");
+         expect("ground 3", true, "ground: socket only");
++        expect("rays 1", true, "rays: socket only");
+         expect("secret 1 2 3", false, "ran: true");
+         expect("sneaky", false, "ran: true");
+     } else {
+@@ -667,7 +697,7 @@ int main(int argc, char **argv) {
+         CHECK(!r.failed && r.text && !strcmp(r.text, "ran: true"));
+         control_console_free(&r);
+     } else {            // the companion socket: only the read-only commands, whatever else the console may run
+-        static const char *const refused[] = {"secret 1 2 3", "sneaky", "place", "echo x", "exit", "step 1", "nearby 10", "ground 3"};
++        static const char *const refused[] = {"secret 1 2 3", "sneaky", "place", "echo x", "exit", "step 1", "nearby 10", "ground 3", "rays 1"};
+         for (size_t i = 0; i < sizeof refused / sizeof *refused; i++) {
+             ControlConsoleResult r;
+             control_exec_line(refused[i], false, &r);
+@@ -702,7 +732,7 @@ int main(int argc, char **argv) {
+     {
+         const char *names[16];
+         int n = control_console_names("", names, 16);
+-        CHECK(n == (dev ? 15 : 8));   // help, ping, exit and 12 test commands, or only the player safe ones
++        CHECK(n == (dev ? 16 : 8));   // help, ping, exit and 13 test commands, or only the player safe ones
+         n = control_console_names("e", names, 16);
+         CHECK(n >= 1 && !strcmp(names[0], "echo"));
+         n = control_console_names("sec", names, 16);
+@@ -710,7 +740,7 @@ int main(int argc, char **argv) {
+         n = control_console_names("zzz", names, 16);
+         CHECK(n == 0);
+         n = control_console_names("", names, 2);
+-        CHECK(n == (dev ? 15 : 8));   // the count is the full count; only `max` pointers are written
++        CHECK(n == (dev ? 16 : 8));   // the count is the full count; only `max` pointers are written
+     }
+ 
+     // ---- the console's queue: lines run in control_frame(), results come back in order

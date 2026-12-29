@@ -5,8 +5,9 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 
+from botw import walk
 from botw.fake_game import fake_config
-from botw.fake_skills import APPLE, AXE, NPC
+from botw.fake_skills import APPLE, AXE, ENEMY, NPC
 from botw.game import Game, GameConfig, GameError, GameTimeout, Ground
 from botw.record import Recorder, load_run
 from botw.saves import DEATH_EVENT
@@ -43,12 +44,12 @@ def test_planner_climb_budget_and_no_route():
     grid = Ground(0, 0, 0, 7, 2, [[None] * 7 for _ in range(7)])
     grid.heights[3][3:] = [0, 12, 22, 22]
     assert plan(grid, 6, 0) == [(2, 12, 0), (4, 22, 0), (6, 22, 0)]
-    grid.heights[3][5:] = [27, 27]
-    assert plan(grid, 6, 0)[-1] == (6, 27, 0)
-    grid.heights[3][5:] = [28, 28]
+    grid.heights[3][5:] = [24, 24]
+    assert plan(grid, 6, 0)[-1] == (6, 24, 0)
+    grid.heights[3][5:] = [25, 25]
     assert plan(grid, 6, 0) == [(2, 12, 0)]
-    assert plan(grid, 6, 0, max_stamina=1500)[-1] == (6, 28, 0)
-    for gap in (None, 28, -9.5):
+    assert plan(grid, 6, 0, max_stamina=1500)[-1] == (6, 25, 0)
+    for gap in (None, 25, -9.5):
         grid.heights[3][4] = gap
         assert plan(grid, 6, 0) == []
     grid.heights[2][4] = 0  # no cutting a corner through two missing cells
@@ -139,55 +140,85 @@ def test_go_to_avoids_lethal_cliff(tmp_path):
     assert all(row["skill"] == "go_to" and row["args"]["x"] == 24 and row["frames"] <= 16 for row in rows)
 
 
-def test_stuck_replans_and_stops(tmp_path):
+def test_stalled_near_enemy_replans_and_reports_no_route(tmp_path):
     with practice(tmp_path, BOTW_FAKE_STEP_SPEED_SCALE="0") as game:
         with patch.object(game, "_send", wraps=game._send) as send:
             result = run(game, GoTo(20, 0), budget_frames=500)
-        assert result.reason == "stuck"
+        assert result.reason == "no route"
+        assert "enemy" in result.info["why"]
         assert 150 <= result.frames < 500
         assert sum("press x 3" in call.args[0].splitlines() for call in send.call_args_list) == 1
 
 
+def test_slow_progress_does_not_block_the_way_forward(tmp_path):
+    # Less than half a unit in every 30-frame stall check, for over 600 frames.
+    with practice(tmp_path, BOTW_FAKE_NO_ENEMY="1", BOTW_FAKE_STEP_SPEED_SCALE="0.03") as game:
+        result = run(game, GoTo(9, 0), budget_frames=900)
+        assert result.success and result.frames > 600
+        assert game.journey.walking.last_stall is None
+
+
 @pytest.mark.parametrize("stamina", [500, 35])
-def test_wall_always_uses_stick_up(tmp_path, stamina):
+def test_unrecorded_contact_without_visible_rest_climbs_down(tmp_path, stamina):
     class Wall(StateObserver):
         def read(self, *args, **kwargs):
             snapshot = super().read(*args, **kwargs)
-            snapshot.link = replace(snapshot.link, mode="climb", stamina=stamina)
+            if kwargs.get("reset"):
+                self.start = snapshot.link.game_frame
+            mode = "climb" if snapshot.link.game_frame - self.start < 16 else "ground"
+            snapshot.link = replace(snapshot.link, mode=mode, stamina=stamina)
             return snapshot
 
     with practice(tmp_path) as game:
         result = run(game, GoTo(12, 0), budget_frames=8, observer=Wall())
         x, _, z = result.snapshot.link.position
         assert result.reason == "budget" and abs(x) < 0.01
-        assert z > 0  # up the wall even when nearly out of stamina
+        assert z < 0 and result.snapshot.link.mode == "ground"
 
 
-def test_stalled_climb_lets_go_blocks_facing_and_stops_on_repeat(tmp_path):
+@pytest.mark.parametrize("split", [False, True])
+def test_stalled_climb_lets_go_then_replans_on_foot_after_repeat(tmp_path, split):
     class Wall(StateObserver):
         def read(self, *args, **kwargs):
             snapshot = super().read(*args, **kwargs)
-            if kwargs.get("reset"):
+            if not hasattr(self, "start"):
                 self.start = snapshot.link.game_frame
             frame = snapshot.link.game_frame - self.start
             # One dry stride after letting go, then another climb at the same place.
-            mode = "ground" if frame == 128 else "climb"
+            mode = "ground" if frame == 128 or frame >= 264 else "climb"
             snapshot.link = replace(snapshot.link, mode=mode, facing_b=(1, 0))
             return snapshot
 
     scans = []
     skill = GoTo(20, 0)
     skill.trace = scans.append
+    observer = Wall()
+    offset = 128 if split else 0
     with practice(tmp_path, BOTW_FAKE_STEP_SPEED_SCALE="0", BOTW_FAKE_NO_ENEMY="1") as game:
-        with Recorder(tmp_path, {}) as log:
-            result = run(game, skill, budget_frames=400, observer=Wall(), recorder=log)
+        with Recorder(tmp_path, {}) as log, patch("botw.skills.scripted.climb_ahead", return_value=(0, 4)):
+            if split:
+                first = run(game, skill, budget_frames=offset, observer=observer, recorder=log)
+                assert first.reason == "budget" and first.snapshot.link.mode == "ground"
+                skill = GoTo(20, 0)
+                skill.trace = scans.append
+            result = run(game, skill, budget_frames=400 - offset, observer=observer, recorder=log)
+            assert not game.journey.walking.objects
     actions = load_run(log.run_dir)["steps"]
     assert len([r for r in actions if "press b 3" in r["action"]]) == 1
     assert sum(r["frames"] for r in actions[:15]) == 120
     assert actions[15]["action"] == ["press b 3"]
-    assert scans[0]["frame"] == 128 and scans[0]["obstacles"] == [((2, 0), 420)]
-    assert (2.5, 0, 0) not in scans[0]["path"]
-    assert result.reason == "stuck" and 248 < result.frames < 270
+    if not split:
+        first = next(r for r in scans if "path" in r)
+        assert first["frame"] == 128 and first["obstacles"] == [((2, 0), 420)]
+        assert (2.5, 0, 0) not in first["path"]
+    assert [(r["frames"], r["action"]) for r in scans if r.get("outcome") == "climb stalled"] == [
+        (120, "let go"), (120, "climb down")]
+    retry = next(r for r in scans if r.get("failed_walls"))
+    assert 264 <= retry["frame"] + offset < 272 and retry["path"] and not retry["objects"]
+    assert result.snapshot.link.mode == "ground"
+    # With all movement disabled the planner finally runs out of exits.
+    assert not scans[-1]["path"] and result.reason == "no route"
+    assert result.info["why"] == "no way found from here"
 
 
 def test_climb_watchdog_resets_on_a_unit_gained_and_allows_distant_walls(tmp_path):
@@ -199,26 +230,31 @@ def test_climb_watchdog_resets_on_a_unit_gained_and_allows_distant_walls(tmp_pat
             frame = snapshot.link.game_frame - self.start
             height = 0 if frame < 112 else 1 if frame < 160 else 1.9
             position = (0 if frame < 240 else 6, height, 0)
-            snapshot.link = replace(snapshot.link, mode="climb", position=position, facing_b=(0, 1))
+            # Walk into this wall during the call, and settle after the second release.
+            mode = "ground" if frame == 0 or frame >= 368 else "climb"
+            snapshot.link = replace(snapshot.link, mode=mode, position=position, facing_b=(0, 1))
             return snapshot
 
     with practice(tmp_path) as game, Recorder(tmp_path, {}) as log:
-        result = run(game, GoTo(40, 0), budget_frames=370, observer=Wall(), recorder=log)
+        # The route plans this short wall.
+        with patch("botw.skills.scripted.climb_ahead", return_value=(0, 4)):
+            result = run(game, GoTo(40, 0), budget_frames=370, observer=Wall(), recorder=log)
     assert result.reason == "budget"
     rows = load_run(log.run_dir)["steps"]
-    assert [i * 8 for i, r in enumerate(rows) if "press b 3" in r["action"]] == [232, 360]
+    releases = [sum(step["frames"] for step in rows[:i]) for i, r in enumerate(rows) if "press b 3" in r["action"]]
+    assert releases == [236, 364]  # Four-frame walk, then eight-frame checks.
 
 
 def test_rest_on_ground_before_climbing(tmp_path):
     class Tired(StateObserver):
         def read(self, *args, **kwargs):
             snapshot = super().read(*args, **kwargs)
-            snapshot.link = replace(snapshot.link, stamina=next(stamina, 770))
+            snapshot.link = replace(snapshot.link, stamina=next(stamina, 1000))
             return snapshot
 
-    stamina = iter([100, 650, 750, 770])
+    stamina = iter([100, 770, 999, 1000])
     with practice(tmp_path, BOTW_FAKE_NO_ENEMY="1") as game, Recorder(tmp_path, {}) as log:
-        # The next climb rises 22 in two steps. Wait for 22 * 29 * 1.2 = 765.6.
+        # The next climb rises 22 in two steps. Wait even at 999.
         grid = Ground(0, 0, 0, 33, 2.5, [[0] * 17 + [11] + [22] * 15 for _ in range(33)])
         with patch.object(game, "ground", side_effect=lambda *a, **kw: replace(grid, x=game.pos()["x"])):
             run(game, GoTo(20, 0), budget_frames=48, observer=Tired(), recorder=log)
@@ -239,7 +275,7 @@ def test_walk_instead_of_sprinting_before_a_climb(tmp_path):
 
 @pytest.mark.parametrize("avoid,distance,stamina,rise,sprint", [
     (True, 30, 201, 0.75, True), (True, 30, 200, 0.75, False), (True, 31, 800, 0.75, False),
-    (False, 5, 800, 0.75, False), (True, 15, 800, 3, True),
+    (False, 5, 800, 0.75, False), (True, 15, 800, 3, False),
 ])
 def test_enemy_sprint_on_a_slope(tmp_path, avoid, distance, stamina, rise, sprint):
     class Slope(StateObserver):
@@ -254,7 +290,7 @@ def test_enemy_sprint_on_a_slope(tmp_path, avoid, distance, stamina, rise, sprin
         grid = Ground(0, 0, 0, 33, 2.5, [row[:] for _ in range(33)])
         with patch.object(game, "ground", return_value=grid):
             run(game, GoTo(20, 0, avoid_enemies=avoid), budget_frames=8, observer=Slope(), recorder=log)
-    # Check the input because the steepest approach also jumps, clearing the sprint flag.
+    # The steepest approach needs the full wheel even with an enemy nearby.
     commands = load_run(log.run_dir)["steps"][0]["action"]
     assert ("press b 8" in commands) is sprint
 
@@ -293,6 +329,13 @@ def test_swim_back_then_detour(tmp_path, speed):
     dry = next(i for i in range(first + 1, len(rows)) if rows[i]["mode"] == "ground")
     assert all(r["mode"] != "swim" for r in rows[dry:])
     assert max(abs(row["position"][2]) for row in rows) > 3.25
+
+
+def test_water_blocks_the_goal(tmp_path):
+    with practice(tmp_path, "pond", BOTW_FAKE_NO_ENEMY="1") as game:
+        result = run(game, GoTo(8, 0, arrival=1), budget_frames=400)
+    assert result.reason == "no route" and result.snapshot.link.mode == "ground"
+    assert "water" in result.info["why"]
 
 
 def test_talk_from_outside_npc_collision(tmp_path):
@@ -352,31 +395,104 @@ def test_eat_one_skips_empty_categories(tmp_path, active, gear):
     assert sum("stick r 1 0 4" in row["action"] for row in steps) == (2 if gear else 0)
 
 
-def test_eat_refuses_uncertain_slot(tmp_path):
+def test_eat_selects_the_named_item_past_the_first_slot(tmp_path):
     with practice(tmp_path) as game:
         game.data("give Item_Fruit_B")
         game.data("give Item_Fruit_A")
-        assert run(game, Eat(APPLE), budget_frames=3500).reason == "first slot only"
+        result = run(game, Eat(APPLE), budget_frames=300)
+        assert result.success and result.info["item"] == APPLE
+        assert [i["name"] for i in game.pouch()["items"] if i["category"] == "materials"] == ["Item_Fruit_B"]
         assert not game.state()["game_menu"]
 
 
 @pytest.mark.parametrize("life,reason", [(12, "success"), (1, "died")])
 def test_fight_equips_and_wins_or_dies(tmp_path, life, reason):
     with practice(tmp_path, BOTW_FAKE_UNEQUIPPED="1") as game:
-        assert run(game, Fight(), budget_frames=10).reason == "no weapon"
+        unarmed = run(game, Fight(), budget_frames=10)
+        assert unarmed.reason == "no weapon"
+        assert unarmed.info == dict(life_before=12, life_after=12, life_lost=0, hits=[])
         game.data("give " + AXE)
         assert not game.pouch()["items"][0]["equipped"]
         game.data(f"life {life}")
         game.step(1)
-        result = run(game, Fight(), budget_frames=600)
+        result = run(game, Fight(leave_at=0), budget_frames=600)
         assert result.reason == reason
         assert result.success == (life == 12)
+        assert result.info["life_before"] == life and result.info["life_after"] == result.snapshot.link.life
+        assert result.info["life_lost"] == life - result.snapshot.link.life == sum(
+            hit["quarters"] for hit in result.info["hits"])
         if result.success:
             assert result.info["enemy_life"] == 0 and result.info["swings"] == 13
             assert 0 < result.snapshot.link.life < 12
         else:
             assert result.snapshot.link.dead
         assert not game.data("input")["y"]
+
+
+@pytest.mark.parametrize("options,budget,reason,frames,after", [
+    ({}, 100, "low life", 16, 4),
+    ({"leave_at": 8}, 100, "low life", 4, 8),
+    ({"leave_at": 5}, 16, "low life", 16, 4),
+    ({"leave_at": 0}, 16, "budget", 16, 4),
+    ({"leave_at": 0}, 100, "died", 24, 0),
+])
+def test_fight_tracks_hits_on_approach_and_while_swinging(tmp_path, options, budget, reason, frames, after):
+    class Hits(StateObserver):
+        def read(self, game, **kwargs):
+            snapshot = super().read(game, **kwargs)
+            if kwargs.get("reset"):
+                self.start = snapshot.link.game_frame
+            # FakeGame applies a queued life change on the next step.
+            # The first four-frame stride and the first eight-frame swing
+            # end twelve frames apart, as in the two-Bokoblin fight.
+            frame = snapshot.link.game_frame - self.start
+            if frame in (0, 8):
+                game.data("life 8" if frame == 0 else "life 4")
+            return snapshot
+
+    wall = dict(start=(0, 0, 0), floor=0, boxes=[], actors=[
+        (ENEMY, 4.2, 0, 0, 13), (ENEMY, 12, 0, 0, 7), (ENEMY, 2, 0, 0, 0)])
+    with practice(tmp_path, BOTW_FAKE_WALL=json.dumps(wall), BOTW_FAKE_DIE_AFTER_FRAMES="24") as game:
+        game.data("set god_mode false")
+        game.data(f"give {AXE}")
+        result = run(game, Fight(**options), budget_frames=budget, observer=Hits())
+        assert result.reason == reason and not result.success and result.frames == frames
+        info = result.info
+        assert info["life_before"] == 12 and info["life_after"] == after and info["life_lost"] == 12 - after
+        assert info["hits"] == [dict(frame=f, quarters=4) for f in (4, 16, 24) if f <= frames]
+        assert not game.data("input")["y"]
+        if reason == "low life":
+            assert info["enemies"] == [dict(id=t.id, distance=t.distance)
+                                       for t in result.snapshot.things if t.life]
+            assert [t["id"] for t in info["enemies"]] == [1, 2]
+            assert info["swings"] == (1 if frames == 16 else 0)
+            again = run(game, Fight(**options), budget_frames=100)
+            assert again.reason == "low life" and again.frames == 0
+            assert again.info["life_before"] == again.info["life_after"] == after
+            assert again.info["hits"] == [] and again.info["life_lost"] == 0
+
+
+@pytest.mark.parametrize("survivor", [False, True])
+def test_low_life_only_stops_a_fight_with_a_living_enemy(tmp_path, survivor):
+    class TradeHits(StateObserver):
+        def read(self, game, **kwargs):
+            snapshot = super().read(game, **kwargs)
+            if kwargs.get("reset"):
+                game.data("life 4")
+            else:
+                snapshot.things = tuple(replace(t, life=0) if t.id == 1 else t for t in snapshot.things)
+            return snapshot
+
+    wall = dict(start=(0, 0, 0), floor=0, boxes=[], actors=[
+        (ENEMY, 1.5, 0, 0, 1), (ENEMY, 12, 0, 0, 7 if survivor else 0)])
+    with practice(tmp_path, BOTW_FAKE_WALL=json.dumps(wall)) as game:
+        game.data(f"give {AXE}")
+        result = run(game, Fight(), budget_frames=100, observer=TradeHits())
+    assert result.reason == ("low life" if survivor else "success")
+    assert result.success == (not survivor) and result.info["enemy_life"] == 0
+    assert result.info["hits"] == [dict(frame=8, quarters=8)]
+    if survivor:
+        assert [e["id"] for e in result.info["enemies"]] == [2]
 
 
 def test_dialogue_interrupts_and_resumes_skill(tmp_path):
@@ -450,7 +566,8 @@ def test_look_and_rune_selection(tmp_path):
 
 
 def test_registry_and_pass_mark(capsys):
-    assert set(SKILLS) == {"wait", "go_to", "fight", "look_around", "eat", "dialogue", "equip", "interact", "use_rune"}
+    assert set(SKILLS) == {"wait", "go_to", "fight", "attack", "look_around", "eat", "dialogue",
+                           "equip", "interact", "use_rune"}
     assert all(cls.description and isinstance(cls.arguments, dict) for cls in SKILLS.values())
     assert len(WAYPOINTS) == 10
     assert WAYPOINTS[4] == ("cave exit", -1029.9, 1806.0, 251.8)
@@ -516,6 +633,22 @@ def test_failed_continue_costs_one_trial_and_restarts_same_pool_entry(tmp_path):
     assert [row["end"] for row in rows if "end" in row] == episodes
 
 
+def test_eval_preserves_no_progress_reason_and_best_distance(tmp_path, capsys):
+    trace = tmp_path / "trace.jsonl"
+    steer = walk.steer_toward
+
+    def away(game, x, z, **options):
+        steer(game, -1200, 1869, **options)
+
+    with patch.object(walk, "steer_toward", away):
+        assert main(["--fake", "--root", str(tmp_path), "--waypoint", "meadow", "--trace", str(trace)]) == 0
+    rows = [json.loads(line) for line in trace.read_text().splitlines()]
+    row = rows[-1]["end"]
+    assert row["reason"] == "no route" and row["why"] == "no progress"
+    assert row["best_distance"] == pytest.approx(math.dist(rows[0]["position"][::2], rows[0]["goal"]))
+    assert "no progress (best " in capsys.readouterr().out
+
+
 def test_trace_includes_every_scan_and_trial_end(tmp_path):
     trace = tmp_path / "trace.jsonl"
     assert main(["--fake", "--root", str(tmp_path), "--waypoint", "meadow", "--waypoint", "axe log",
@@ -530,7 +663,9 @@ def test_trace_includes_every_scan_and_trial_end(tmp_path):
     assert [g["args"]["up"] for g in calls[0]["grids"]] == [30, 2.5, 120]
     for row in calls:
         assert {"position", "frame", "goal", "destination", "via_before", "via_after", "rejected",
-                "obstacles", "swim", "cold", "ice", "enemies", "path", "grids"} <= row.keys()
+                "obstacles", "swim", "cold", "ice", "enemies", "path", "grids", "temperature", "cold_marks"} <= row.keys()
+        assert row["temperature"] == pytest.approx(15.4 - 0.03 * (row["position"][1] - 224.7), abs=0.01)
+        assert not row["cold_marks"]
         assert len(row["grids"]) in (2, 3)
         for scan in row["grids"]:
             assert scan["args"] == {k: scan[k] for k in ("n", "spacing", "up", "down")}
@@ -556,7 +691,7 @@ def test_selected_waypoints_have_limits_and_final_state(tmp_path, capsys):
     episodes = json.loads(next((tmp_path / "runs").glob("*/episodes.json")).read_text())
     assert [e["name"] for e in episodes] == ["cave exit", "axe log"]
     for row, (_, x, z, y) in zip(episodes, (WAYPOINTS[4], WAYPOINTS[0])):
-        expected = 45 + math.hypot(x + 952.79, z - 1868.88) / 2.5
+        expected = 45 + math.hypot(x + 952.8, z - 1868.9) / 2.5
         assert row["limit"] == pytest.approx(expected + (2 * (y - 224.70) if y else 0))
         assert row["mode"] == "ground" and row["life"] == 12
 
@@ -612,6 +747,9 @@ class Damage(StateObserver):
             self.hit = link.position
         if self.landing and self.frame - 8 <= elapsed < self.frame:
             link = replace(link, position=(link.position[0], 8, link.position[2]), mode="air")
+        if not self.water:
+            # Older builds have no thermometer. Exercise the damage-only fallback.
+            link = replace(link, temperature=None, zone=None)
         snapshot.link = replace(link, life=self.life - (2 if self.hit else 0), stamina=110)
         return snapshot
 
@@ -650,6 +788,7 @@ def test_cold_goal_inside_blocked_zone_ends_alive(tmp_path):
     with practice(tmp_path, BOTW_FAKE_NO_ENEMY="1") as game:
         result = run(game, GoTo(76, 0), budget_frames=700, observer=Damage(life=4))
     assert result.reason == "hazard" and not result.success and result.snapshot.link.life == 2
+    assert "cold" in result.info["why"]
 
 
 def test_second_cold_tick_uses_detour_and_keeps_first_retreat_point(tmp_path):
@@ -717,3 +856,35 @@ def test_temperate_selection(tmp_path, capsys):
     assert "temperate" in output and "waypoints 2/2" in output and "SKILLS PARTIAL" in output
     folder, = (tmp_path / "runs").glob("*-skills-scripted")
     assert load_run(folder)["meta"]["waypoint_set"] == "temperate"
+
+
+@pytest.mark.parametrize("last,thrown", [((8, 0, 0), True), ((1, 2, 0), True), ((1, 0, 0), False)])
+def test_fight_disappearance_after_a_hit(tmp_path, last, thrown):
+    class Thrown(StateObserver):
+        frames = []
+
+        def read(self, game, **kwargs):
+            snapshot = super().read(game, **kwargs)
+            self.frames.append(snapshot.link.game_frame)
+            if len(self.frames) > 2:
+                snapshot.things = ()
+            else:
+                pos = (1, last[1], 0) if len(self.frames) == 1 else last
+                delta = tuple(a - b for a, b in zip(pos, snapshot.link.position))
+                snapshot.things = (Thing("enemy", "Enemy_Bokoblin_Junior", 827, delta, math.hypot(*delta), 4),)
+            return snapshot
+
+    wall = dict(start=(0, 0, 0), floor=0, boxes=[])
+    with Game(fake_config(tmp_path, extra_env={"BOTW_FAKE_WALL": json.dumps(wall)})) as game:
+        missing = run(game, Fight(), budget_frames=10)
+        assert missing.reason == "no target"
+        assert missing.info == dict(life_before=12, life_after=12, life_lost=0, hits=[])
+        game.data("give " + AXE)
+        observer = Thrown()
+        result = run(game, Fight(), budget_frames=50, observer=observer)
+    assert result.success == thrown
+    assert result.reason == ("enemy gone" if thrown else "enemy missing")
+    assert result.info.get("knocked_away", False) == thrown
+    assert result.info["life_before"] == result.info["life_after"] == 12
+    assert result.info["life_lost"] == 0 and result.info["hits"] == []
+    assert result.info["last_seen"] == dict(position=last, life=4, frame=observer.frames[1])

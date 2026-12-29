@@ -355,6 +355,8 @@ def _wait_for_load(game, before, *, death=False, on_step=None):
 
 def reload(game: Game):
     """Load the newest slot through System > Load. Return held and ready for input."""
+    game.journey = game.tree_swing = None
+    game.trunks = {}
     for _ in range(2):
         _step(game, 0)
         game.release()
@@ -383,6 +385,8 @@ def continue_after_death(game: Game, *, on_step=None):
     event = _state(game)["event"]
     if event != DEATH_EVENT:
         raise GameError(f"Continue requires {DEATH_EVENT}, saw {event!r}")
+    game.journey = game.tree_swing = None
+    game.trunks = {}
     game.release()
     pos = game.pos()
     if not _wait_for_load(game, _xyz(pos) if pos else None, death=True, on_step=on_step):

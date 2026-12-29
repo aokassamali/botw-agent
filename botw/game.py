@@ -37,7 +37,30 @@ _KINDS = {
 POUCH_CATEGORIES = ("weapons", "bows", "shields", "armor", "materials", "food", "key_items")
 
 
+def edible(item):
+    # Pouch entries expose count, not HitPointRecover. Raw ingredients
+    # which only have an effect after cooking must stay out of this list.
+    if item["category"] == "food":
+        return True
+    if item["category"] != "materials":
+        return False
+    name = item["name"]
+    return name.startswith(("Item_Fruit_", "Item_Mushroom_", "Item_MushroomGet_", "Item_Meat_",
+                            "Item_FishGet_", "Item_Fish_")) or name in {
+        "Item_PlantGet_A", "Item_PlantGet_B", "Item_PlantGet_C", "Item_PlantGet_M", "Item_PlantGet_Q",
+        "Item_Plant_A", "Item_Plant_B", "Item_Plant_C", "Item_Plant_M", "Item_Plant_Q",
+        "Item_InsectGet_K", "Item_InsectGet_O", "Item_InsectGet_Z", "BeeHome", "Obj_BeeHome_A",
+        "Item_Material_04", "Item_Material_05",
+    }
+
+
 def actor_kind(name: str) -> str:
+    if name.startswith("Obj_Tree"):
+        if name.endswith("_Trunk"):
+            return "trunk"
+        if name.endswith("_Stump"):
+            return "stump"
+        return "tree"
     prefix, sep, _ = name.partition("_")
     return _KINDS.get(prefix, "other") if sep else "other"
 
@@ -120,7 +143,7 @@ class GameConfig:
     stop_timeout: float = 20
     press_interval: float = 1.5
     poll_interval: float = 1
-    control_stdio: bool = False  # Test-only fallback for FakeGame without loopback TCP.
+    control_stdio: bool = False  # Private command and reply pipes for FakeGame.
 
     def __post_init__(self):
         self.root = Path(self.root).resolve()
@@ -329,6 +352,9 @@ def wait_ready(game, frames=3000, *, initial_quiet=30, dialogue=False) -> ReadyW
 class Game:
     def __init__(self, config: GameConfig):
         self.config = config
+        self.journey = None  # Navigation memory belongs to this playthrough.
+        self.tree_swing = None  # Tree and hit position, even across a budget.
+        self.trunks = {}  # Fallen timber survives a change of destination or actor id.
         self.proc = None
         self.pid = None  # Retain the last group ID so cleanup can be checked after stop().
         self._socket = None
@@ -433,7 +459,7 @@ class Game:
         deadline = time.monotonic() + wait
         try:
             self._send(line, wait)
-            reply = json.loads(self._receive(deadline))
+            raw = self._receive(deadline)
         except (TimeoutError, GameTimeout) as exc:
             # A delayed response must never be mistaken for the next reply.
             self._disconnect()
@@ -444,8 +470,11 @@ class Game:
         except OSError as exc:
             self._disconnect()
             raise GameGone("Control connection lost") from exc
+        try:
+            reply = json.loads(raw)
         except ValueError as exc:
-            raise GameError(f"Invalid JSON reply to {line!r}") from exc
+            endpoint = "stdio" if self.config.control_stdio else f"port {self.config.port}"
+            raise GameError(f"Invalid JSON reply to {line!r} ({endpoint}, pid {self.pid}): {raw[:80]!r}") from exc
         if not isinstance(reply, dict):
             raise GameError(f"Expected an object in reply to {line!r}")
         return reply
@@ -608,6 +637,53 @@ class Game:
             raise GameError(f"Expected {n} by {n} ground heights")
         return Ground.from_reply(data)
 
+    @staticmethod
+    def _ray_command(segments, objects):
+        words = []
+        for segment in segments:
+            if not isinstance(segment, (tuple, list)):
+                raise ValueError("Expected a segment")
+            if len(segment) == 2:
+                if not all(isinstance(p, (tuple, list)) and len(p) == 3 for p in segment):
+                    raise ValueError("Expected two xyz endpoints")
+                start, end = segment
+                segment = (*start, *end)
+            if len(segment) != 6 or any(type(v) not in (int, float) or not -3.4028234e38 <= v <= 3.4028234e38
+                                        for v in segment):
+                raise ValueError("Expected six finite float coordinates per segment")
+            # Nine significant digits round-trip a guest float and fit a whole batch on one line.
+            words.extend(format(v, ".9g") for v in segment)
+            if len(words) > 256 * 6:
+                raise ValueError("Expected 1 to 256 segments")
+        n = len(words) // 6
+        if not n:
+            raise ValueError("Expected 1 to 256 segments")
+        command = "rays objects" if objects else "rays"
+        return f"{command} {n} " + " ".join(words), n
+
+    @staticmethod
+    def _ray_hits(reply, n):
+        hits = reply.get("hits")
+        if not isinstance(hits, list) or len(hits) != n or any(
+                h is not None and (type(h) not in (float, int) or not 0 <= h <= 1) for h in hits):
+            raise GameError(f"Expected {n} hit fractions or nulls")
+        return hits
+
+    def rays(self, segments, objects=False, *, timeout=None) -> list[float | None]:
+        """Cast 1–256 segments at a hold. Optionally include movable objects and trees."""
+        command, n = self._ray_command(segments, objects)
+        return self._ray_hits(self.data(command, timeout=timeout), n)
+
+    def ray_batch(self, segments) -> list[float | None]:
+        """Send a whole visibility map in one batch of up to 256 rays per command."""
+        parts = [segments[i:i + 256] for i in range(0, len(segments), 256)]
+        if len(parts) <= 1 or self.config.control_stdio:
+            # FakeGame's private pipes can fill in both directions if we
+            # send several long lines before reading the first reply.
+            return [hit for part in parts for hit in self.rays(part)]
+        replies = self.ask_many([self._ray_command(part, False)[0] for part in parts])
+        return [hit for reply, part in zip(replies, parts) for hit in self._ray_hits(reply, len(part))]
+
     def enter_world(self, timeout=300):
         start = self._started or time.monotonic()
         deadline = time.monotonic() + timeout
@@ -674,6 +750,7 @@ class Game:
         an event is running but the name is unavailable. Patch 0005 adds
         save_requests (control requests dispatched) and save_writes (all save-file writes).
         Patch 0006 adds title, loading, and life/max_life in quarter hearts when known.
+        Patch 0010 adds temp (air temperature at Link) and zone when readable.
         """
         return self.data("state")
 
@@ -700,8 +777,9 @@ class Game:
         pos = self.pos()
         reading = dict(frame=state["frame"], pos=pos, stamina=pos.get("stamina"),
                        camera=self.camera(), in_world="x" in pos)
-        if "game_frame" in state:
-            reading["game_frame"] = state["game_frame"]
+        for key in ("game_frame", "temp", "zone"):
+            if key in state:
+                reading[key] = state[key]
         return reading
 
     @staticmethod
@@ -773,6 +851,9 @@ class Game:
         self._reader = None
 
     def stop(self, *, force=False):
+        self.journey = None
+        self.tree_swing = None
+        self.trunks = {}
         try:
             if not force and self._reader is not None:
                 with suppress(OSError, ValueError, subprocess.TimeoutExpired):

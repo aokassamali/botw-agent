@@ -4,17 +4,21 @@ import os
 import signal
 import threading
 import time
+from functools import partial
 from unittest.mock import patch
 
 import pytest
 
 from botw import smoke
-from botw.fake_game import fake_config
+from botw.fake_game import fake_config as game_config
 from botw.game import Compositor, Game, GameError, group_alive
 from botw.saves import SavePool, autosave, reload, save_now
 from botw.vec_env import Action, CopyFailed, Observer, Start, VecEnv
 
 
+# A port picked by bind(0) says nothing about the adjacent ports. Use
+# one child-owned connection per copy, including during parallel restarts.
+fake_config = partial(game_config, control_stdio=True)
 IDLE = [Action()] * 3
 
 
@@ -350,7 +354,10 @@ def test_pool_and_base_start_and_pinning(tmp_path):
         save_now(game)
         entry = SavePool(tmp_path / "pool").add(game, "pool-entry")
     config = fake_config(tmp_path, warp="plateau", time=15, weather=0)
-    with VecEnv(config, copies=2, start=[Start(pool_entry=entry.name), Start(base_save_dir=entry.save_dir)],
+    # The load event otherwise runs on the wall clock and can end before
+    # the parent gets scheduled to take the first hold.
+    pool = Start(pool_entry=entry.name, extra_env={"BOTW_FAKE_LOAD_EVENT_DELAY": "1"})
+    with VecEnv(config, copies=2, start=[pool, Start(base_save_dir=entry.save_dir)],
                 cpus_per_copy=[[cpus[0]], [cpus[-1]]]) as env:
         from_pool, base = env.reset()
         assert from_pool["pos"]["z"] > 0 and base["pos"]["z"] == 0

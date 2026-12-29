@@ -53,6 +53,22 @@ query borrows the next frame boundary and resumes automatically.
 | --- | --- |
 | `pouch` | `items` in page order with category, zero-based slot, actor name, raw count or durability (`value`) and `equipped` |
 
+`0010-temperature.patch` applies after 0009. `state` reports the air
+temperature at Link (`temp`, two decimals) and the world manager's `zone`
+number. Both fields are omitted when the world or temperature data is
+unavailable. The zone numbers have no confirmed meaning outside the
+measured plateau locations.
+
+`0011-rays.patch` applies after 0010. At a parked step hold, send
+`rays <count> x1 y1 z1 x2 y2 z2 ...` with 1 to 256 world-space segments.
+`hits` gives the first contact on each segment in order, as a fraction from
+0 to 1 or `null` for a miss. `micros` measures the batch. The command shares
+the ground layers, version checks and cancellation with `ground`. The
+socket accepts lines up to 32768 bytes to fit a full batch.
+Use `rays objects <count> ...` to include movable objects (layer 0), small
+objects (1) and trees (12) as well as the ordinary layers 8, 9, 10 and 2.
+The reply format is the same. The option does not affect `ground` or later queries.
+
 The port is https://github.com/Revivedx/SavageWindRecomp, copyright (c) 2026
 Revivedx and the Savage Wind Recomp contributors and (c) 2026 Peiikai, under
 the MIT licence in its `LICENSE` file. The patch and the lines of the port it

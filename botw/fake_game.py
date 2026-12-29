@@ -12,8 +12,9 @@ import time
 import zlib
 from pathlib import Path
 
-from .fake_skills import APPLE, Practice
-from .game import GameConfig, POUCH_CATEGORIES
+from .fake_skills import Practice
+from .fake_wall import Wall, height_hit
+from .game import GameConfig, POUCH_CATEGORIES, edible
 
 
 BUTTONS = "a b x y lstick rstick l r zl zr plus minus left up right down".split()
@@ -56,19 +57,20 @@ def _number(s, minimum, maximum):
     return value
 
 
-def fake_config(root, *, port=None, extra_env=None, **options):
+def fake_config(root, *, port=None, extra_env=None, control_stdio=False, **options):
     """Launch the module from the game's cwd, even from an uninstalled checkout."""
     env = dict(extra_env or {})
     source = str(Path(__file__).resolve().parents[1])
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (source, os.getenv("PYTHONPATH"))))
-    try:
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = port or probe.getsockname()[1]
-        stdio = False
-    except PermissionError:
-        # Some offline runners forbid even a loopback listener.
-        stdio = True
+    if not control_stdio:
+        try:
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = port or probe.getsockname()[1]
+        except PermissionError:
+            # Some offline runners forbid even a loopback listener.
+            control_stdio = True
+    if control_stdio:
         env["BOTW_FAKE_STDIO"] = "1"
     # Existing movement checks use the practice scene. An explicit empty save with no warp
     # (as used by new_game) starts in the cave.
@@ -77,7 +79,7 @@ def fake_config(root, *, port=None, extra_env=None, **options):
     defaults = dict(press_interval=0.02, poll_interval=0.01, io_timeout=1, stop_timeout=0.5)
     return GameConfig(
         root=root, app_command=[sys.executable, "-m", "botw.fake_game", "run"],
-        port=port or 7801, display=False, control_stdio=stdio, extra_env=env,
+        port=port or 7801, display=False, control_stdio=control_stdio, extra_env=env,
         **(defaults | options),
     )
 
@@ -111,6 +113,7 @@ class _Story:
         self.row = int(os.getenv("BOTW_FAKE_SYSTEM_ROW", "5"))
         self.banner = int(os.getenv("BOTW_FAKE_BANNER", "0"))
         self.category = "key_items"
+        self.page = self.cursor = 0
         self.heal = 0
         self.cooldown = self.writing = self.sequence = 0
         self.loading = 0
@@ -154,6 +157,8 @@ class _Story:
         g.hour, self.phase = record["hour"], record["phase"]
         g.yaw = g.pitch = 0
         g.practice.restore(record)
+        if g.wall:
+            g.wall.reset()
         g.life = g.max_life
         g.facing, g.jump_start = (0, 1), None
         g.autosave = True  # Loading restores the option, even if switched off in memory.
@@ -265,9 +270,10 @@ class _Story:
             return
         g = self.game
         tabs = ("log", "inventory", "system")
-        _, y, end = g.sticks.get("l", (0, 0, 0))
+        left, y, end = g.sticks.get("l", (0, 0, 0))
         x, _, right_end = g.sticks.get("r", (0, 0, 0))
         vertical = (1 if y < 0 else -1) if frame <= end and abs(y) > 0.5 else 0
+        across = (1 if left > 0 else -1) if frame <= end and abs(left) > 0.5 else 0
         horizontal = (1 if x > 0 else -1) if frame <= right_end and abs(x) > 0.5 else 0
         if "plus" in pressed and not self.menu:
             if self.fail("menu") or self.banner > 0:
@@ -278,12 +284,19 @@ class _Story:
             delta = 1 if "r" in pressed else -1
             self.tab = self.menu = tabs[max(0, min(2, tabs.index(self.tab) + delta))]
         elif self.menu == "inventory" and horizontal:
-            pages = [c for c in POUCH_CATEGORIES if g.practice.page(c)]
+            pages = [(c, i) for c in POUCH_CATEGORIES for i in range(0, len(g.practice.page(c)), 20)]
             if pages:
-                index = pages.index(self.category) if self.category in pages else 0
-                self.category = pages[max(0, min(len(pages)-1, index + horizontal))]
-        elif self.menu in tabs and not self.active and (vertical or "a" in pressed):
+                current = self.category, self.page
+                index = pages.index(current) if current in pages else 0
+                self.category, self.page = pages[max(0, min(len(pages)-1, index + horizontal))]
+                self.cursor = min(self.cursor, len(g.practice.page(self.category)) - self.page - 1)
+        elif self.menu in tabs and not self.active and (vertical or across or "a" in pressed):
             self.active = True
+        elif self.menu == "inventory" and (vertical or across):
+            row, col = divmod(self.cursor, 5)
+            target = 5 * max(0, row + vertical) + max(0, min(4, col + across))
+            if target < min(20, len(g.practice.page(self.category)) - self.page):
+                self.cursor = target
         elif self.menu == "system" and vertical:
             self.row = max(0, min(5, self.row + vertical))
         elif self.menu == "system" and "a" in pressed:
@@ -304,11 +317,12 @@ class _Story:
             self.menu = "item"
         elif self.menu == "item" and "a" in pressed:
             items = g.practice.page(self.category)
-            if items and (items[0]["name"] == APPLE or self.category == "food"):
-                items[0]["value"] -= 1
-                if not items[0]["value"]:
-                    g.practice.items.remove(items[0])
-                    for item in items[1:]:
+            index = self.page + self.cursor
+            if index < len(items) and edible(items[index]):
+                items[index]["value"] -= 1
+                if not items[index]["value"]:
+                    g.practice.items.remove(items[index])
+                    for item in items[index+1:]:
                         item["slot"] -= 1
                 self.heal += 2
             self.menu = "inventory"
@@ -317,11 +331,12 @@ class _Story:
                 self.menu = ""
                 g.life = min(g.max_life, g.life + self.heal)
                 self.heal = 0
+                return
             else:
                 self.menu = self.tab
         else:
             return
-        self.cooldown = 48 if vertical or horizontal else 200
+        self.cooldown = 48 if vertical or horizontal or across else 200
 
     def height(self, x, z):
         if self.phase == "outside":
@@ -420,6 +435,8 @@ class FakeGame:
     after loading. BOTW_FAKE_FAIL_RESTART_ONCE exits on the first attempt at episode 1.
     BOTW_FAKE_AUTOSAVE_AFTER_FRAMES writes a slot during play when the switch is on.
     BOTW_FAKE_DIALOGUE_AFTER_FRAMES starts a four-press Demo318_0 in the practice scene.
+    BOTW_FAKE_DIALOGUE_WAIT delays the first accepted press during this event.
+    BOTW_FAKE_WALL supplies a 3D practice scene as JSON (see fake_wall.py).
     Use BOTW_FAKE_MISS_ONCE=reload or BOTW_FAKE_BREAK_STAGE=reload to drop loads.
     """
 
@@ -431,7 +448,7 @@ class FakeGame:
         no_enemy=False, ground_offset=0.0, corridor=False, broken="", miss_once="",
         no_save_command=False, no_save_sites=False, ignore_save_request=False, load_event_delay=0,
         legacy_state=False, hang_after_frames=0, die_after_frames=0, death_event_only=False,
-        autosave_after_frames=0, no_autosave_command=False, dialogue_after_frames=0,
+        autosave_after_frames=0, no_autosave_command=False, dialogue_after_frames=0, dialogue_wait=0, wall=None,
     ):
         self.port = port
         self.step = step
@@ -448,6 +465,7 @@ class FakeGame:
         self.hang_after_frames = hang_after_frames
         self.die_after_frames = die_after_frames
         self.dialogue_after_frames = dialogue_after_frames
+        self.dialogue_wait = dialogue_wait
         self.death_event_only = death_event_only
         self.autosave = True
         self.autosave_after_frames = autosave_after_frames
@@ -487,6 +505,7 @@ class FakeGame:
         self.settings = {"vsync": "on", "fps": "60"}
         self._restoring = False
         self.practice = Practice(self)
+        self.wall = Wall(self, **wall) if wall else None
         self.story = _Story(self, broken, miss_once) if self.save_dir else None
         self.load_event_delay = 0
         if self.story and self.story.event == "Demo025_0" and load_event_delay > 0:
@@ -524,6 +543,7 @@ class FakeGame:
             hang_after_frames=int(env.get("BOTW_FAKE_HANG_AFTER_FRAMES", 0)),
             die_after_frames=int(env.get("BOTW_FAKE_DIE_AFTER_FRAMES", 0)),
             dialogue_after_frames=int(env.get("BOTW_FAKE_DIALOGUE_AFTER_FRAMES", 0)),
+            dialogue_wait=int(env.get("BOTW_FAKE_DIALOGUE_WAIT", 0)),
             death_event_only=env.get("BOTW_FAKE_DEATH_EVENT_ONLY") == "1",
             autosave_after_frames=int(env.get("BOTW_FAKE_AUTOSAVE_AFTER_FRAMES",
                                               120 if "BOTW_COPY_INDEX" in env else 0)),
@@ -541,6 +561,7 @@ class FakeGame:
             no_enemy=env.get("BOTW_FAKE_NO_ENEMY") == "1",
             ground_offset=float(env.get("BOTW_FAKE_GROUND_OFFSET", 0)),
             corridor=env.get("BOTW_FAKE_CORRIDOR") == "1",
+            wall=json.loads(env.get("BOTW_FAKE_WALL", "null")),
             no_save_command=env.get("BOTW_FAKE_NO_SAVE_COMMAND") == "1",
             no_save_sites=env.get("BOTW_FAKE_NO_SAVE_SITES") == "1",
             ignore_save_request=env.get("BOTW_FAKE_IGNORE_SAVE_REQUEST") == "1",
@@ -570,6 +591,14 @@ class FakeGame:
             path.write_bytes(_png())
 
     def _advance(self, count, now):
+        # A single stick command can cross both edges of a cold region.
+        if count > 1 and (self.wall or self.practice.cold_regions or self.practice.landmarks):
+            for _ in range(count):
+                self._advance_batch(1, now)
+        else:
+            self._advance_batch(count, now)
+
+    def _advance_batch(self, count, now):
         start = self.x, self.z
         old_y = self.y
         playing = False
@@ -589,6 +618,17 @@ class FakeGame:
         if scripted and now >= self._world_at:
             for frame in range(previous + 1, self.game_frame + 1):
                 self.story.tick(frame)
+        elif self.wall:
+            # Start at the first held action. The A presses used to load the world
+            # must not double as Climb Down on a scene that starts at a lip.
+            if self.wall.demo_left and count:
+                self.wall.demo_left -= 1
+                playing = False
+            elif count and now >= self._world_at and (self.held or self.play_frames):
+                right, up, _ = self.sticks.get("l", (0, 0, 0))
+                self.wall.frame(*_motion(self.yaw, right, up), right, up)
+                if self.wall.guardians:
+                    self.wall.watch_link()
         elif now >= self._world_at and "l" in self.sticks:
             x, y, end = self.sticks["l"]
             frames = min(self.game_frame, end) - previous
@@ -612,8 +652,15 @@ class FakeGame:
             self.y = self._height(self.x, self.z)
             if self.practice.scene == "pond":
                 self.y = 0  # Link floats at the surface. Rays still return the bottom.
+        if count and now >= self._world_at and not scripted:
+            if self.practice.landmarks and self.practice.slope(start):
+                # Stick motion after a slide resumes at the new position.
+                self._stick_origin = self.x, self.z
+                self._stepped_frames = self._free_frames = 0
+            if self.practice.cold_regions or self.practice.landmarks:
+                self.practice.air_frame()
         if playing:
-            if self.practice.scene and not scripted:
+            if self.practice.scene and not scripted and not self.wall:
                 # A push can turn Link even when an NPC stops the movement.
                 dx, dz = self.x - start[0], self.z - start[1]
                 length = math.hypot(dx, dz)
@@ -626,7 +673,7 @@ class FakeGame:
                 self.story._write()
             if (self.story and self.story.phase == "practice"
                     and previous_play < self.dialogue_after_frames <= self.play_frames):
-                self.story.event, self.story.wait, self.story.taps = "Demo318_0", 0, 4
+                self.story.event, self.story.wait, self.story.taps = "Demo318_0", self.dialogue_wait, 4
             if previous_play < self.die_after_frames <= self.play_frames:
                 if not self.death_event_only:
                     self.life = 0
@@ -637,8 +684,9 @@ class FakeGame:
             distance = math.hypot(dx, dz)
             stick_end = self.sticks.get("l", (0, 0, 0))[2]
             self.moving = distance > 0 and stick_end >= self.game_frame
-            self.sprinting = self.moving and self.buttons.get("b", 0) >= self.game_frame
-            if distance and stick_end > previous and not self.practice.scene:
+            self.sprinting = (self.moving and self.buttons.get("b", 0) >= self.game_frame
+                              and not (self.wall and self.wall.crawl))
+            if distance and stick_end > previous and not self.practice.scene and not self.wall:
                 self.facing = dx / distance, dz / distance
         self.sticks = {k: s for k, s in self.sticks.items() if s[2] > self.game_frame}
         self.buttons = {k: end for k, end in self.buttons.items() if end > self.game_frame}
@@ -706,10 +754,14 @@ class FakeGame:
         actors = []
         if self.in_story:
             entries = ((name, x, y, z, None) for name, (x, y, z) in self.story.actors())
+        elif self.wall:
+            entries = self.wall.nearby()
         else:
             actors_here = self.practice.actors() if self.practice.scene else ACTORS
             entries = ((name, x, self._height(x, z), z, life) for name, x, z, life in actors_here)
-        for actor_id, (name, x, y, z, life) in enumerate(entries, 1):
+        if not self.wall or self.in_story:
+            entries = enumerate(entries, 1)
+        for actor_id, (name, x, y, z, life) in entries:
             if self.no_enemy and name.startswith("Enemy_"):
                 continue
             dist = math.dist((self.x, self.y, self.z), (x, y, z))
@@ -742,22 +794,49 @@ class FakeGame:
             z = self.z + (j - n // 2) * spacing
             for i in range(n):
                 x = self.x + (i - n // 2) * spacing
-                h = self.story.height(x, z) if self.in_story else self._height(x, z)
-                heights.append(round(h + self.ground_offset, 3) if self.y - down <= h <= self.y + up else None)
+                if self.wall:
+                    h = self.wall.ground(x, z, self.y + up)
+                else:
+                    h = self.story.height(x, z) if self.in_story else self._height(x, z)
+                heights.append(round(h + self.ground_offset, 3)
+                               if h is not None and self.y - down <= h <= self.y + up else None)
         micros = (time.perf_counter_ns() - start) // 1000
         return dict(centre, n=n, spacing=spacing, up=up, down=down, heights=heights, micros=micros)
+
+    def _rays(self, args):
+        self._centre()
+        objects = bool(args and args[0] == "objects")
+        if objects:
+            args = args[1:]
+        try:
+            if not args or len(args) != 1 + 6 * _integer(args[0], 256):
+                raise ValueError
+            values = [_number(v, -3.4028234e38, 3.4028234e38) for v in args[1:]]
+        except ValueError:
+            raise ValueError("Usage: rays [objects] <count> x1 y1 z1 x2 y2 z2 ...") from None
+        hits = []
+        height = self.story.height if self.in_story else self._height
+        start = time.perf_counter_ns()
+        for i in range(0, len(values), 6):
+            a, b = values[i:i+3], values[i+3:i+6]
+            hits.append(self.wall.hit(a, b, objects=objects) if self.wall else height_hit(a, b, height))
+        return dict(hits=hits, micros=(time.perf_counter_ns() - start) // 1000)
 
     def _link_fields(self):
         # Practice scene: water to the north, a ten-frame jump, hold X to glide.
         jumping = self.jump_start is not None and 0 < self.game_frame - self.jump_start <= 10
-        climbing = self.story and self.story.phase == "stairs" and self.story.climbing
+        climbing = self.practice.climbing or (self.story and self.story.phase == "stairs" and self.story.climbing)
+        sliding = self.practice.slide is not None
+        if self.wall:
+            jumping = self.wall.swing_air() or self.wall.jumping
+            climbing, sliding = self.wall.climbing, self.wall.falling
         dead = self.life <= 0 or (self.story and self.story.event == "Demo006_0")
         flags = bytearray(16)
         if dead:
             flags[5] = 1
         elif self.practice.scene == "pond" and self.practice.height(self.x, self.z) < 0:
             flags[1] = 4
-        elif not self.in_story and not self.practice.scene and self.z < -20:
+        elif not self.in_story and not self.practice.scene and not self.wall and self.z < -20:
             flags[1] = 4
         elif jumping and "x" in self.buttons and self.game_frame - self.jump_start >= 5:
             flags[1] = 0x80
@@ -765,10 +844,10 @@ class FakeGame:
             flags[5] = 2
         else:
             flags[4] = 4
-            if not jumping:
+            if not jumping and not sliding:
                 flags[5] = 6 if self.moving else 2
         # Reproduce the stale raw value even when walking after Game Over.
-        air = 256 if dead or self.continued else int(jumping or bool(climbing) or bool(flags[1]))
+        air = 256 if dead or self.continued else int(jumping or sliding or bool(climbing) or bool(flags[1]))
         flags[8] = int(self.practice.active_rune)
         dx, dz = self.facing
         return dict(flags=flags.hex(), air=air, dash=2 if self.sprinting and flags[5] & 4 else 0,
@@ -830,6 +909,8 @@ class FakeGame:
             return self._nearby(args)
         if name == "ground":
             return self._ground(args)
+        if name == "rays":
+            return self._rays(args)
         if name == "flag":
             return self._flags(args)
         if name == "collectibles":
@@ -839,6 +920,8 @@ class FakeGame:
             k = self.skip_present_every
             fps = self.fps * (1 - 1 / k) if k > 0 else self.fps
             event = self.story.event if self.story and now >= self._world_at else ""
+            if self.wall and self.wall.demo_left:
+                event = self.wall.demo_event
             state = dict(frame=self.frame, game_frame=self.game_frame, uptime_s=now - self._start, fps=fps,
                          hour=self.hour, hour_held=False,
                          game_menu=now < self._world_at or bool(self.story and self.story.menu),
@@ -849,6 +932,8 @@ class FakeGame:
                              loading=now < self._world_at < math.inf or bool(self.story and self.story.loading))
                 if now >= self._world_at:
                     state.update(life=self.life, max_life=self.max_life)
+                    if self.practice.thermometer and not state["loading"]:
+                        state.update(self.practice.temperature())
             return state
         if name == "time":
             return dict(hour=self.hour, hour_held=False)
@@ -859,8 +944,11 @@ class FakeGame:
             x, y, z = self._late_position if now < self._late_until else (self.x, self.y, self.z)
             place = (f"swr:1 x={x:.2f} y={y:.2f} z={z:.2f} "
                      f"yaw={self.yaw:.1f} pitch={self.pitch:.1f} hour={self.hour:.2f}")
-            return dict(x=x, y=y, z=z, stamina=3000, place=place, **self._link_fields())
+            stamina = self.wall.stamina if self.wall else 3000
+            return dict(x=x, y=y, z=z, stamina=stamina, place=place, **self._link_fields())
         if name == "camera":
+            if self.wall and self.wall.demo_left:
+                raise ValueError("No world loaded")
             yaw, pitch = math.radians(self.yaw), math.radians(self.pitch)
             dx = math.sin(yaw) * math.cos(pitch)
             dy = math.sin(pitch)
@@ -903,6 +991,8 @@ class FakeGame:
             self.buttons[args[0]] = math.inf
             return self._queued(name, button=args[0])
         elif name == "release":
+            if self.jump_start == self.game_frame and (not args or args[0] in ("x", "all")):
+                self.jump_start = None  # Cancelled at the hold, before the first frame.
             if "right" in self.buttons and args and args[0] == "right":
                 self.practice.select()
             if not args or args[0] == "all":

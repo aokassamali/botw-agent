@@ -1,10 +1,13 @@
 """One held game, one bounded decision at a time."""
 
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass, field, replace
 
 from ..game import GameError
+from ..saves import MENU_FRAMES
 from ..state import Layout, LinkState, Progress, Snapshot, StateObserver
 from ..vec_env import Action
+from .footing import WALK, check_step
 
 
 @dataclass
@@ -20,6 +23,12 @@ class Result(Status):
     frames: int = 0
     interaction_frames: int = 0
     snapshot: Snapshot | None = None
+    menu_frames: int = 0
+
+    @property
+    def active_frames(self):
+        """Keep frames on the engine clock for replay, charge only unpaused time."""
+        return self.frames - self.menu_frames
 
 
 class Skill:
@@ -28,6 +37,7 @@ class Skill:
     name = ""
     description = ""
     arguments = {}
+    auto_dialogue = True
 
     def __init__(self, **args):
         self.args = args
@@ -38,8 +48,14 @@ class Skill:
     def tick(self, ctx) -> Status:
         raise NotImplementedError
 
+    def finish(self, ctx, status):
+        """Collect final readings even when the runner stopped for death or the frame budget."""
+        pass
+
 
 SKILLS: dict[str, type[Skill]] = {}
+MENU_LIMIT = 32 * MENU_FRAMES
+WORLD_WAIT_LIMIT = 360
 
 
 class _Budget(Exception):
@@ -52,18 +68,28 @@ class Context:
     def __init__(self, game, budget, observer, recorder, skill):
         self.game = game
         self.budget = budget
+        self.pitch_deadline = None
+        self.crossing_deadline = None
         self.observer = observer
         self.recorder = recorder
         self.skill = skill
-        self.frames = self.interaction_frames = 0
+        self.frames = self.interaction_frames = self.menu_frames = 0
+        self.slowed_frames = 0
         self.events = []
+        self.event_stride = None
+        self.interrupted_at = None
+        self.no_world_since = None
         self.info = {}
         self.held = frozenset()
         self.target = None
         self.progress = None
         self._next_progress = 0
         self._advanced = False
-        self.snapshot = self._read(game.state(), reset=True)
+        try:
+            state = game.state()
+        except GameError as exc:
+            state = self._missing_state(exc)
+        self.snapshot = self._read(state, reset=True)
         if recorder is not None and recorder.frame is None:
             recorder.begin(self.snapshot)
 
@@ -73,56 +99,180 @@ class Context:
 
     @property
     def remaining(self):
-        return self.budget - self.frames
+        return max(0, self.budget - (self.frames - self.menu_frames))
+
+    def _missing_state(self, exc):
+        # The batch was drained. Never repeat a step just because its
+        # subsequent state read failed. Verify the hold on the step clock.
+        if str(exc) != "'state' failed: No world loaded":
+            raise exc
+        clock = self.game.step_status()
+        if not clock.get("held"):
+            raise GameError("Lost frame hold during world transition") from exc
+        return dict(game_frame=clock["game_frame"], loading=True)
 
     def _read(self, state, reset=False):
-        # During death and cutscenes the camera, ray caster or inventory may disappear.
         event = state.get("event", "")
         life = state.get("life")
-        if event or state.get("game_menu") or state.get("loading") or (life is not None and life <= 0):
+        missing = state.get("loading") and not (event or state.get("game_menu"))
+        snapshot = None
+        if not (event or state.get("movie") or state.get("game_menu") or missing or (life is not None and life <= 0)):
+            try:
+                snapshot = self.observer.read(self.game, reset=reset)
+                self.pouch = self.game.pouch()
+                if self.recorder is not None and self.frames >= self._next_progress:
+                    self.progress = Progress.read(self.game, self.progress, position=snapshot.link.position)
+                    self._next_progress = self.frames + self.game.config.step
+            except GameError as exc:
+                if not str(exc).endswith("No world loaded"):
+                    raise
+                missing = True
+        if missing:
+            state = dict(state, loading=True)
+            if self.no_world_since is None:
+                self.no_world_since = self.frames
+        else:
+            self.no_world_since = None
+        if missing or event.startswith("Demo"):
+            self.interrupted_at = state["game_frame"]
+        if snapshot is None or missing:
+            # A Demo can outlast the world or end before the camera returns.
+            # Keep the script suspended, including between those two holds.
             old = None if reset else self.snapshot
-            pos = self.game.pos()
+            pos = {} if missing else self.game.pos()
             if "x" not in pos:
                 pos = dict(zip("xyz", old.link.position if old else (0, 0, 0)))
             link = LinkState.from_replies(pos, state, old.link if old else None, step=self.game.config.step)
             snapshot = Snapshot(link, old.camera if old else (0, 0, 1))
             if reset:
                 self.pouch = {"items": []}
-        else:
-            snapshot = self.observer.read(self.game, reset=reset)
-            self.pouch = self.game.pouch()
-            if self.recorder is not None and self.frames >= self._next_progress:
-                self.progress = Progress.read(self.game, self.progress, position=snapshot.link.position)
-                self._next_progress = self.frames + self.game.config.step
         if event and (reset or self.link.event != event):
             self.events.append(event)
         snapshot.target = self.target
         snapshot.progress = self.progress
         return snapshot
 
-    def advance(self, n, *commands, menu=False, action=None) -> Status:
-        """Send inputs and advance one tick, trimming the final tick to the exact budget."""
-        if self._advanced or type(n) is not int or not 1 <= n <= (240 if menu else 16):
+    def _check_walk(self, n, commands, timber):
+        """Inspect the scheduled stick and buttons while the world is still held.
+
+        World steering already set the stick. Policies and player controls
+        can also supply it alongside the buttons in this very batch.
+        """
+        controls = self.game.ask_many([*commands, "input"])[-1]
+        view = self.snapshot.camera
+        for command in commands:
+            if command.startswith("look ") and command.split()[1] not in ("keep", "status", "stop"):
+                yaw = math.radians(float(command.split()[1]))
+                view = math.sin(yaw), 0, math.cos(yaw)
+        drop = check_step(self.game, self.link, view, controls, n, timber=timber)
+        if not drop:
+            return n, None, None
+        right, up = controls["l.x"], controls["l.y"]
+        if drop.brake:
+            right = up = 0
+        else:
+            n = min(n, 2)
+            scale = min(1, WALK / math.hypot(right, up))
+            right, up = right * scale, up * scale
+        return n, (right, up), drop
+
+    def _trace_footing(self, n, drop, narrow):
+        braking = drop and drop.brake
+        if not braking:
+            self.slowed_frames += n
+        trace = getattr(self.skill, "trace", None)
+        if trace:
+            vx, _, vz = self.link.velocity
+            trace(dict(frame=self.frames, frames=n, position=self.link.position,
+                       goal=self.target[::2] if self.target else None,
+                       outcome="braked at drop" if braking else "slowed at drop",
+                       measured_speed=math.hypot(vx, vz) / self.game.config.step,
+                       turn_clearance=narrow, slowed_frames=self.slowed_frames,
+                       **(vars(drop) if drop else {})))
+
+    def advance(self, n, *commands, menu=False, quick=False, action=None, retreat=False, centering=False,
+                replan=False, timber=False, grip=False, narrow=False, _closing=False) -> Status:
+        """The pause screen and held quick wheels have a separate, finite allowance."""
+        paused = self.link.menu or quick
+        if self._advanced or type(n) is not int or not 1 <= n <= (MENU_FRAMES if paused or menu else 16):
             raise ValueError("Use one advance per tick, up to 16 game frames (240 in menus)")
-        n = min(n, self.remaining)
+        if paused:
+            if not _closing and (self.menu_frames + n > MENU_LIMIT or (quick and not self.remaining)):
+                raise _Budget
+        elif self.no_world_since is not None:
+            # Only the runner can advance during this bounded pause. Let
+            # the world return even if the action budget has just expired.
+            n = min(n, WORLD_WAIT_LIMIT - (self.frames - self.no_world_since))
+        elif not self.remaining and self.crossing_deadline is not None:
+            n = min(n, self.crossing_deadline - self.frames)
+        elif (not self.remaining and self.pitch_deadline is not None
+                and (centering or self.link.mode in ("climb", "air", "glide"))):
+            n = min(n, self.pitch_deadline - self.frames)
+        elif not retreat or self.remaining:
+            n = min(n, self.remaining)
         if n <= 0:
             raise _Budget
         self._advanced = True
-        replies = self.game.ask_many([*commands, f"step {n}", "state"],
-                                     timeout=self.game.config.io_timeout + n * 0.25)
-        step, state = replies[-2:]
-        if not (step.get("held") and step.get("parked") and step.get("frames") == n
-                and state["game_frame"] == self.link.game_frame + n):
-            raise GameError(f"Lost frame hold during {self.skill.name} ({step})")
+        pending = commands
+        status = Status()
+        if (self.link.mode == "ground" and not paused and not self.link.loading
+                and not self.link.event and not self.link.movie):
+            n, left, drop = self._check_walk(n, commands, timber)
+            pending = ()  # Commands were queued at the hold before reading input.
+            if drop:
+                # The climber verifies a grip and the bridge measures its
+                # mount independently. A brake cancels even those jumps.
+                cancel = {"b", "x"} if drop.brake or not (grip or timber) else {"b"}
+                pending = (f"stick l {left[0]} {left[1]} {n}", *(f"release {key}" for key in sorted(cancel)))
+                # Record the applied input, without a cancelled sprint or jump.
+                replaced = ("stick l ", *(f"{op} {key}" for op in ("press", "hold", "release") for key in cancel))
+                commands = tuple(c for c in commands if not c.startswith(replaced)) + pending
+                if action is not None:
+                    self.held = action.buttons - cancel
+                    action = replace(action, left=left, buttons=self.held)
+                if drop.brake:
+                    status = Status(not replan, False, "no route", dict(why="unsafe drop ahead", **vars(drop)))
+            if drop or narrow:
+                self._trace_footing(n, drop, narrow)
+        try:
+            replies = self.game.ask_many([*pending, f"step {n}", "state"],
+                                         timeout=self.game.config.io_timeout + n * 0.25)
+            step, state = replies[-2:]
+            if not (step.get("held") and step.get("parked") and step.get("frames") == n):
+                raise GameError(f"Lost frame hold during {self.skill.name} ({step})")
+        except GameError as exc:
+            state = self._missing_state(exc)
+        if state["game_frame"] != self.link.game_frame + n:
+            raise GameError(f"Lost frame hold during {self.skill.name} ({state})")
         self.frames += n
-        interacting = bool(self.link.event or self.link.menu or self.link.movie or menu)
+        paused = paused or bool(state.get("game_menu"))
+        if paused:
+            self.menu_frames += n
+        interacting = bool(self.link.event or self.link.movie or paused or self.no_world_since is not None)
         if interacting:
             self.interaction_frames += n
         self.snapshot = self._read(state)
         if self.recorder is not None:
             self.recorder.step(self.snapshot, commands if action is None else action,
-                               skill=self.skill.name, args=self.skill.args, frames=n, interacting=interacting)
-        return Status()
+                               skill=self.skill.name, args=self.skill.args, frames=n, interacting=interacting,
+                               menu_frames=n if paused else 0)
+        return status
+
+    def close_menu(self):
+        """Back out of nested screens even at a budget cut. Stop pressing B once control returns."""
+        if not self.link.menu:
+            return
+        self.game.release()
+        # A cut can catch a screen mid-transition, when the first press is ignored.
+        for _ in range(8):
+            for elapsed in range(0, MENU_FRAMES, 8):
+                self._advanced = False
+                commands = ("press b 4",) if not elapsed else ()
+                self.advance(8, *commands, _closing=True)
+                if not self.link.menu:
+                    self._advanced = False
+                    return
+        raise GameError("Game menu still open after eight B presses")
 
 
 class PolicySkill(Skill):
@@ -139,8 +289,12 @@ class PolicySkill(Skill):
         return ctx.advance(4, *commands, action=action)
 
 
-def run(game, skill, *, budget_frames, recorder=None, observer=None) -> Result:
-    """Drive one skill, including any dialogue interruptions. Leave the game held and neutral."""
+def run(game, skill, *, budget_frames, recorder=None, observer=None, on_event=None) -> Result:
+    """Drive one skill, including any dialogue interruptions. Leave the game held and neutral.
+
+    on_event(link) runs at each event hold. It may request a shorter stride to
+    capture a particular frame without changing the cadence of the A presses.
+    """
     if type(budget_frames) is not int or budget_frames < 0:
         raise ValueError("budget_frames must be a nonnegative integer")
     try:
@@ -148,32 +302,62 @@ def run(game, skill, *, budget_frames, recorder=None, observer=None) -> Result:
             raise GameError("Skill requires a step hold")
         game.release()
         ctx = Context(game, budget_frames, observer or StateObserver(radius=100, things=128), recorder, skill)
-        started = False
-        status = Status()
-        while True:
-            if ctx.link.dead:
-                status = Status(True, False, "died")
-                break
-            ctx._advanced = False
-            try:
-                if ctx.link.event:
-                    ctx.held = frozenset()
-                    ctx.advance(12, "release all", "press a 3")
-                    continue
-                if status.done:
+        ctx.close_menu()  # Recover an inventory left open before this call.
+        try:
+            started = False
+            status = Status()
+            until_press = 0
+            while True:
+                if ctx.link.dead:
+                    status = Status(True, False, "died")
                     break
-                if not started:
-                    skill.start(ctx)
-                    started = True
-                status = skill.tick(ctx)
-                if not status.done and not ctx._advanced:
-                    raise GameError(f"{skill.name} did not advance or finish")
-            except _Budget:
-                status = Status(True, False, "budget")
-                break
+                ctx._advanced = False
+                try:
+                    if ctx.no_world_since is not None:
+                        left = WORLD_WAIT_LIMIT - (ctx.frames - ctx.no_world_since)
+                        if left <= 0:
+                            why = f"No world loaded for {WORLD_WAIT_LIMIT} frames"
+                            status = Status(True, False, "no route" if skill.name == "go_to" else "world unavailable",
+                                            dict(why=why))
+                            break
+                        ctx.held = frozenset()
+                        ctx.advance(min(left, 2 if ctx.crossing_deadline is not None else 8), "release all")
+                        continue
+                    in_event = ctx.link.event or ctx.link.movie
+                    ctx.event_stride = on_event(ctx.link) if in_event and on_event else None
+                    if in_event and skill.auto_dialogue:
+                        ctx.held = frozenset()
+                        commands = () if until_press else ("release all", "press a 3")
+                        until_press = until_press or 12
+                        n = min(until_press, ctx.event_stride or 12)
+                        if ctx.crossing_deadline is not None:
+                            # Regain steering promptly when the event releases control.
+                            n = min(n, 2)
+                        ctx.advance(n, *commands)
+                        until_press -= n
+                        continue
+                    until_press = 0
+                    if status.done:
+                        break
+                    if not started:
+                        skill.start(ctx)
+                        started = True
+                    status = skill.tick(ctx)
+                    if not status.done and not ctx._advanced:
+                        raise GameError(f"{skill.name} did not advance or finish")
+                except _Budget:
+                    status = Status(True, False, "budget")
+                    break
+        finally:
+            ctx.close_menu()
+        skill.finish(ctx, status)
+        if ctx.link.dead:
+            game.journey = game.tree_swing = None
+            game.trunks = {}
         info = {**ctx.info, **status.info}
         if ctx.events:
             info["events"] = ctx.events
-        return Result(True, status.success, status.reason, info, ctx.frames, ctx.interaction_frames, ctx.snapshot)
+        return Result(True, status.success, status.reason, info, ctx.frames, ctx.interaction_frames, ctx.snapshot,
+                      ctx.menu_frames)
     finally:
         game.release()
