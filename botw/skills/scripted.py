@@ -108,7 +108,7 @@ class Dialogue(Skill):
     name = "dialogue"
     description = "Advance the current dialogue, item message or movie until control returns."
     charge_movie_time = True
-    arguments = {"skip": "Hold the skip button during movies only, default false."}
+    arguments = {"skip": "Hold the skip buttons (X, then +) during movies only, default false."}
     schema = _schema(arguments, skip=["boolean", "null"])
 
     def __init__(self, skip=False):

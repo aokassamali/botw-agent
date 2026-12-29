@@ -54,32 +54,50 @@ def movie_game(root, seconds, *, step=20, **options):
             thread.join(timeout=1)
 
 
+def movie_hold(game, clock, button, seconds):
+    game.hold(button)
+    game.step(2)
+    clock.now += seconds
+    game.release(button)
+
+
 def test_fake_movie_uses_real_holds_not_step_count(tmp_path):
     with movie_game(tmp_path, 45, movie_skippable=True) as (game, clock):
         game.step(1)
         game.step(10000)
         assert game.state()["movie"]
-        game.press("minus", 3)
+        game.press("x", 3)
         game.step(3)
         clock.now += 0.4
-        assert game.state()["movie"]
-        for button, duration in (("plus", 1), ("x", 0.4), ("minus", 0.15), ("minus", 0.19)):
-            game.hold(button)
-            game.step(2)
-            clock.now += duration
-            game.release(button)
+        for button in ("plus", "x", "minus", "a", "minus", "minus"):
+            movie_hold(game, clock, button, 0.4)
+            clock.now += 1.5
             assert game.state()["movie"]
-        game.hold("minus")
-        game.step(2)
-        clock.now += 0.3
-        assert not game.state()["movie"]
 
 
-@pytest.mark.parametrize("skip,skippable,holds,elapsed", [
-    (False, True, 0, 3), (True, True, 1, 0.5), (True, False, 3, 3),
+@pytest.mark.parametrize("x,gap,plus,skipped", [
+    (0.2, 3, 0.2, True),
+    (0.19, 0.3, 0.4, False),
+    (0.4, 0.3, 0.19, False),
+    (0.4, 3.01, 0.4, False),
 ])
-def test_text_movie_text_under_one_event(tmp_path, skip, skippable, holds, elapsed):
-    with movie_game(tmp_path, 3, movie_skippable=skippable, movie_text_taps=2) as (game, clock), \
+def test_fake_movie_needs_both_holds_and_delays_the_flag(tmp_path, x, gap, plus, skipped):
+    with movie_game(tmp_path, 45, movie_skippable=True) as (game, clock):
+        game.step(1)
+        movie_hold(game, clock, "x", x)
+        clock.now += gap
+        movie_hold(game, clock, "plus", plus)
+        clock.now += 0.99
+        assert game.state()["movie"]
+        clock.now += 0.01
+        assert game.state()["movie"] is not skipped
+
+
+@pytest.mark.parametrize("skip,skippable,rounds,elapsed", [
+    (False, True, 0, 10), (True, True, 1, 2.1), (True, False, 3, 10),
+])
+def test_text_movie_text_under_one_event(tmp_path, skip, skippable, rounds, elapsed):
+    with movie_game(tmp_path, 10, movie_skippable=skippable, movie_text_taps=2) as (game, clock), \
             Recorder(tmp_path, {}) as log:
         game.step(1)
         result = run(game, Dialogue(skip), budget_frames=1200, movie_clock=clock, recorder=log)
@@ -97,7 +115,10 @@ def test_text_movie_text_under_one_event(tmp_path, skip, skippable, holds, elaps
     assert sum(r["frames"] for r in rows) == result.frames
     assert all("press plus 3" not in r["action"] for r in rows)
     movie = [r for r in rows if "movie_real_seconds" in r]
-    assert [r["movie_real_seconds"] for r in movie if "hold minus" in r["action"]] == pytest.approx([0.5] * holds)
+    assert [a for r in movie for a in r["action"] if a.startswith("hold ")] == ["hold x", "hold plus"] * rounds
+    for button in ("x", "plus"):
+        durations = [r["movie_real_seconds"] for r in movie if f"hold {button}" in r["action"]]
+        assert durations == pytest.approx([0.4] * rounds)
     assert all("press a 3" not in r["action"] for r in movie)
     assert [r for r in rows if "press a 3" in r["action"]] == rows[:2] + rows[-2:]
 
@@ -132,14 +153,40 @@ def test_missing_world_during_movie_does_not_reset_the_timer(tmp_path, on_entry)
         assert end.success and end.info["movie_real_seconds"] == 5
 
 
-def test_unskippable_movie_has_three_holds_and_a_finite_watch_limit(tmp_path):
+def test_unskippable_movie_waits_for_confirmation_after_each_of_three_rounds(tmp_path):
     with movie_game(tmp_path, 120) as (game, clock):
+        game.step(1)
+        inputs = []
+        hold, release = game.hold, game.release
+
+        def down(button):
+            inputs.append((button, clock.now))
+            hold(button)
+
+        def up(button="all"):
+            if button != "all":
+                inputs.append((f"release {button}", clock.now))
+            release(button)
+
+        with patch.object(game, "hold", down), patch.object(game, "release", up):
+            result = run(game, Dialogue(skip=True), budget_frames=1200, movie_clock=clock)
+        assert inputs == [
+            ("x", 0), ("release x", 0.4), ("plus", 0.7), ("release plus", 1.1),
+            ("x", 3.1), ("release x", 3.5), ("plus", 3.8), ("release plus", 4.2),
+            ("x", 6.2), ("release x", 6.6), ("plus", 6.9), ("release plus", 7.3),
+        ]
+        assert result.reason == "still running" and result.info["movie"]
+        assert not result.info["movie_skipped"] and result.info["movie_real_seconds"] == 20
+
+
+def test_movie_ending_between_buttons_never_gets_plus(tmp_path):
+    with movie_game(tmp_path, 0.55, movie_skippable=True) as (game, clock):
         game.step(1)
         with patch.object(game, "hold", wraps=game.hold) as hold:
             result = run(game, Dialogue(skip=True), budget_frames=1200, movie_clock=clock)
-        assert [call.args for call in hold.call_args_list] == [("minus",)] * 3
-        assert result.reason == "still running" and result.info["movie"]
-        assert not result.info["movie_skipped"] and result.info["movie_real_seconds"] == 20
+        hold.assert_called_once_with("x")
+        assert result.success and not result.info["movie_skipped"]
+        assert clock.now == 0.55
 
 
 def test_unnamed_video_then_named_message_and_zero_budget(tmp_path):
@@ -185,11 +232,11 @@ def test_automatic_movie_stops_at_twenty_then_host_dialogue_skips(tmp_path):
             watch = session.act("dialogue", {}, seconds=3.5)
             assert watch["reason"] == "still running" and watch["game_seconds"] == 3.5
             skip = session.act("dialogue", {"skip": True})
-            assert skip["success"] and skip["info"]["movie_skipped"] and skip["game_seconds"] == 0.5
-            assert session.observe()["game_seconds"] == pytest.approx(24.8)
+            assert skip["success"] and skip["info"]["movie_skipped"] and skip["game_seconds"] == pytest.approx(2.1)
+            assert session.observe()["game_seconds"] == pytest.approx(26.4)
         finally:
             summary = session.close("done")
-    assert summary["game_seconds"] == pytest.approx(24.8)
+    assert summary["game_seconds"] == pytest.approx(26.4)
     data = load_run(session.folder)
-    assert data["summary"]["seconds"] == pytest.approx(24.8)
-    assert data["summary"]["time_split"]["interact"] == pytest.approx(24 / 24.8)
+    assert data["summary"]["seconds"] == pytest.approx(26.4)
+    assert data["summary"]["time_split"]["interact"] == pytest.approx(25.6 / 26.4)

@@ -31,7 +31,7 @@ DESCRIPTIONS = {
     "wait": "Stay still for the requested number of frames. Time passes and dialogue advances.",
     "dialogue": "Press A to advance dialogue and messages until control returns, "
                 f"for up to {DIALOGUE_SECONDS} game seconds. Movies play in real time, up to 20 seconds per call. "
-                "During a movie, skip=true holds the skip button (−). It has no effect on other scenes. "
+                "During a movie, skip=true holds the skip buttons (X, then +). It has no effect on other scenes. "
                 "Reports scene names, time spent and whether a movie was skipped. "
                 '"still running" means the scene continues after this call. '
                 '"nothing to advance" means no scene or message was open.',
@@ -78,7 +78,7 @@ DESCRIPTIONS = {
 
 ARGUMENTS = {
     "wait": dict(frames="Number of frames to wait, zero or more."),
-    "dialogue": dict(skip="Hold the skip button during movies only. Defaults to false."),
+    "dialogue": dict(skip="Hold the skip buttons (X, then +) during movies only. Defaults to false."),
     "go_to": dict(x="East-west coordinate, or null with a target.", z="North-south coordinate, or null with a target.",
                   y="Optional height.", arrival="Horizontal and vertical tolerance, positive, default 3.",
                   target="An id from the nearby list, or null to use x and z.",

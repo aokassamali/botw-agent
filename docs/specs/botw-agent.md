@@ -1580,8 +1580,9 @@ The warm way to Owa Daim, found and partly built (2026-12-28, later):
   reading, "minus skips it", was wrong: the + had already worked and the
   flag cleared while minus was held.) Movies are now paced by the clock in
   every skill, so the whole tower sequence completes in seven `dialogue`
-  calls and control returns; the skip itself is being corrected to X then
-  +. For training this means an episode must not start a movie, or it
+  calls and control returns. With `skip` (X held, then + held, in real
+  time) the movie ends 5 real seconds in instead of 61 and the sequence
+  takes four calls. For training this means an episode must not start a movie, or it
   stalls for a minute or more of real time.
 - Climb round, checked live. A first version went 0 of 12, and the fault
   was in my brief: I had asked for the jump from a standing start, which

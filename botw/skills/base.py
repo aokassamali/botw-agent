@@ -71,7 +71,9 @@ MENU_LIMIT = 32 * MENU_FRAMES
 WORLD_WAIT_LIMIT = 360
 MOVIE_LIMIT = 20
 MOVIE_POLL = 0.05
-SKIP_HOLD = 0.5
+SKIP_HOLD = 0.4
+SKIP_GAP = 0.3
+SKIP_WAIT = 2.0
 SKIP_ATTEMPTS = 3
 MAX_BRAKES = 5
 
@@ -371,20 +373,29 @@ class Context:
             left = min(left, self.remaining / self.game.config.step)
         last = clock.monotonic()
         deadline = last + left
-        after_hold = False
+        next_button, ready_at = "x", last
         commands = ("release all",)
         while self.link.movie and not self.link.dead and last < deadline - 1e-9:
             stride = on_event(self.link) if on_event else None
             now = clock.monotonic()
-            hold = (self.skill.skip_movies and not after_hold and self.skip_attempts < SKIP_ATTEMPTS
-                    and deadline - now >= SKIP_HOLD)
-            if hold:
-                self.game.hold("minus")
-                commands += ("hold minus",)
-                self.skip_attempts += 1
-            # A hold is one recorded input. Keep stepping during it, then
-            # release before reading the flag. Leave a neutral poll between holds.
-            end = min(deadline, clock.monotonic() + (SKIP_HOLD if hold else MOVIE_POLL))
+            button = None
+            if self.skill.skip_movies and now >= ready_at - 1e-9:
+                # Only start a round if both holds fit. Keep polling in the
+                # gap so a natural ending doesn't send + into the next scene.
+                if next_button == "plus" and deadline - now >= SKIP_HOLD - 1e-9:
+                    button = "plus"
+                elif (next_button == "x" and self.skip_attempts < SKIP_ATTEMPTS
+                      and deadline - now >= 2 * SKIP_HOLD + SKIP_GAP - 1e-9):
+                    button = "x"
+                    self.skip_attempts += 1
+            if button:
+                self.game.hold(button)
+                commands += (f"hold {button}",)
+                end = min(deadline, clock.monotonic() + SKIP_HOLD)
+            else:
+                end = min(deadline, now + MOVIE_POLL)
+                if now < ready_at - 1e-9:
+                    end = min(end, ready_at)
             frames = 0
             try:
                 while True:
@@ -399,8 +410,12 @@ class Context:
                     if clock.monotonic() >= end - 1e-9:
                         break
             finally:
-                if hold:
-                    self.game.release("minus")
+                if button:
+                    self.game.release(button)
+            if button == "x":
+                next_button, ready_at = "plus", clock.monotonic() + SKIP_GAP
+            elif button == "plus":
+                next_button, ready_at = "x", clock.monotonic() + SKIP_WAIT
             try:
                 state = self.game.state()
             except GameError as exc:
@@ -408,12 +423,12 @@ class Context:
             now = clock.monotonic()
             self._observe_step(state, frames, commands, movie_seconds=now - last)
             last = now
-            # The port reports a movie flag, with no separate skip event.
-            # Its first clear read may be on the neutral step after release.
-            if (hold or after_hold) and not self.link.movie:
+            # There is no skip event. The movie flag can lag confirmation
+            # by over a second, so watch for it throughout the reply window.
+            if (not self.link.movie and self.skip_attempts and next_button == "x"
+                    and now <= ready_at + 1e-9):
                 self.movie_skipped = True
-            after_hold = hold
-            commands = ("release minus",) if hold else ()
+            commands = (f"release {button}",) if button else ()
 
     def close_menu(self):
         """Back out of nested screens even at a budget cut. Stop pressing B once control returns."""

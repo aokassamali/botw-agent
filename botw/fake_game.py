@@ -122,7 +122,7 @@ class _Story:
         self.load_event_at = None
         self.wait, self.taps = 60, 0
         self.pending_movie = False
-        self.movie_started = self.minus_since = None
+        self.movie_started = None
         self.movie_seen = False
         self.gap = 0
         self.climbing = 0
@@ -230,18 +230,37 @@ class _Story:
     def _start_movie(self):
         self.pending_movie = False
         self.movie_started = self.game.movie_clock.monotonic()
-        self.minus_since = None
+        self.movie_holds = {}
+        self.prompt_at = self.skip_at = None
         self.movie_seen = False
 
+    def movie_input(self):
+        """Time the two holds at steps and releases, including timed button expiry."""
+        if self.movie_started is None or not self.game.movie_skippable or self.skip_at is not None:
+            return
+        now = self.game.movie_clock.monotonic()
+        for button in ("x", "plus"):
+            if button in self.game.buttons:
+                if button in self.previous:
+                    self.movie_holds.setdefault(button, now)
+                continue
+            since = self.movie_holds.pop(button, None)
+            if since is None or now - since < 0.2 - 1e-9:
+                continue
+            if button == "x":
+                self.prompt_at = now
+            elif self.prompt_at is not None and 0 <= since - self.prompt_at <= 3 + 1e-9:
+                self.skip_at = now + 1
+
     def update_movie(self):
-        """Video and its skip button run on a separate clock, even at a step hold."""
+        """Playback and the delayed skip response continue even at a step hold."""
         if self.movie_started is None:
             return
         g = self.game
         now = g.movie_clock.monotonic()
-        skipped = g.movie_skippable and self.minus_since is not None and now - self.minus_since >= 0.3 - 1e-9
+        skipped = self.skip_at is not None and now >= self.skip_at - 1e-9
         if skipped or now - self.movie_started >= g.movie_seconds - 1e-9:
-            self.movie_started = self.minus_since = None
+            self.movie_started = None
             self.taps = g.movie_text_taps
             if not self.taps:
                 self.event = ""
@@ -249,8 +268,6 @@ class _Story:
     def _dialogue(self, pressed):
         g = self.game
         if self.movie_started is not None:
-            if "minus" in self.previous and self.minus_since is None:
-                self.minus_since = g.movie_clock.monotonic()
             return
         if self.event == "Demo025_0" and self.broken == "ready":
             return
@@ -468,7 +485,7 @@ class FakeGame:
     BOTW_FAKE_SCENE_FRAMES gives an in-engine Demo004_0 a fixed length.
     BOTW_FAKE_MOVIE_SECONDS plays a real-time video during Demo004_0.
     BOTW_FAKE_MOVIE_TEXT_TAPS adds text before and after the video.
-    BOTW_FAKE_MOVIE_SKIPPABLE=1 accepts minus held for 0.3 real seconds.
+    BOTW_FAKE_MOVIE_SKIPPABLE=1 accepts X then + within three seconds, held at least 0.2 seconds each.
     BOTW_FAKE_MISS_ONCE=movie_state loses one state read during playback.
     BOTW_FAKE_WALL supplies a 3D practice scene as JSON (see fake_wall.py).
     Use BOTW_FAKE_MISS_ONCE=reload or BOTW_FAKE_BREAK_STAGE=reload to drop loads.
@@ -747,8 +764,8 @@ class FakeGame:
                 self.facing = dx / distance, dz / distance
         self.sticks = {k: s for k, s in self.sticks.items() if s[2] > self.game_frame}
         self.buttons = {k: end for k, end in self.buttons.items() if end > self.game_frame}
-        if self.story and "minus" not in self.buttons:
-            self.story.minus_since = None
+        if self.story:
+            self.story.movie_input()
 
     def _queued(self, name, **fields):
         return dict(queued=name, frame=self.frame, apply_frame=self.game_frame + 1, **fields)
@@ -1059,8 +1076,6 @@ class FakeGame:
             self.buttons[args[0]] = math.inf
             return self._queued(name, button=args[0])
         elif name == "release":
-            if self.story and (not args or args[0] in ("minus", "all")):
-                self.story.minus_since = None
             if self.jump_start == self.game_frame and (not args or args[0] in ("x", "all")):
                 self.jump_start = None  # Cancelled at the hold, before the first frame.
             if "right" in self.buttons and args and args[0] == "right":
@@ -1070,6 +1085,8 @@ class FakeGame:
                 self.buttons.clear()
             else:
                 self.buttons.pop(args[0], None)
+            if self.story:
+                self.story.movie_input()
             return self._queued(name, button=args[0] if args else "all")
         elif name == "stick":
             side, x, y, *duration = args
