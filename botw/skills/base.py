@@ -251,7 +251,10 @@ class Context:
         self._advanced = True
         pending = commands
         status = Status()
-        if (self.link.mode == "ground" and not paused and not self.link.loading
+        # On the cut end the first reading of a sideways slide can be
+        # mid-jump. Check the landing even before Link touches down.
+        if ((self.link.mode == "ground" or (timber and self.link.mode == "air"))
+                and not paused and not self.link.loading
                 and not self.link.event and not self.link.movie):
             n, left, drop = self._check_walk(n, commands, timber, ledge)
             pending = ()  # Commands were queued at the hold before reading input.

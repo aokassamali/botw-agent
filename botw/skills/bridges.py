@@ -1,11 +1,13 @@
 """Find a fallen tree's ridge in object rays and cross it between two verified banks."""
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .. import walk
 from ..game import GameError, GameGone, GameTimeout
 from .base import Status
+from .footing import DANGER_DROP
+from .planner import MAX_DROP
 
 
 SETTLE_FRAMES = 200
@@ -129,6 +131,13 @@ def _measure_mount(game, axis, y, stump):
                 offset = left
             elif 0 < right < hi:
                 offset = right
+            # A stump almost touching the cut leaves no room to come
+            # back from the detour. Jump along the axis in that case.
+            # Use the same 1-in-2 convergence as the mount check, aiming
+            # to be centred by the first half-unit of timber. The stump
+            # may extend one sampling interval beyond the last hit.
+            if abs(offset) > (0.5 - (max(alongs) + 0.125)) / 2:
+                offset = 0
     return Mount(tuple(edges), footprint, offset)
 
 
@@ -360,20 +369,22 @@ class Crossing:
         self.mount_at = 0  # At the far end the trunk itself is the first obstacle.
         self.jump_at = None
         if not reverse and (trunk.stump is not None or trunk.cut_at is not None):
-            # Measure the run-up from the stump. If it has unloaded, use
+            # Measure the first jump from the stump. If it has unloaded, use
             # the observed 0.7-unit offset of the settled trunk actor.
             if trunk.stump is not None:
                 self.mount_at = self.axis.local(*trunk.stump[::2])[0]
             else:
                 self.mount_at = self.axis.local(*trunk.position[::2])[0] - 0.7
             self.jump_at = self.mount_at - 0.8
-        self.run_from = self.mount_at - RUN_UP
+        self.run_from = -RUN_UP
+        self.far_bank = self.length - ridge.gap[0] if reverse else ridge.gap[1]
         self.stage = self.axis.point(self.run_from)
         self.last_standing = None
 
     def trace(self, ctx, outcome, **details):
         if ctx.skill.trace:
             ctx.skill.trace(dict(frame=ctx.frames, position=ctx.link.position, bridge=[self.start, self.end],
+                                 mode=ctx.link.mode, velocity=ctx.link.velocity, facing=ctx.link.facing_b,
                                  outcome=outcome, **details))
 
     def run_up(self, game, position):
@@ -414,11 +425,16 @@ class Crossing:
             status.reason = "fell"
         status.info["why"] = why
 
-    def supported(self, game, along, direction=1):
+    def supported(self, game, along, direction=1, side=0):
         # Bare bank is safe even inside the fitted endpoints, especially
         # on the step down from the stump before mounting the cut end.
         steps = (along + 0.5 * direction, along + direction)
-        points = [self.axis.point(s, self.mount.track(s) if direction > 0 else 0) for s in steps]
+        if direction < 0:
+            # Probe the line from the actual feet back to the centre,
+            # not a parallel strip of timber that we aren't standing on.
+            points = [self.axis.point(s, side * max(0, 1 - (along - s) / 0.6)) for s in steps]
+        else:
+            points = [self.axis.point(s, self.mount.track(s)) for s in steps]
         floors = _down(game, points, self.start[1])
         tops = _down(game, points, self.start[1], objects=True)
         for s, h, f in zip(steps, tops, floors):
@@ -431,27 +447,70 @@ class Crossing:
                 return False
         return True
 
-    def _missed_approach(self, link, s, side, blocked, attempts):
-        # A slide at the cut end calls for retreat even during the jump.
-        lo, hi = self.mount.width_at(s)
-        sliding = 0 <= s <= 2 and (abs(side) > 0.5 or not lo <= side <= hi)
-        on_bank = s < 0 or (s <= 0.3 and link.position[1] < self.start[1] - 0.5)
-        if not sliding and (link.mode != "ground" or not on_bank or s < self.mount_at - 3):
-            return None
-        angle = None
+    def _heading_error(self, link):
         facing = link.facing_b or link.facing
         if facing:
             dot = facing[0] * self.axis.dx + facing[1] * self.axis.dz
-            angle = math.degrees(math.acos(max(-1, min(1, dot))))
+            return math.degrees(math.acos(max(-1, min(1, dot))))
+
+    def _missed_approach(self, ctx, s, side, blocked, attempts):
+        link = ctx.link
+        lo, hi = self.mount.width_at(s)
+        # A landing can slide out across the cut faster than a walking
+        # stride. Allow two frames of input plus two of carry before the
+        # next safe stop. This check includes the airborne part of a jump.
+        vx, _, vz = link.velocity
+        lateral = (vz * self.axis.dx - vx * self.axis.dz) / ctx.game.config.step
+        predicted = side + 4 * lateral if side * lateral > 0 else side
+        sliding = 0 <= s <= 2 and (abs(predicted) > 0.5 or not lo <= predicted <= hi)
+        on_bank = s < 0 or (s <= 0.3 and link.position[1] < self.start[1] - 0.5)
+        if not sliding and (link.mode != "ground" or not on_bank or s < self.mount_at - 3):
+            return None
+        angle = self._heading_error(link)
         # Align the run-up on the bank. Once alongside the stump allow
         # convergence into the measured opening, up to a 1-in-2 slope.
         entry = self.jump_at - 0.5 if self.jump_at is not None else -1.2
         if s < entry:
-            off_line = abs(side - self.mount.track(s)) > 0.25
+            off_line = abs(side - self.mount.track(s)) >= 0.2
         else:
             off_line = max(lo - side, side - hi) > max(0, -s * 0.5)
         if sliding or off_line or (angle is not None and angle > 30) or blocked > 55:
-            return dict(mount_attempts=attempts, along=s, side=side, facing_degrees=angle, edges=(lo, hi))
+            return dict(mount_attempts=attempts, along=s, side=side, facing_degrees=angle, edges=(lo, hi),
+                        predicted_side=predicted)
+
+    def _on_far_bank(self, ctx, along, blocked, released):
+        """Stop short of a tree or rock beyond the cut, on verified far-bank ground."""
+        if along >= self.length + 0.25:
+            return True
+        if along < max(self.far_bank + 0.5, self.length - 1.5):
+            return False
+        x, y, z = ctx.link.position
+        dx, dz = self.axis.dx, self.axis.dz
+        ahead = [((x, y + h, z), (x + dx * 1.5, y + h, z + dz * 1.5)) for h in (0.5, 1.1)]
+        objects = ctx.game.rays(ahead, objects=True)
+        if not released and blocked < 4 and all(t is None for t in objects):
+            return False
+        # The last part of a log rests *on* the bank. Check plain ground
+        # at the feet, behind, and to both sides before handing back.
+        bank = Axis(x, z, dx, dz)
+        points = [bank.point(s, t) for s, t in ((0, 0), (-1, 0), (0, 1), (0, -1))]
+        floors = _down(ctx.game, points, y)
+        landed = all(h is not None and -0.5 <= y - h <= 1.8 for h in floors)
+        self.trace(ctx, "far bank check", along=along, floor=floors, plain=ctx.game.rays(ahead),
+                   objects=objects, blocked_frames=blocked, landed=landed)
+        return landed
+
+    def _release_grip(self, ctx, along):
+        """A world-space pursuit input becomes wall-relative on contact."""
+        x, y, z = ctx.link.position
+        floor, = ctx.game.rays([((x, y + 0.25, z), (x, y - DANGER_DROP, z))])
+        drop = None if floor is None else floor * (DANGER_DROP + 0.25) - 0.25
+        self.trace(ctx, "unexpected grip on crossing", along=along, floor_drop=drop)
+        if drop is not None and drop <= MAX_DROP:
+            return ctx.advance(3, "stick l 0 0", "press b 3")
+        # Above a known bank, descend until release is safe. Hanging
+        # over a void, keep going up to mantle instead of letting go.
+        return ctx.advance(4, f"stick l 0 {1 if drop is None else -1} 4", "release b")
 
     def _mount_failed(self, ctx, miss):
         self.trace(ctx, "mount failed", **miss)
@@ -497,6 +556,9 @@ class Crossing:
         approaches = 0
         run_from = self.run_from
         retreat = None
+        turning = False
+        released = False
+        brakes = ctx.brakes
         while ctx.frames < ctx.crossing_deadline:
             x, y, z = ctx.link.position
             s, side = self.axis.local(x, z)
@@ -506,22 +568,43 @@ class Crossing:
                 while ctx.link.mode == "air" and RAVINE_RETURN not in ctx.events[self.event_start:]:
                     yield ctx.advance(4, "stick l 0 0")
                 return Status(True, False, "fell")
+            if ctx.link.mode == "climb":
+                released = True
+                yield self._release_grip(ctx, s)
+                continue
+            if released and not ground:
+                yield ctx.advance(2, "stick l 0 0", "release b")
+                continue
             if ground:
                 self.last_standing = ctx.link.position
-                if s >= self.length + 0.25:
+                if self._on_far_bank(ctx, s, ctx.frames - last_progress, released):
                     self.trace(ctx, "crossed")
                     ctx.info.update(crossed=True)
                     ctx.crossing_deadline = None
                     return None
-            if retreat and ground and s <= run_from + 0.2:
-                # Reverse by projection. Chasing the exact point would
-                # introduce another sideways turn at the start of the run.
-                retreat = None
-                approaches += 1
-                first_jump = False
-                passed_stump = False
-                best = -math.inf
-                self.trace(ctx, "approach", attempt=approaches, side=side, along=s, run_up=self.mount_at - s)
+                released = False
+            if brakes != ctx.brakes:
+                # Let go until the carry has died away, then remeasure
+                # from the new position before resuming either direction.
+                brakes = ctx.brakes
+                yield ctx.advance(4, "stick l 0 0", "release b", "release x")
+                continue
+            if retreat and ground:
+                # Turn just *behind* the staging point. Count an approach
+                # only when we cross it on the axis, facing the cut end.
+                if s > run_from + 0.2:
+                    turning = False
+                elif s <= run_from - 0.25 and abs(side) < 0.2:
+                    turning = True
+                angle = self._heading_error(ctx.link)
+                if (turning and abs(s - run_from) <= 0.2 and abs(side) < 0.2
+                        and angle is not None and angle < 5):
+                    retreat = None
+                    turning = first_jump = passed_stump = False
+                    approaches += 1
+                    best = -math.inf
+                    self.trace(ctx, "approach", attempt=approaches, side=side, along=s,
+                               run_up=-s, facing_degrees=angle, offset=self.mount.offset)
             progress = -s if retreat else s
             if progress > best + 0.08:
                 best, last_progress = progress, ctx.frames
@@ -531,33 +614,46 @@ class Crossing:
                     self.trace(ctx, "at stump", along=s, side=side, attempt=max(1, approaches),
                                planned_side=self.mount.track(s))
                     passed_stump = True
-                retreat = self._missed_approach(ctx.link, s, side, blocked, approaches)
+                retreat = self._missed_approach(ctx, s, side, blocked, approaches)
                 if retreat:
                     # Give pursuit another two units to converge on each
                     # retry. The reverse support probes still guard the bank.
                     run_from = self.run_from - 2 * approaches
                     if approaches < MAX_APPROACHES:
-                        retreat["next_run_up"] = self.mount_at - run_from
+                        retreat["next_run_up"] = -run_from
+                    if approaches:
+                        # Don't repeat a bend which just deflected us.
+                        self.mount = replace(self.mount, offset=0)
                     if s >= 0:
                         self.trace(ctx, "back to bank", **retreat)
                     elif approaches < MAX_APPROACHES:
                         self.trace(ctx, "run-up", **retreat)
                     previous_error = None
                     best, last_progress, blocked = -s, ctx.frames, 0
+                    if s >= 0:
+                        yield ctx.advance(2, "stick l 0 0", "release b", "release x")
+                        continue
                 elif not approaches:
                     # An initial turn away from the stump costs no attempt.
                     approaches = 1
             if retreat and approaches >= MAX_APPROACHES and ground and s < 0:
                 return self._mount_failed(ctx, retreat)
             if blocked > 55:
-                return _refuse("blocked on the fallen trunk")
-            if not self.supported(ctx.game, s, -1 if retreat else 1):
+                if ctx.link.mode == "air":
+                    yield ctx.advance(2, "stick l 0 0", "release b")
+                    continue
+                self.trace(ctx, "blocked", along=s, side=side, retreat=bool(retreat), turning=turning)
+                return _refuse("blocked on the fallen trunk", along=s, side=side)
+            if not self.supported(ctx.game, s, -1 if retreat and not turning else 1, side):
                 self.trace(ctx, "lost support")
                 return _refuse("no continuous footing on the fallen trunk")
             if retreat:
+                if turning:
+                    yield self._stride(ctx, s + 3, 0.6, False)
+                    continue
                 # Leave the cut end first, then return to the start of the
                 # run. The stump can block the way back from the bare strip.
-                aim = -0.6 if s >= 0 else min(run_from, s - 1)
+                aim = s - 0.6 if s >= 0 else min(run_from, s - 1)
                 strength = 0.45 if s >= 0 else 0.6
                 jump = ground and self.jump_at is not None and s > self.mount_at and blocked >= 6
                 yield self._stride(ctx, aim, strength, jump)
@@ -589,4 +685,5 @@ class Crossing:
             elif ground and -1.2 <= s <= 0.3 and blocked >= 6:
                 jump = True
             yield self._stride(ctx, aim, strength, jump, self.mount.track(aim) if bend else 0)
+        self.trace(ctx, "crossing timed out")
         return _refuse("blocked on the fallen trunk")

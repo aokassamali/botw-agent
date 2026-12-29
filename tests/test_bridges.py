@@ -6,6 +6,8 @@ from unittest.mock import patch
 
 import pytest
 
+from water_fixture import mapped_land
+
 from botw import walk
 from botw.fake_game import fake_config
 from botw.fake_skills import AXE
@@ -13,8 +15,11 @@ from botw.game import Game
 from botw.players.host import Session
 from botw.record import Recorder, load_run
 from botw.skills import attack, go_to, run
-from botw.skills.bridges import observe
+from botw.skills.bridges import Axis, observe
+from botw.skills.footing import PROBE_LENGTH
 from botw.state import StateObserver
+
+pytestmark = pytest.mark.usefixtures("mapped_land")
 
 
 PINE = "Obj_TreeConiferous_A_03"
@@ -35,6 +40,43 @@ def cut(game):
     return result.info["trunk"]
 
 
+@pytest.mark.parametrize("dz", [-0.16, -0.10, 0, 0.10, 0.16])
+@pytest.mark.parametrize("delay", [0, 4, 8])
+def test_oblique_mount_with_close_stump_and_moving_walk_in(tmp_path, dz, delay):
+    # Run 113. The stump is only 0.72 behind the cut and 0.33 off the axis.
+    # A long bend around it would aim outside the timber during the first hop.
+    line = Axis(0, 0, -math.sqrt(1 - dz * dz), dz)
+    x, z = line.point(-0.8)
+    u, v = line.point(-0.72, -0.33)
+    actors = [(PINE + "_Trunk", x, 0.7, z), (PINE + "_Stump", u, 0, v)]
+    a, b = line.point(-3.6, -0.38)
+    with ravine(tmp_path, (a, 0, b), actors=actors, trunk_direction=(line.dx, dz),
+                walk_inertia=0.65, trunk_length=20) as game:
+        game.data("set god_mode false")
+        assert game.watermap.available and game.watermap.wet(96, 0, 96)
+        assert game.watermap.wet(a, 0, b) is None
+        game.step(0)
+        if delay:
+            # Change both the timing and the entry stance, not just the clock.
+            walk.steer_toward(game, *line.point(0, -0.38), frames=delay, strength=0.6)
+            game.step(delay)
+        trace = []
+        skill = go_to(target=1)
+        skill.trace = trace.append
+        result = run(game, skill, budget_frames=300)
+        assert result.success and result.info["crossed"], (result.info, trace[-3:])
+        assert result.snapshot.link.mode == "ground" and result.snapshot.link.life == 12
+        assert result.snapshot.link.position[0] < -18
+        ridge = next(iter(game.trunks.values())).ridge
+        assert ridge.axis().dz == pytest.approx(dz, abs=0.01)
+        survey, = [t for t in trace if t.get("outcome") == "crossing"]
+        assert survey["offset"] == 0 and abs(survey["stump_at"] + 0.72) < 0.2
+        approach, = [t for t in trace if t.get("outcome") == "approach"]
+        assert approach["attempt"] == 1 and approach["run_up"] == pytest.approx(4, abs=0.2)
+        assert abs(approach["side"]) < 0.2 and approach["facing_degrees"] < 5
+        assert not any(t.get("outcome") in ("fell", "back to bank") for t in trace)
+
+
 def test_hurt_on_fallen_trunk_stops_at_first_ground_reading(tmp_path):
     class Hit(StateObserver):
         def read(self, game, **options):
@@ -52,6 +94,28 @@ def test_hurt_on_fallen_trunk_stops_at_first_ground_reading(tmp_path):
         assert result.reason == "no route" and result.info["why"] == "hurt"
         assert result.info["hits"] == [dict(frame=result.frames, quarters=4)]
         assert trace[-1]["phase"] == "trunk" and result.snapshot.link.mode == "ground"
+
+
+@pytest.mark.parametrize("tree_z", [0, 0.55])
+def test_obstacle_at_far_tip_hands_back_on_ground(tmp_path, tree_z):
+    # A tree squarely in the way is visible to the exit probes. With an
+    # offset trunk Link's hands can grab it before a centre ray hits.
+    actors = [(PINE + "_Trunk", -0.7, 0.7, 0), (PINE + "_Stump", 0, 0, 0),
+              (PINE, -21.2, 1, tree_z)]
+    with ravine(tmp_path, (1.6, 0, 0), actors=actors, trunk_direction=(-1, 0),
+                unlisted_trees=True) as game:
+        game.data("set god_mode false")
+        trace = []
+        skill = go_to(target=1)
+        skill.trace = trace.append
+        result = run(game, skill, budget_frames=300)
+        assert result.success and result.info["crossed"], (result.info, trace[-3:])
+        assert result.snapshot.link.life == 12 and result.snapshot.link.mode == "ground"
+        assert -20.5 < result.snapshot.link.position[0] < -18
+        checks = [t for t in trace if t.get("outcome") == "far bank check"]
+        assert checks[-1]["landed"] and checks[-1]["floor"] == pytest.approx([0] * 4, abs=1e-6)
+        grips = [t for t in trace if t.get("outcome") == "unexpected grip on crossing"]
+        assert len(grips) == (1 if tree_z else 0)
 
 
 def test_cut_keeps_the_approach_line_when_the_last_step_overshoots(tmp_path):
@@ -136,9 +200,10 @@ def test_mount_with_overshoot_joins_the_line_from_behind_the_stump(tmp_path, sid
         assert result.success and result.snapshot.link.life == 12
     # No initial sideways walk to a precise staging point. On the return
     # leg keep pursuing the line continuously through both jumps.
-    assert strides[0][0:2] == pytest.approx((1.6, side)) and strides[0][2] > 3.5
+    assert strides[0][0:2] == pytest.approx((1.6, side)) and strides[0][2] >= 2.5
     turn = next(i for i, (x, _, aim, *_) in enumerate(strides) if aim < x)
-    assert strides[turn][0] == pytest.approx(4, abs=0.25)
+    # Turn just behind the staging point, four units from the cut at -1.5.
+    assert strides[turn][0] == pytest.approx(2.5 + 0.25, abs=0.25)
     for x, _, aim, z, frames, strength in strides[turn:]:
         assert (x - aim, z, frames, strength) == pytest.approx((3, 0, 2, 0.6), abs=0.01)
     rows = load_run(log.run_dir)["steps"]
@@ -263,7 +328,7 @@ def test_steer_forward_on_run_up_and_only_brake_for_growing_error(tmp_path, grow
         with patch.object(walk, "steer_toward", side_effect=drift):
             result = run(game, skill, budget_frames=300)
         assert result.success and result.snapshot.link.life == 12
-        assert strides[1][1] > 0.3 and strides[1][2] < -2
+        assert strides[1][1] > 0.3 and strides[1][2] == pytest.approx(-1)
         inbound = [(ahead, speed) for x, z, ahead, speed in strides if x > 0 and ahead > 0]
         assert inbound and all(step == pytest.approx((3, 0.6)) for step in inbound)
         corrections = [(ahead, speed) for x, z, ahead, speed in strides if x < -7 and z > 0.3]
@@ -271,7 +336,7 @@ def test_steer_forward_on_run_up_and_only_brake_for_growing_error(tmp_path, grow
         events = [r for r in trace if "bridge" in r]
         expected = ["crossing", "run-up", "approach", "at stump", "correcting"]
         assert [r["outcome"] for r in events] == expected + (["braking"] if growing else []) + ["crossed"]
-        assert events[2]["position"][0] >= 3.8 and events[4]["position"][0] < -7
+        assert events[2]["run_up"] == pytest.approx(4, abs=0.2) and events[4]["position"][0] < -7
 
 
 @pytest.mark.parametrize("side,aim", [(0.26, 1.41), (0.35, 0.15)])
@@ -404,8 +469,9 @@ def test_mount_counts_whole_approaches_and_stops_on_the_bank(tmp_path, failures)
         assert pushes == failures
         approaches = [t for t in trace if t.get("outcome") == "approach"]
         assert [t["attempt"] for t in approaches] == [1, 2, 3]
-        assert [t["position"][0] for t in approaches] == pytest.approx([4, 6, 8], abs=0.25)
-        assert [t["run_up"] for t in approaches] == pytest.approx([4, 6, 8], abs=0.25)
+        assert [t["position"][0] for t in approaches] == pytest.approx([2.5, 4.5, 6.5], abs=0.25)
+        assert [t["run_up"] for t in approaches] == pytest.approx([4, 6, 8], abs=0.2)
+        assert all(abs(t["side"]) < 0.2 and t["facing_degrees"] < 5 for t in approaches)
         assert [t["next_run_up"] for t in trace if t.get("outcome") == "run-up"] == [4, 6, 8]
         assert result.snapshot.link.mode == "ground" and result.snapshot.link.life == 12
         if failures == 2:
@@ -441,16 +507,52 @@ def test_large_side_error_at_cut_end_backs_onto_bank_and_remounts(tmp_path):
         result = run(game, skill, budget_frames=100, recorder=log)
         assert result.success and result.snapshot.link.life == 12
         retreat = next(t for t in trace if t.get("outcome") == "back to bank")
-        assert abs(retreat["side"]) == pytest.approx(0.564, abs=0.01) and 0 < retreat["along"] < 2
+        # Start recovering on the first shove, before side reaches 0.56.
+        assert abs(retreat["side"]) == pytest.approx(0.282, abs=0.01) and 0 < retreat["along"] < 2
+        assert abs(retreat["predicted_side"]) > 0.5
         assert not any(t.get("outcome") in ("braking", "fell") for t in trace)
     rows = load_run(log.run_dir)["steps"]
     # Retreating from the cut involves stepping down, hopping back over
-    # the stump, and making a fresh approach from four units behind it.
+    # the stump, and making a fresh approach six units behind the cut.
     _, mount, back, stump, retry = [i for i, r in enumerate(rows) if "press x 2" in r["action"]]
     assert max(r["position"][0] for r in rows[back:stump]) >= 3.8
     assert any(r["position"][1] > 1.2 for r in rows[mount:retry])
     assert -1.5 < rows[retry - 1]["position"][0] < -0.5 and rows[retry - 1]["position"][1] == 0
     assert rows[retry - 1]["facing_b"][0] < -0.97
+
+
+def test_rollback_checks_actual_footing_and_recovers_after_a_brake(tmp_path):
+    # Run 119. Arrive moving along at 0.21 and across at 0.12 per frame.
+    actors = [(PINE + "_Trunk", -0.7, 0.7, 0), (PINE + "_Stump", 0, 0, 0)]
+    with ravine(tmp_path, (1.6, 0, 0), actors=actors, trunk_direction=(-1, 0), coast=True,
+                shoves=[[-2, -1.6, 2, -0.21, -0.12]]) as game:
+        game.data("set god_mode false")
+        trace = []
+        skill = go_to(target=1)
+        skill.trace = trace.append
+        raycast = game.rays
+        hole = None
+
+        def temporary_hole(segments, objects=False):
+            nonlocal hole
+            hits = raycast(segments, objects=objects)
+            if (hole is None and objects and any(t.get("outcome") == "back to bank" for t in trace)
+                    and segments[0][0][1] - segments[0][1][1] == PROBE_LENGTH):
+                # Remove the first half-unit of the actual requested stride.
+                # Both ideal centre-line samples are still supported.
+                hole = segments[0][0]
+                hits[0] = None
+            return hits
+
+        with patch.object(game, "rays", temporary_hole):
+            result = run(game, skill, budget_frames=300)
+        assert result.success and result.snapshot.link.life == 12
+        retreat, = [t for t in trace if t.get("outcome") == "back to bank"]
+        assert 0 < retreat["side"] < 0.3 and retreat["predicted_side"] > 0.5
+        brake, = [t for t in trace if t.get("outcome") == "braked at drop"]
+        assert brake["edge"][::2] == pytest.approx(hole[::2])
+        assert hole[0] > brake["position"][0] and abs(hole[2]) < abs(brake["position"][2])
+        assert any(t.get("outcome") == "approach" and t["attempt"] == 2 for t in trace)
 
 
 @pytest.mark.parametrize("duration", [80, 900])

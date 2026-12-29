@@ -35,20 +35,26 @@ class Basins:
                         todo.append(p)
         return labels.get(start)
 
-    def _joined(self, x, z, level, cx, cz, step):
+    def _joined(self, x, z, surface, cx, cz, step):
+        level, kind = surface
         a, b = self.origin
         s = self.spacing
         key = round((x - a) / s), round((z - b) / s)
         component = self._component(level, key)
         if component is None:
             return False
-        block = level, cx, cz, step
+        block = surface, cx, cz, step
         if block not in self.blocks:
-            self.blocks[block] = {
-                self._component(level, (i, j))
-                for j in range(math.ceil((cz - step - b) / s), math.floor((cz + step - b) / s) + 1)
-                for i in range(math.ceil((cx - step - a) / s), math.floor((cx + step - a) / s) + 1)
-            }
+            # A flat file patch and a steep falloff also occur on dry
+            # hillsides. Only measured deep water can seed a correction.
+            seeds = self.blocks[block] = set()
+            for j in range(math.ceil((cz - step - b) / s), math.floor((cz + step - b) / s) + 1):
+                for i in range(math.ceil((cx - step - a) / s), math.floor((cx + step - a) / s) + 1):
+                    y = self.ground.get((i, j))
+                    if basin_floor(level, y):
+                        raw = self.source.wet(a + i * s, y, b + j * s)
+                        if raw and raw[1] == kind and raw[0] - y >= 1:
+                            seeds.add(self._component(level, (i, j)))
         return component in self.blocks[block]
 
     def wet(self, x, y, z):
@@ -61,7 +67,7 @@ class Basins:
                 if self.extra is None:
                     self.extra = Basins.from_grid(self.source, self.game.ground(33, 2, up=30, down=90))
                 survey = self.extra
-            if survey._joined(x, z, surface[0], cx, cz, step):
+            if survey._joined(x, z, surface, cx, cz, step):
                 return surface
         return self.source.wet(x, y, z)
 

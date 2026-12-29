@@ -10,7 +10,7 @@ from struct import unpack_from
 
 
 KINDS = ("water", "hot water", "poison", "lava", "ice water", "mud", "clear water", "sea water")
-DANGEROUS = {2, 3, 4}
+DANGEROUS = {2, 3, 4, 5}
 DEPTH = 0.4
 FALL_RADIUS = 24.0
 FLAT_TOLERANCE = 0.05
@@ -235,6 +235,8 @@ class WaterMap:
             return {}, ()
         blocks = {}
         for (i, j), (level, kind) in nodes.items():
+            if kind not in DANGEROUS:
+                continue
             area = [nodes.get((i + di, j + dj)) for di in (-1, 0, 1) for dj in (-1, 0, 1)]
             if any(not p or p[1] != kind for p in area):
                 continue

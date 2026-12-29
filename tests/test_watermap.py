@@ -2,11 +2,12 @@
 
 import json
 import math
-import struct
 from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
+
+from water_fixture import encode
 
 from botw import watermap
 from botw.fake_game import fake_config
@@ -19,59 +20,6 @@ from botw.skills import attack, fight, go_to, run
 from botw.skills.navigation import Route
 from botw.skills.water import WaterGrid
 from botw.state import LinkState, StateObserver
-
-
-def yaz0(data):
-    # Literal groups, with an overlapping repeat for the last flat row.
-    repeat = 64 if data[-72:-8] == data[-64:] else 0
-    n = len(data) - repeat
-    out = bytearray(b"Yaz0" + struct.pack(">I8x", len(data)))
-    for i in range(0, n, 8):
-        out.extend(b"\xff" + data[i:i + 8])
-    if repeat:
-        out.extend((0, 0, 7, repeat - 18))
-    return out
-
-
-def sarc(files, endian):
-    names, entries, body = bytearray(), bytearray(), bytearray()
-    for name, data in files.items():
-        attr = (1 << 24) + len(names) // 4
-        names.extend(name.encode() + b"\0")
-        names.extend(bytes(-len(names) % 4))
-        entries.extend(struct.pack(endian + "4I", 0, attr, len(body), len(body) + len(data)))
-        body.extend(data)
-    index = b"SFAT" + struct.pack(endian + "HHI", 12, len(files), 101) + entries
-    index += b"SFNT" + struct.pack(endian + "HH", 8, 0) + names
-    offset = 20 + len(index)
-    return b"SARC" + struct.pack(endian + "HHIIHH", 20, 0xfeff, offset + len(body), offset, 256, 0) + index + body
-
-
-def encode(root, *tiles, endian="<"):
-    directory = root / "data/extracted/romfs/Terrain/A"
-    (directory / "MainField").mkdir(parents=True, exist_ok=True)
-    table = 0x40
-    desc = bytearray(table + 4 * len(tiles))
-    desc[:4] = b"TSCB"
-    struct.pack_into(">I", desc, 0x1c, len(tiles))
-    struct.pack_into(">I", desc, 0x30, table - 0x34)
-    files = {}
-    for index, (x0, z0, size, sample) in enumerate(tiles):
-        name = f"57{0x25bb - index:08X}"
-        p = table + 4 * index
-        struct.pack_into(">I", desc, p, len(desc) - p)
-        desc.extend(struct.pack(">5f12xI", (x0 + size / 2) / 500, (z0 + size / 2) / 500,
-                                size / 500, 0, 1, 4) + name.encode() + b"\0\0")
-        if sample is None:
-            continue
-        cells = bytearray()
-        for j in range(64):
-            for i in range(64):
-                h, kind = sample(x0 + size * i / 64, z0 + size * j / 64)
-                cells.extend(struct.pack("<HHHBB", round(h / 800 * 65535), i, j, kind + 3, kind))
-        files[name + ".water.extm"] = cells
-    (directory / "MainField.tscb").write_bytes(desc)
-    (directory / "MainField/57000025B8.water.extm.sstera").write_bytes(yaz0(sarc(files, endian)))
 
 
 @pytest.mark.parametrize("endian", ["<", ">"])
@@ -199,6 +147,22 @@ def test_falls_need_a_connected_floor_within_twelve_units(tmp_path, barrier):
     assert grid.wet(-12, 242, 0) is None
     assert grid.wet(-2, 235, 0) is None
     assert grid.wet(-2, 248.8, 0) is None
+
+
+@pytest.mark.parametrize("kind,depth,correct", [
+    (0, 6, False), (6, 6, False), (6, 0.3, False), (4, 0.3, False), (4, 0.95, False),
+    (4, 1, True), (3, 2, True), (2, 3, True), (5, 5, True),
+])
+def test_steep_slope_requires_a_deep_dangerous_seed(tmp_path, kind, depth, correct):
+    # The same steep file edge can be a falls lip or a hill pond.
+    encode(tmp_path, (-64, -64, 128, lambda x, z: (271 if x >= 0 else 70, kind)))
+    source = watermap.WaterMap(tmp_path)
+    level, _ = source.surface(6, 0)
+    row = [level - (6 if x < 0 else depth) for x in range(-32, 33, 2)]
+    grid = WaterGrid(source, Ground(0, 271, 0, 33, 2, [row] * 33))
+    assert bool(grid.wet(-10, level - 6, 0)) == correct
+    assert bool(grid.wet(6, level - depth, 0)) == (depth > 0.4)
+    assert bool(grid.corrected) == correct
 
 
 def test_falls_and_pond_on_one_grid_do_not_share_a_correction(tmp_path):

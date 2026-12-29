@@ -8,6 +8,8 @@ from unittest.mock import patch
 
 import pytest
 
+from water_fixture import mapped_land
+
 from botw import walk
 from botw.fake_game import fake_config
 from botw.game import Game, GameError, Ground
@@ -19,6 +21,8 @@ from botw.skills.planner import pitch_reach
 from botw.skills.scripted import GoTo, Wait
 from botw.skills.wall import Landing, Wall
 from botw.state import StateObserver, Thing
+
+pytestmark = pytest.mark.usefixtures("mapped_land")
 
 
 # The wall underneath the measured rests is synthetic. The cap overhangs
@@ -272,6 +276,20 @@ def test_attach_here_then_traverse_on_wall(tmp_path):
     assert next(r for r in steps if r["mode"] == "climb")["position"][2] == pytest.approx(0)
     assert result.info["rest"][1] == 36 and result.info["rest"][2] > 9
     assert result.reason == "budget" and not any(r["mode"] == "air" for r in steps)
+
+
+def test_grounded_jump_releases_and_retries_sooner_in_place(tmp_path):
+    game = scene(tmp_path, start=(9.85, 60, 0), floor=0, inward=(1, 0), attach_frames=1000,
+                 ignored_jumps=1, boxes=[[10, 0, -30, 80, 80, 30], [6, 76, -30, 80, 80, 30],
+                                         [7, 55, -1, 10, 60, 1]])
+    result, steps, trace = journey(tmp_path, game, (18, 0, 80))
+    assert result.success and result.snapshot.link.life == 12
+    jumps = [r for r in trace if r.get("outcome") == "ledge jump"]
+    assert [j["lead_frames"] for j in jumps] == [8, 2]
+    assert [j["mode_after_press"] for j in jumps] == ["ground", "air"]
+    assert jumps[0]["takeoff"] == pytest.approx(jumps[1]["takeoff"])
+    assert [r["airborne"] for r in trace if r.get("outcome") == "could not attach"] == [False]
+    assert "release x" in steps[20]["action"] and steps[20]["frames"] == 4
 
 
 @pytest.mark.parametrize("misses", [1, 2])
@@ -902,6 +920,17 @@ def test_living_enemy_blocks_start_and_interrupts_approach(tmp_path, enemy_x, li
         assert not any(r.get("outcome") == "landed" for r in trace)
     else:
         assert result.success
+
+
+def test_traverse_on_wall_instead_of_approaching_patrol_below_ledge(tmp_path):
+    game = scene(tmp_path, start=(0, 0, 0), floor=0, inward=(1, 0), boxes=[
+        [10, 0, -40, 80, 38, 40], [6, 35, -40, 80, 38, 40], [7, 0, 9, 13, 18, 12]],
+        actors=[("Enemy_Bokoblin_Junior", 7, 0, 29, 12)])
+    result, steps, trace = journey(tmp_path, game, (18, 0, 38), budget=300)
+    choice = next(r for r in trace if r.get("outcome") == "avoid enemy at wall")
+    assert choice["clearance"] > 25 and choice["original_clearance"] <= 20
+    assert next(r for r in steps if r["mode"] == "climb")["position"][2] == pytest.approx(0)
+    assert result.info["rest"][1] == 18 and result.info["rest"][2] >= 9
 
 
 def test_enemy_arriving_during_a_grab_stops_the_attempt(tmp_path):

@@ -11,6 +11,7 @@ from .wall import JUMP_REACH, LEVEL, MIN_RISE, Wall, find_wall, wall_ahead
 
 ATTACH_FRAMES = 60  # Walking into a wall at the base only.
 JUMP_LEAD = 8
+RETRY_LEAD = 2  # Already against the rock, but X didn't lift Link.
 JUMP_LIMIT = 20  # From the first stick input, including the lead-in.
 JUMP_TRIES = 2
 CENTER_FRAMES = 240
@@ -139,6 +140,7 @@ class Climber:
         self.vertical = 1 if target.y > source.y else -1
         self.progress = ctx.link.game_frame
         self.attach_frames = 0
+        self.jump_lead = JUMP_LEAD
         self.highest = source.y
         self.grip_direction = None
         self.base_direction = None
@@ -148,6 +150,45 @@ class Climber:
         if chain:
             fields.update(chain=[self.wall.describe(p) for p in chain], attach=self.wall.centre(self.foot))
         self._trace(ctx, pitch=self.pitch, **fields)
+
+    def _quieter_mount(self, ctx, here, foot, target):
+        """Allow a traverse on rock instead of lining up beside a patrol."""
+        wall = self.wall
+        x, _, z = ctx.link.position
+        enemies = [(x + t.position[0], z + t.position[2]) for t in ctx.snapshot.things
+                   if t.ordinary_enemy and t.life != 0]
+        if not enemies:
+            return foot
+
+        def clearance(point):
+            a, _, b = wall.centre(point)
+            dx, dz = a - x, b - z
+            length2 = max(0.001, dx * dx + dz * dz)
+            nearest = math.inf
+            for u, v in enemies:
+                t = max(0, min(1, ((u - x) * dx + (v - z) * dz) / length2))
+                nearest = min(nearest, math.hypot(x + t * dx - u, z + t * dz - v))
+            return nearest
+
+        # Leave five units beyond the live 20-unit handoff for a moving
+        # enemy. Try the shortest walk first, keeping the confirmed pitch.
+        original = best = clearance(foot)
+        if best >= 25:
+            return foot
+        chosen = foot
+        count = math.ceil(abs(foot.side - here.side))
+        for i in range(count):
+            side = here.side + (foot.side - here.side) * i / count
+            p = wall.mount(here, side)
+            if (p and p.travel(target) <= wall.reach and not wall.missed_pitch(p, target)
+                    and clearance(p) > best and wall.connected(p, target)):
+                chosen, best = p, clearance(p)
+                if best >= 25:
+                    break
+        if chosen != foot:
+            self._trace(ctx, outcome="avoid enemy at wall", original=wall.centre(foot),
+                        attach=wall.centre(chosen), clearance=best, original_clearance=original)
+        return chosen
 
     def _ascent(self, ctx, here, ledges, base):
         wall = self.wall
@@ -190,6 +231,8 @@ class Climber:
             aligned = wall.mount(here, chain[0].side)
             if aligned and wall.connected(aligned, chain[0]):
                 foot = aligned
+            if self.route.avoid_enemies:
+                foot = self._quieter_mount(ctx, here, foot, chain[0])
         self.base = base
         self.foot = foot
         self._pitch(ctx, foot if base else here, chain[0], ledges=ledges, chain=chain)
@@ -417,7 +460,7 @@ class Climber:
                 return self._jump_stop(ctx, f"no safe grip within {JUMP_REACH} units")
             self.brake_edge = None
 
-        return self._grip_step(ctx, here, press=self.attach_frames == JUMP_LEAD)
+        return self._grip_step(ctx, here, press=self.attach_frames == self.jump_lead)
 
     def _grip_step(self, ctx, here, *, press):
         """Verify the actual jump bearing at takeoff, including after a push at the foot."""
@@ -439,10 +482,11 @@ class Climber:
                         attempt=len(self.jumps) + 1)
         if press:
             self.jump_frame = takeoff
-            self.left_ground = False
+            self.left_ground = ctx.link.mode in ("air", "glide")
             ctx.pitch_deadline = ctx.budget + PITCH_OVERRUN
             self.jumps.append(dict(takeoff=self.wall.centre(here), direction=self.grip_direction,
-                                   rock_distance=distance))
+                                   rock_distance=distance, lead_frames=self.jump_lead,
+                                   mode_after_press=ctx.link.mode))
             self._trace(ctx, outcome="base jump" if self.base else "ledge jump", pitch=self.pitch,
                         attempt=len(self.jumps), **self.jumps[-1])
         return step
@@ -451,7 +495,7 @@ class Climber:
         """Keep the bearing in flight, never walk on after landing from a missed jump."""
         airborne = mode in ("air", "glide")
         self.left_ground |= airborne
-        elapsed = JUMP_LEAD + ctx.link.game_frame - self.jump_frame
+        elapsed = self.jump_lead + ctx.link.game_frame - self.jump_frame
         if elapsed >= JUMP_LIMIT:
             if airborne:
                 return ctx.advance(1, "stick l 0 0")
@@ -461,11 +505,18 @@ class Climber:
                 self.jump_frame = self.grip_direction = None
                 self.jumps.clear()
                 return None
+            self.jumps[-1]["airborne"] = self.left_ground
             self._trace(ctx, outcome="could not attach", pitch=self.pitch, attempt=len(self.jumps),
                         frames=elapsed, **self.jumps[-1])
             self.jump_frame = self.grip_direction = None
             self.attach_frames = 0
             if len(self.jumps) < JUMP_TRIES:
+                if not self.left_ground and self.jumps[-1]["rock_distance"] <= 1:
+                    # A grounded press at point-blank range isn't a missed
+                    # arc. Release fully and jump sooner on the remeasured
+                    # bearing, without another long push into the same spot.
+                    self.jump_lead = RETRY_LEAD
+                    return ctx.advance(4, "stick l 0 0", "release b", "release x")
                 return ctx.advance(1, "stick l 0 0", "release b")
             # The second miss ends the attempt even on the last budget frame.
             return self._failed_jumps(ctx)

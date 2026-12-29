@@ -7,6 +7,7 @@ trunk_length and trunk_width control cut and pre-placed logs. trunk_direction is
 for logs already on the ground. settle_frames lets a freshly cut log slide into place.
 ledge_floor is a measured height raster with x0,z0,spacing,heights (rows by z).
 jump_misses counts ground jumps onto the rock that fail to find a grip.
+ignored_jumps counts ground presses against the rock that never leave the ground.
 unlisted_trees hides the scenery pines from nearby while retaining object collision.
 objects supplies additional boxes seen only by object rays.
 run_physics defaults on for Guardian scenes. It models the measured speeds,
@@ -108,7 +109,8 @@ def height_hit(start, end, height):
 
 class Wall:
     def __init__(self, game, *, start, floor, boxes, inward=(-1, 0), stamina=1000, actors=(), lip_offset=0.65,
-                 attach_frames=1, jump_misses=0, trunk_length=19, trunk_width=1.2, trunk_direction=(1, 0),
+                 attach_frames=1, jump_misses=0, ignored_jumps=0,
+                 trunk_length=19, trunk_width=1.2, trunk_direction=(1, 0),
                  settle_frames=0, walk_inertia=0,
                  ledge_floor=None, unlisted_trees=False, run_physics=None, guardian_demo=None, ravine_return=None,
                  objects=(), coast=False, shoves=(), mantle_carry=None, lakes=(), guardian_turn=None):
@@ -126,6 +128,7 @@ class Wall:
         self.lip_offset = lip_offset
         self.attach_frames = attach_frames
         self.jump_misses = jump_misses
+        self.ignored_jumps = ignored_jumps
         self.actors = []
         self.guardians = []
         self.guardian_demo = guardian_demo
@@ -667,6 +670,10 @@ class Wall:
         if self.jump_wall or (g.jump_start == g.game_frame - 1 and (g.y > self.floor + 5 or self.push is not None)
                               and not self._near_log(x, g.y, z)
                               and 0 <= self._front(g.y + 1.1, side) - depth <= 3):
+            if self.ignored_jumps:
+                self.ignored_jumps -= 1
+                g.jump_start = None
+                return
             self._jump_to_rock(x, z)
             return
         if self.jumping or self._near_log(x, g.y, z):

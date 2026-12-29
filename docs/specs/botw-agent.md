@@ -460,8 +460,20 @@ needed, and a screenshot with drawing off is refused.
   second in total drawn, 136 to 168 undrawn: about 1.9 times. The world
   loads in 24 s undrawn against 57 s drawn.
 - Sixteen copies did not hold on this box in either mode (drawn: a copy
-  failed to start; undrawn: 13 crashes in seven minutes). Why, and how many
-  copies a box can carry, is to be measured at M11.
+  failed to start; undrawn: 13 crashes in seven minutes). Measured since:
+  the box is smaller than it says. Inside it reports 32 cores and 94 GB,
+  but its container is capped at 52 GiB of memory and the processor time of
+  about 10 cores (`/sys/fs/cgroup/memory.max` and `cpu.max`), and the
+  kernel had killed 38 processes for memory. One copy holds 4.15 GiB drawn
+  and 3.75 GiB undrawn, steady over a minute of play, and 1.2 GB against
+  0.2 GB of graphics memory. So sixteen copies need 60 to 66 GiB against a
+  52 GiB cap; twelve undrawn copies ran for three minutes with no kill. On
+  this box memory allows 12 undrawn or 11 drawn copies, the 8 GB graphics
+  card 8 drawn (eight filled it to 95%, 0.75 to 1.2 GB each, which is why
+  the sixteen drawn copies failed at launch), and with twelve running the
+  processor cap throttles them in every 100 ms period. For M11: choose a box by its real caps, read
+  from inside it, not by the listing; with drawing off the graphics card stops
+  being a limit at all, on top of the speed gain.
 - The gain is just under the 2 times the rule above asks for. By that rule
   training runs on the drawn build; it is Asad's call whether 1.8 to 1.9
   times with identical movement is enough to use the undrawn one. Either
@@ -1522,6 +1534,19 @@ The warm way to Owa Daim, found and partly built (2026-12-28, later):
   enemies met on the far side (five runs, none before), and a ledge jump
   that misses after such a fight (two runs). So the old 12 of 12 measured
   two or three identical runs, not the route. Next round is about these.
+- Next round, checked live: 11 of 12 arrived, every run at full health, no
+  enemy met (the climber had been choosing a place to take hold of the
+  wall 24 units from a patrol; it now prefers one away from enemies), no
+  fall from the trunk, no missed ledge jump. Evaluation 19: 7 of 10, 5 of
+  5, 4 of 4, no deaths; 931 offline tests, which now run with a water map
+  and with trunks lying at five angles. The one failure is the angled tree
+  again, and the trace now shows why: when the tree falls that way its
+  near end comes to rest 0.25 from the stump instead of 0.9, so Link has
+  to go from the stump's top straight onto the trunk, and the stump's top
+  is off the trunk's line (0.85 to one side, 0.15 to the other). A path
+  along the line treads on the stump's edge and slips off the same side
+  each time; lengthening the run-up, which is all the retries did, cannot
+  help. Next: cross the stump at its own middle, or mount from the side.
 - The falls correction still paints the dry slope below two ankle-deep hill
   ponds as shallow water (soft, so it only costs a detour). It will apply
   to deadly water only.
