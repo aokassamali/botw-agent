@@ -698,6 +698,32 @@ def test_selected_waypoints_have_limits_and_final_state(tmp_path, capsys):
         assert row["mode"] == "ground" and row["life"] == 12
 
 
+@pytest.mark.parametrize("options,expected", [(["--repeat", "3"], [0, 7, 14]),
+                                             (["--delay-frames", "11", "--repeat", "2"], [11, 18])])
+def test_repeat_and_delay_are_real_holds_outside_the_waypoint_limit(tmp_path, capsys, options, expected):
+    from botw.skills.eval import _trial
+
+    trace = tmp_path / "trace.jsonl"
+    resets, delays = [], []
+
+    def reset(game, first):
+        _reset(game, first)
+        resets.append(game.step_status()["game_frame"])
+
+    def trial(game, *args, **kwargs):
+        delays.append(game.step_status()["game_frame"] - resets[-1])
+        return _trial(game, *args, **kwargs)
+
+    with patch("botw.skills.eval._reset", reset), patch("botw.skills.eval._trial", trial):
+        assert main(["--fake", "--root", str(tmp_path), "--waypoint", "axe log",
+                     "--trace", str(trace), *options]) == 0
+    assert delays == expected
+    rows = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [r["delay_frames"] for r in rows if "end" in r] == expected
+    assert len({(r["end"]["limit"], r["end"]["seconds"]) for r in rows if "end" in r}) == 1
+    assert f"axe log  passed {len(expected)}/{len(expected)}" in capsys.readouterr().out
+
+
 def test_eval_fake_single_run(tmp_path, capsys):
     assert main(["--impl", "scripted", "--root", str(tmp_path), "--fake"]) == 0
     output = capsys.readouterr().out

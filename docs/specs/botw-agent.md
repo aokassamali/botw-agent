@@ -1,6 +1,6 @@
 # BotW agent: teach a model to play, then let a language model decide
 
-Status: approved 2026-12-27. M1 to M10 done (M8: waypoints 7 of 10, fights 5 of 5; M9: first session recorded; M10: drawing switch works, gain 1.8 to 1.9 times). Walking is still being hardened (water sense next). See Milestones.
+Status: approved 2026-12-27. M1 to M10 done (M8: waypoints 7 of 10, fights 5 of 5; M9: first session recorded; M10: drawing switch works, gain 1.8 to 1.9 times). M11: the training loop is built around three files left for Asad (network, learner, reward); its live check waits for them. Walking is still being hardened (water sense, Guardian timing). See Milestones.
 
 ## Goal
 
@@ -478,6 +478,32 @@ and checkpoints copied off the box. First spend from the training budget
 - Live check (box): a 30-minute run reports frames per second, frames per
   dollar and memory, survives one copy being killed by hand, and resumes after
   the trainer itself is killed.
+
+Built so far (2026-12-29): everything around the learning, and none of the
+learning.
+
+- Codex built the loop (`skills/train.py`): it holds many copies, collects
+  experience as unbroken segments, calls the learner, writes `train.jsonl`
+  (frames per second, frames per dollar, memory, episode outcomes), saves
+  checkpoints atomically, keeps the newest three and resumes after a kill.
+  Also the practice task (`skills/tasks.py`: walk to a point up to 8 units
+  away, within 1.5, in 60 game seconds), the arrays at the learner's
+  boundary (`skills/spaces.py`: 308 numbers in, four stick axes and seven
+  buttons out, a default Asad can replace) and two scripts for a box
+  (`cloud/train_box.sh`, `cloud/sync.sh`).
+- Three files are Asad's to write, each a stub that says what it must do:
+  `skills/model.py` (the policy network), `skills/learn.py` (choosing
+  actions, the loss, the update) and `skills/reward.py` (the reward for one
+  step). `tests/test_asad_core.py` holds the checks they must pass (the
+  reward rises on `FakeGame`, a saved run resumes exactly) and skips them
+  until the files exist. The loop's own tests use a stand-in learner that
+  lives only in the tests.
+- Offline: `pytest tests/test_train.py tests/test_asad_core.py` gives 70
+  passed, 6 skipped (the six wait for Asad's code). The offline check's
+  "reward rises" half and the whole live check wait for his code and for a
+  bigger box, which needs his go-ahead.
+- Defaults to settle when the core exists: 20 game frames a second, 4 frames
+  per action, an update every 1,024 steps, a checkpoint every 5 minutes.
 
 ### M12. Learned movement
 
@@ -1424,6 +1450,81 @@ The warm way to Owa Daim, found and partly built (2026-12-28, later):
   foot attach judged from his footing: twelve end-to-end Owa Daim runs,
   12 arrived, no deaths, full health, no brake needed in any. The first
   clean set.
+- The evaluation is deterministic, and that hid something: on the ledge
+  code the Ja Baij walk, after six passes in a row, fails identically
+  every time (4 of 4): stuck at the edge of a shadow 41 units from the
+  shrine, five dashes of 0.1 to 0.4 units each seen at once. The traces
+  match the last pass exactly until a small climb where the new "stand
+  still after topping out" costs 2 frames. So the Guardian crossing was
+  passing on one timeline only. Asked of Codex: rest well inside cover,
+  wait there and re-survey when a dash is cut short, and give the
+  evaluation `--delay-frames` and `--repeat` so the timeline can be
+  shifted. Evaluation on that code: 6 of 10, fights 5 of 5, extras 4 of
+  4, no deaths (cold walks ended "too cold to continue" with 10 and 12
+  quarter hearts left).
+- First "Have fun" session (Haiku 5.5, low setting, new game, half a game
+  hour allowed, $0.11): 135 decisions, 528 game seconds, no deaths, no
+  damage. It picked up a sword, walked from the cave to the Oman Au
+  shrine (the first M9 session never got 200 units from the cave in two
+  hours), tried about 40 times from several sides to use the shrine's
+  terminal, which is dormant until the tower is activated, and then
+  chose `stop_playing`: "Further tries look unproductive, so I'm ending
+  the session here." The GPT session, told to make progress, named the
+  tower as its goal at once. Two short sessions, so a pilot and no more;
+  but the walking no longer decides what a session shows.
+- Second "Have fun" session, same code and same start, GPT through Codex
+  (low setting, stopped by a cap of 200 decisions at 1,396 game seconds):
+  no deaths, half a heart lost. It picked up a weapon and mushrooms, walked
+  to the tower and activated it (the first tower any model has reached
+  here), climbed down the tower's lattice by hand with `controls`, heard
+  the Old Man out, and was wading toward the shrine when the cap ended it.
+  58% of its game time went to dialogue and scenes. Side by side, on one
+  instruction: Haiku wandered, found the dormant shrine, tried it about 40
+  times and quit after 9 game minutes; GPT followed the game's own marker.
+  Neither gave "fun" as a reason for anything; GPT's stated reasons are the
+  game's objectives. One session each, so this is a pilot. `dialogue` still
+  times out on long scenes (GPT pressed + itself to skip one).
+- Water sense built (`botw/watermap.py`, reading the dump on the box):
+  the lake reads 249.09 ice water, the pond by Oman Au 171.30, dry ground
+  near zero. First live walk with it: the Korok rock walk ended "water"
+  215 units out. Two rules I had given were wrong: "the highest surface
+  within 10 units" and "water is level, spread it over lower ground"
+  between them flooded 618 cells downhill of a small ankle-deep pond on
+  the hill above the Shrine of Resurrection (looked at in screenshots:
+  the pond is real, the slope beside it is dry grass). The file itself
+  was right there. Corrected rule, with Codex: the file's own surface at
+  the cell against the real ground, plus one narrow correction at the
+  lip of a falls.
+- The guard now holds in every skill's walk: the `interact` walk that ran
+  off the lookout cliff, replayed three times from the hillside above,
+  ended at the axe with full health each time, and its result carries
+  the health accounting.
+- Corrected water rule, sprint-only cap and Guardian timing fix, checked
+  live (evaluation 18): 7 of 10 waypoints, 5 of 5 fights, 4 of 4 extras, no
+  deaths; 902 offline tests. Ja Baij passes again, and passes 7 of 7 with
+  the start delayed by 0 to 42 frames (it failed 4 of 4 before). The cause
+  of the old failure was a retreat to a point 0.17 units away that a
+  movement watchdog called blocked. Korok rock now walks round the freezing
+  lake along the ridge to the north and runs out of time 127 units short:
+  no death, but the rock stands on a causeway in that lake, so this
+  waypoint needs the causeway. Keh Namut still stops for cold; Owa Daim by
+  plain `go_to` still needs the tree felled first.
+- The same code, end to end to Owa Daim: 8 of 12 arrived (12 of 12 on the
+  code before), no deaths. With the water map switched off: 11 of 12. What
+  the 36 runs show together: on the old code the felled tree always lay
+  within 6 degrees of one line, because the walk to it always took the same
+  time. The guard in the attack's walk-in changed that time by a few
+  frames, the tree now sometimes falls 9 degrees to one side, and every
+  "could not mount the fallen trunk" is such a tree (3 of 5 of them; the
+  retries start from the same bad stance, 0.8 to the side and 30 degrees
+  off). Three more weak points showed once the timing varied: stepping off
+  the side of the trunk on the way back to the bank (one run, one heart),
+  enemies met on the far side (five runs, none before), and a ledge jump
+  that misses after such a fight (two runs). So the old 12 of 12 measured
+  two or three identical runs, not the route. Next round is about these.
+- The falls correction still paints the dry slope below two ankle-deep hill
+  ponds as shallow water (soft, so it only costs a detour). It will apply
+  to deadly water only.
 - Fall damage, measured by walking Link off real ledges with flat tops
   and landings (god mode off; `recordings/owa-wall/fall2-low.log`): falls
   of 6.9, 6.9, 13.5, 13.7, 13.8, 15.0, 15.1, 23.3 and 23.3 units cost no

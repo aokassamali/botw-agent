@@ -6,7 +6,9 @@ from collections import Counter
 
 from ..game import GameError, GameGone, GameTimeout
 from ..skills.scripted import RUNES
+from ..skills.water import WaterGrid
 from ..state import LANDMARKS, StateObserver
+from ..watermap import installed, kind_name
 
 
 _HIDDEN_NAMES = tuple(word.casefold().replace(" ", "") for word in (
@@ -284,7 +286,34 @@ def _event(event):
     return kind.replace("_", " ").capitalize() + "."
 
 
-def describe(snapshot, pouch, progress, max_stamina, events, continued, *, hidden_ids=(), held_by=None, trunks=None):
+def visible_water(game, snapshot):
+    """Report water within the local reading, whose heights are relative to Link."""
+    grid = snapshot.ground
+    if not grid or not (water := installed(game)):
+        return []
+    link = snapshot.link
+    x, y, z = link.position
+    fx, fz = link.facing_b or snapshot.camera[::2]
+    closest = {}
+    for cell, (_, kind) in WaterGrid(water, grid, offset=y, game=game).levels.items():
+        a, b = grid.point(*cell)
+        dx, dz = a - x, b - z
+        distance = math.hypot(dx, dz)
+        ahead = fx * dx + fz * dz > 0.7 * distance
+        item = distance, not ahead, dx, dz
+        if kind not in closest or item < closest[kind]:
+            closest[kind] = item
+    lines = []
+    for kind, (distance, aside, dx, dz) in sorted(closest.items(), key=lambda p: p[1]):
+        name = "freezing water" if kind == 4 else kind_name(kind)
+        bearing = compass(dx, dz)[0]
+        where = "here" if not distance else f"{round(distance, 1):g} units {bearing}" + ("" if aside else " ahead")
+        lines.append(f"{name.capitalize()} {where}.")
+    return lines
+
+
+def describe(snapshot, pouch, progress, max_stamina, events, continued, *, hidden_ids=(), held_by=None, trunks=None,
+             water=()):
     things = nearby(snapshot.things, hidden_ids)
     link = snapshot.link
     x, y, z = link.position
@@ -309,6 +338,7 @@ def describe(snapshot, pouch, progress, max_stamina, events, continued, *, hidde
                  f"Mode {link.mode}. Time {hour}.")
     if link.temperature is not None:
         lines.append(f"Air temperature: {link.temperature:.1f} ({'cold' if link.cold else 'comfortable'})")
+    lines.extend(water)
     lines.extend(_inventory(pouch))
     if items := _progress(progress):
         lines.append(items)

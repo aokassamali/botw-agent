@@ -13,6 +13,7 @@ from .guardians import GuardianWatch, SightMemory
 from .hazards import ColdExposure, Hazards, _discs
 from .planner import (CHECK_DROP, DIRECTIONS, MAX_DROP, WALK_GRADE, hits_object, low_flats,
                       plan, plan_coarse, subgoal)
+from .water import RouteWater, WaterGrid, WaterMemory
 
 
 FINE = 2.5
@@ -309,6 +310,7 @@ class Journey:
     progress: TravelProgress = field(default_factory=TravelProgress)
     walking: WalkingMemory = field(default_factory=WalkingMemory)
     exposure: ColdExposure = field(default_factory=ColdExposure)
+    water: WaterMemory = field(default_factory=WaterMemory)
 
     def matches(self, target, destination, position):
         if math.dist(position, self.position) > 6:
@@ -329,6 +331,7 @@ class Journey:
         route.failed_walls = journey.failed_walls
         route.walking = journey.walking
         route.hazards.air.exposure = journey.exposure
+        route.water.memory = journey.water
         route.watch.memory = journey.sight
         route.watch.survey(position)
         route.max_stamina = journey.max_stamina
@@ -357,7 +360,7 @@ def _indices(grid, points):
             for x, z in points}
 
 
-def _spikes(grid):
+def _spikes(grid, wet=()):
     """Thin objects can disappear between the rays of a later scan."""
     heights = grid.heights
     for j in range(1, grid.n - 1):
@@ -368,7 +371,9 @@ def _spikes(grid):
             lower = 0
             for di, dj, _ in DIRECTIONS:
                 neighbour = heights[j + dj][i + di]
-                if neighbour is not None and h - neighbour >= 2:
+                # A continuous dry causeway can be only one cell across.
+                # Its submerged neighbours aren't evidence of a thin object.
+                if neighbour is not None and h - neighbour >= 2 and (i + di, j + dj) not in wet:
                     lower += 1
             if lower >= 6:
                 yield grid.point(i, j)
@@ -498,6 +503,7 @@ class Route:
         self.avoid_enemies = avoid_enemies
         self.trace = trace
         self.hazards = Hazards(self.goal, game.config.step, arrival)
+        self.water = RouteWater(game, self.goal)
         self.watch = GuardianWatch(game, self.goal, goal_y)
         self.max_stamina = 1000
         self.shore = None
@@ -557,6 +563,8 @@ class Route:
                 samples.append(((x, y + 1.25, z), (x, y - 1.25, z)))
         if None in self._probe(samples):
             return []
+        if self.water.check(position, path):
+            return []
         return path
 
     def _measure_turns(self, position, path):
@@ -608,7 +616,24 @@ class Route:
 
     def _walking_path(self, position, target, blocked, terrain):
         fine = self.fine
-        path = _plan(plan, fine, target, blocked=blocked, **terrain)
+
+        def walkable():
+            nonlocal blocked
+            for _ in range(5):
+                path = _plan(plan, fine, target, blocked=blocked, **terrain)
+                bad = self.water.check(position, path)
+                if not bad:
+                    return path
+                if not self.watch.guards:
+                    centred = self.water.centre(fine, path)
+                    if (not self.water.check(position, centred)
+                            and not any(hits_object(a[::2], b[::2], terrain["objects"])
+                                        for a, b in zip([position, *centred], centred))):
+                        return centred
+                blocked = blocked | _indices(fine, (p[::2] for p in bad))
+            return []
+
+        path = walkable()
         # A newly sampled alternative can itself graze the lip. If the
         # only connection is narrow, keep it and lower the walking speed.
         narrow = self._measure_turns(position, path)
@@ -624,7 +649,7 @@ class Route:
                 self.clearance_refusals.extend(dict(cell=p, target=target, via=self.via, **self.turn_drops[p])
                                                for p in cells)
             blocked = blocked | avoid
-            other = _plan(plan, fine, target, blocked=blocked, **terrain)
+            other = walkable()
             if not other or math.dist(other[-1][::2], target) > math.dist(path[-1][::2], target) + 0.01:
                 break
             path = other
@@ -644,22 +669,44 @@ class Route:
             position = point
         length += math.dist((position[0], position[2]), self.goal)
         self.watch.capacity = self.max_stamina
+        water_changed = self.water.observe(snapshot.link)
         guards_changed = self.watch.observe(snapshot, interaction_frames, interrupted_at)
-        if self.hazards.update(snapshot, length) or guards_changed:
+        if self.hazards.update(snapshot, length) or guards_changed or water_changed:
             self.via = None
             return True
         return False
 
     def _ponds(self, grid):
-        if not self.hazards.avoid_ponds:
+        if self.water.map or not (self.hazards.avoid_ponds or self._cold_ponds()):
             return set()
-        return low_flats(grid) - _indices(grid, self.hazards.dry)
+        dry = _indices(grid, self.hazards.dry)
+        ponds = low_flats(grid) - dry
+        if self._cold_ponds():
+            # The low-flat test finds individual bank cells. An uneven
+            # bottom can leave a one-cell opening at the end of the bank.
+            for i, j in list(ponds):
+                for di, dj, _ in DIRECTIONS:
+                    a, b = i + di, j + dj
+                    if 0 <= a < grid.n and 0 <= b < grid.n and (a, b) not in dry:
+                        h = grid.heights[b][a]
+                        if h is not None and h < grid.heights[j][i] + 1.5:
+                            ponds.add((a, b))
+        return ponds
+
+    def _cold_ponds(self):
+        h = self.hazards
+        return bool(h.air.exposure.damage or h.air.entry or h.cold or (h.previous and h.previous.cold))
 
     def _terrain(self, grid, enemies):
-        wet = set()
-        for swim in self.swims:
-            wet.update(swim.flooded(grid))
-        discs = set()
+        ponds = self._ponds(grid)
+        if self.water.map:
+            wet, hard = self.water.mask(grid)
+            discs = hard.copy()
+        else:
+            wet = set()
+            for swim in self.swims:
+                wet.update(swim.flooded(grid))
+            discs = ponds.copy() if self._cold_ponds() else set()
         if self.avoid_enemies:
             for enemy in enemies:
                 radius = MIN_ENEMY_RADIUS if "enemy avoidance" in self.relaxed else ENEMY_RADIUS
@@ -672,18 +719,19 @@ class Route:
                     discs.update(_discs(grid, [enemy], radius))
         return dict(flooded=wet, failed_drops=self.walking.low_ground(
                         grid, self.hazards.destination, self.arrival, self.relaxed),
-                    discs=discs, max_stamina=self.max_stamina, avoid=self._ponds(grid))
+                    discs=discs, max_stamina=self.max_stamina, avoid=ponds)
 
     def swim(self, position):
         """Remember the surface and swim back toward the last dry foothold."""
         x, y, z = position
         self.via = None
         self.last_swim = x, z
-        if self.current_swim is None:
-            self.current_swim = Swim(y)
-            self.swims.append(self.current_swim)
-        self.current_swim.surface = max(y, self.current_swim.surface)
-        self.current_swim.points.add(self.last_swim)
+        if not self.water.map:
+            if self.current_swim is None:
+                self.current_swim = Swim(y)
+                self.swims.append(self.current_swim)
+            self.current_swim.surface = max(y, self.current_swim.surface)
+            self.current_swim.points.add(self.last_swim)
         if self.hazards.freezing and self.hazards.last_ground:
             return self.hazards.last_ground
         if self.shore:
@@ -696,6 +744,8 @@ class Route:
         # candidate bank when we started in water or fell too far to retrace the step.
         grid = self.game.ground(33, FINE, up=30, down=60)
         wet = _indices(grid, (p for swim in self.swims for p in swim.points))
+        if self.water.map:
+            wet.update(WaterGrid(self.water.floor, grid).levels)
         candidates = []
         for j, row in enumerate(grid.heights):
             for i, height in enumerate(row):
@@ -813,6 +863,7 @@ class Route:
         return min(options)[1] if options else self.goal
 
     def path(self, position, frame, *, enemies=()):
+        self.water.begin()
         self.margins.clear()
         self.shoulders.clear()
         self.turn_drops.clear()
@@ -833,7 +884,7 @@ class Route:
         self.wide = None
         self.obstacles = {p: end for p, end in self.obstacles.items() if end > frame}
         self.rejected = {p: end for p, end in self.rejected.items() if end > frame}
-        self.peaks = set(_spikes(fine))
+        self.peaks = set(_spikes(fine, self.water.mask(fine)[0]) if self.water.map else _spikes(fine))
         self.spikes.update((round(a), round(b)) for a, b in self.peaks)
         self.spikes = set(sorted((p for p in self.spikes if math.dist(p, position[::2]) <= 60),
                                  key=lambda p: math.dist(p, position[::2]))[:MAX_SPIKES])
@@ -843,6 +894,8 @@ class Route:
         rejected = self.rejected.copy()
         while True:
             path = self._path(position, frame, enemies, scan)
+            if self.water.check(position, path):
+                path = []
             if path or self.watch.memory.failure:
                 break
             stage = next(stages, None)
@@ -853,6 +906,8 @@ class Route:
             self.rejected = rejected.copy()
             self.relaxed.append(stage)
             self.via = None
+        if not path and self.hazards.destination == self.goal:
+            self.water.blocking = self.water.separates_goal(fine, self.arrival)
         if "objects" in self.relaxed:
             # A fresh object on this stride still merits a replan.
             self.ignored_objects = set(self.walking.objects)
@@ -872,6 +927,7 @@ class Route:
                         narrow=[p for p, safe in self.margins.items() if not safe],
                         clearance_refusals=[dict(r, retained=r["cell"] in path) for r in self.clearance_refusals],
                         via_refusals=self.via_refusals.copy(),
+                        water=self.water.samples,
                         swim=[dict(surface=s.surface, points=sorted(s.points)) for s in self.swims],
                         last_swim=self.last_swim, ice=sorted(self.hazards.ice),
                         temperature=self.hazards.previous.temperature if self.hazards.previous else None,
@@ -881,6 +937,7 @@ class Route:
                         cold_ticks=list(self.hazards.ticks), hurry=self.hazards.hurry, max_stamina=self.max_stamina,
                         enemies=enemies, avoid_enemies=self.avoid_enemies, path=path.copy(), grids=grids,
                         guardians=list(self.watch.guards), eyes=list(self.watch.guards.values()),
+                        facing_estimates=self.watch.facings,
                         exposed=sorted(p for p in self.watch.exposed_points if math.dist(p, position[::2]) <= 40),
                         guardian_chain=self.watch.memory.chain, chain_index=self.watch.memory.index,
                         searches=self.watch.memory.searches,
@@ -932,10 +989,11 @@ class Route:
         relaxed = self.relaxed
         rejected = set() if "rejected vias" in relaxed else set(self.rejected)
         terrain = self._terrain(fine, enemies)
-        if terrain["flooded"] and fine.contains(*goal) and _indices(fine, [goal]) <= terrain["flooded"]:
+        if (goal == self.goal and terrain["flooded"] and fine.contains(*goal)
+                and _indices(fine, [goal]) <= terrain["flooded"]):
             # A path ending on the bank cannot finish a walk to an
-            # underwater goal. Check for dry ground inside the tolerance
-            # before accepting another partial route around the lake.
+            # underwater goal. This test is only for the actual goal.
+            # A temporary warm foothold still needs a local escape plan.
             nearby = _discs(fine, [goal], self.arrival + FINE / math.sqrt(2), shrink=False)
             if nearby <= terrain["flooded"]:
                 return []

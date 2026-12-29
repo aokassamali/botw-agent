@@ -4,13 +4,17 @@ import heapq
 import math
 from dataclasses import dataclass
 
+from ..watermap import installed
+from .footing import RING
 from .planner import DIRECTIONS, WALK_GRADE
+from .water import Basins
 
 
 CELL = 2
 SPAN = 160
 RANGE = 60
 MAX_STEP = 6
+MARGIN = 1.5
 
 
 def cell(point):
@@ -40,6 +44,60 @@ def sight(game, guardians, points):
                 if hit is None or hit >= 0.97:
                     seen.setdefault(key, []).append(body)
     return seen
+
+
+def shelters(game, guardians, points):
+    """A place to pause needs shadow around the feet, including between grid samples."""
+    # Test at Link's standing height. A ray onto the top of an adjacent
+    # ruin would incorrectly disqualify the ground sheltered by the ruin.
+    probes = {(key, 0): point for key, point in points.items()}
+    for key, (x, y, z) in points.items():
+        for i, (dx, dz) in enumerate(RING):
+            probes[key, i + 1] = x + MARGIN * dx, y, z + MARGIN * dz
+            if i % 2 == 0:
+                probes[key, -i - 1] = x + MARGIN / 2 * dx, y, z + MARGIN / 2 * dz
+    return points.keys() - {key for key, _ in sight(game, guardians, probes)}
+
+
+def shelter_near(game, guardians, position, direction, water, *, visible, avoid=None):
+    """Find a short walk into shadow. Never cross another slit to get there."""
+    x, y, z = position
+    length = math.hypot(*direction)
+    forward = tuple(d / length for d in direction) if length else (0, 0)
+    bearings = [forward, *RING] if length else RING
+    samples = {(i, j): (x + dx * j / 2, z + dz * j / 2)
+               for i, (dx, dz) in enumerate(bearings) for j in range(1, 17)}
+    hits = game.ray_batch([((a, y + 1, b), (a, y - 1, b)) for a, b in samples.values()])
+    floor = {}
+    for (key, (a, b)), hit in zip(samples.items(), hits):
+        if hit is not None and abs(1 - 2 * hit) <= 0.6:
+            point = a, y + 1 - 2 * hit, b
+            if not water or not water.wet(*point):
+                floor[key] = point
+    seen = sight(game, guardians, floor)
+    choices = []
+    for i, (dx, dz) in enumerate(bearings):
+        if avoid and dx * avoid[0] + dz * avoid[1] > 0.9 * math.hypot(*avoid):
+            continue
+        entry = None if visible else 0
+        for j in range(1, 17):
+            if (i, j) not in floor:
+                break
+            if (i, j) in seen:
+                if entry is not None:
+                    break
+                continue
+            if entry is None:
+                entry = j
+            turn = 1 - dx * forward[0] - dz * forward[1]
+            choices.append((entry, j + 3 * turn, (i, j)))
+    choices.sort()
+    for start in range(0, len(choices), 10):
+        candidates = {key: floor[key] for _, _, key in choices[start:start + 10]}
+        safe = shelters(game, guardians, candidates)
+        if safe:
+            return next(p for key, p in candidates.items() if key in safe)
+    return None
 
 
 def _bounds(start, goal, bodies):
@@ -75,6 +133,11 @@ class Region:
         keys = [(a, b) for b in range(z0, z1 + 1, CELL) for a in range(x0, x1 + 1, CELL)]
         rays = [((a, high, b), (a, low, b)) for a, b in keys]
         heights = {p: high - hit * (high - low) for p, hit in zip(keys, game.ray_batch(rays)) if hit is not None}
+        if water := installed(game):
+            # A cover-to-cover run needs standing ground for its entire length.
+            ground = {(a // CELL, b // CELL): h for (a, b), h in heights.items()}
+            basin = Basins(water, ground, (0, 0), CELL)
+            heights = {p: h for p, h in heights.items() if not basin.wet(p[0], h, p[1])}
         points = {p: (p[0], h, p[1]) for p, h in heights.items()}
         return cls((x0, z0, x1, z1), heights, sight(game, guardians, points))
 
@@ -85,6 +148,10 @@ class Region:
 
     def point(self, p):
         return p[0], self.heights[p], p[1]
+
+    def refresh(self, game, guardians):
+        """Turning heads change the shadows, while the ground stays put."""
+        self.seen = sight(game, guardians, {p: self.point(p) for p in self.heights})
 
     def neighbours(self, p, blocked):
         x, z = p

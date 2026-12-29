@@ -7,7 +7,9 @@ from ..game import GameError
 from ..saves import MENU_FRAMES
 from ..state import Layout, LinkState, Progress, Snapshot, StateObserver
 from ..vec_env import Action
+from ..watermap import installed
 from .footing import WALK, check_step
+from .water import WaterGrid
 
 
 @dataclass
@@ -95,6 +97,9 @@ class Context:
         except GameError as exc:
             state = self._missing_state(exc)
         self.snapshot = self._read(state, reset=True)
+        self.life_before = self.last_life = self.link.life
+        self.life_lost = 0
+        self.moved = False
         if recorder is not None and recorder.frame is None:
             recorder.begin(self.snapshot)
 
@@ -157,26 +162,36 @@ class Context:
         snapshot.progress = self.progress
         return snapshot
 
-    def _check_walk(self, n, commands, timber):
+    def walking_water(self):
+        """Every skill has the local ground reading, even without a walking plan."""
+        route = getattr(self.skill, "route", None)
+        source = route.water.floor if route else installed(self.game)
+        if source and self.snapshot.ground:
+            return WaterGrid(source, self.snapshot.ground, offset=self.link.position[1], game=self.game)
+        return source
+
+    def _check_walk(self, n, commands, timber, ledge):
         """Inspect the scheduled stick and buttons while the world is still held.
 
         World steering already set the stick. Policies and player controls
         can also supply it alongside the buttons in this very batch.
         """
         controls = self.game.ask_many([*commands, "input"])[-1]
+        self.moved |= bool(controls["l.x"] or controls["l.y"])
         view = self.snapshot.camera
         for command in commands:
             if command.startswith("look ") and command.split()[1] not in ("keep", "status", "stop"):
                 yaw = math.radians(float(command.split()[1]))
                 view = math.sin(yaw), 0, math.cos(yaw)
-        drop = check_step(self.game, self.link, view, controls, n, timber=timber)
+        water = self.walking_water() if controls["l.x"] or controls["l.y"] else None
+        drop = check_step(self.game, self.link, view, controls, n, timber=timber, ledge=ledge, water=water)
         if not drop:
             return n, None, None
         right, up = controls["l.x"], controls["l.y"]
         self.walk_input = right, up
         if drop.brake:
             right = up = 0
-        else:
+        elif not drop.release_sprint:
             n = min(n, 2)
             scale = min(1, WALK / math.hypot(right, up))
             right, up = right * scale, up * scale
@@ -189,9 +204,10 @@ class Context:
         trace = getattr(self.skill, "trace", None)
         if trace:
             vx, _, vz = self.link.velocity
+            hazard = "water" if drop and drop.water else "drop"
             trace(dict(frame=self.frames, frames=n, position=self.link.position,
                        goal=self.target[::2] if self.target else None,
-                       outcome="braked at drop" if braking else "slowed at drop",
+                       outcome=("braked at " if braking else "slowed at ") + hazard,
                        measured_speed=math.hypot(vx, vz) / self.game.config.step,
                        velocity=self.link.velocity, facing=self.link.facing_b, camera=self.snapshot.camera,
                        requested_stick=self.walk_input if drop else None, brakes=self.brakes,
@@ -211,7 +227,7 @@ class Context:
         return self.advance(1, "stick l 0 0", "release b", "release x", centering=centering)
 
     def advance(self, n, *commands, menu=False, quick=False, action=None, retreat=False, centering=False,
-                replan=False, timber=False, grip=False, narrow=False, _closing=False) -> Status:
+                replan=False, timber=False, grip=False, ledge=False, narrow=False, _closing=False) -> Status:
         """The pause screen and held quick wheels have a separate, finite allowance."""
         paused = self.link.menu or quick
         if self._advanced or type(n) is not int or not 1 <= n <= (MENU_FRAMES if paused or menu else 16):
@@ -237,12 +253,15 @@ class Context:
         status = Status()
         if (self.link.mode == "ground" and not paused and not self.link.loading
                 and not self.link.event and not self.link.movie):
-            n, left, drop = self._check_walk(n, commands, timber)
+            n, left, drop = self._check_walk(n, commands, timber, ledge)
             pending = ()  # Commands were queued at the hold before reading input.
             if drop:
+                if drop.water and ("water" not in self.info
+                                   or drop.water["edge_distance"] < self.info["water"]["edge_distance"]):
+                    self.info["water"] = drop.water
                 # The climber verifies a grip and the bridge measures its
                 # mount independently. A brake cancels even those jumps.
-                cancel = {"b", "x"} if drop.brake or not (grip or timber) else {"b"}
+                cancel = {"b", "x"} if drop.brake or not (grip or timber or drop.release_sprint) else {"b"}
                 pending = (f"stick l {left[0]} {left[1]} {n}", *(f"release {key}" for key in sorted(cancel)))
                 # Record the applied input, without a cancelled sprint or jump.
                 replaced = ("stick l ", *(f"{op} {key}" for op in ("press", "hold", "release") for key in cancel))
@@ -252,8 +271,13 @@ class Context:
                     action = replace(action, left=left, buttons=self.held)
                 if drop.brake:
                     self.brakes += 1
-                    status = Status(not replan or self.brakes >= MAX_BRAKES, False, "no route",
-                                    dict(why="unsafe drop ahead", **vars(drop)))
+                    detail = dict(vars(drop))
+                    if drop.water:
+                        detail.update(why="water", nearest_dry=self.link.position)
+                    else:
+                        detail.pop("water")
+                        detail["why"] = "unsafe drop ahead"
+                    status = Status(not replan or self.brakes >= MAX_BRAKES, False, "no route", detail)
             if drop or narrow:
                 self._trace_footing(n, drop, narrow)
         try:
@@ -275,6 +299,12 @@ class Context:
             self.interaction_frames += n
         previous = self.link
         self.snapshot = self._read(state)
+        self.moved |= previous.position != self.link.position
+        life = 0 if self.link.dead else self.link.life
+        if life is not None:
+            if self.last_life is not None:
+                self.life_lost += max(0, self.last_life - life)
+            self.last_life = life
         self.skill.after_step(self, previous)
         if self.recorder is not None:
             self.recorder.step(self.snapshot, commands if action is None else action,
@@ -379,6 +409,8 @@ def run(game, skill, *, budget_frames, recorder=None, observer=None, on_event=No
             game.journey = game.tree_swing = None
             game.trunks = {}
         info = {**ctx.info, **status.info}
+        if ctx.moved:
+            info.update(life_before=ctx.life_before, life_after=ctx.last_life, life_lost=ctx.life_lost)
         if ctx.events:
             info["events"] = ctx.events
         return Result(True, status.success, status.reason, info, ctx.frames, ctx.interaction_frames, ctx.snapshot,

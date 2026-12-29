@@ -6,7 +6,8 @@ from dataclasses import dataclass, field
 
 from .. import walk
 from .base import Status
-from .guardian_map import CELL, Region, cell, sight
+from .footing import OUTER_RADIUS, RING, dangerous_drops
+from .guardian_map import CELL, MARGIN, Region, cell, shelter_near, shelters, sight
 from .planner import WALK_GRADE
 
 
@@ -19,7 +20,8 @@ BREAK_FRAMES = 40
 STRIDE = 2
 CROSSING_OVERRUN = 600  # Includes time spent in an automatic event.
 MAX_REPLANS = 3
-EDGE_FRAMES = 20
+SURVEY_INTERVAL = 30
+MAX_WAIT = 600
 # Steady flat-ground motion measured in units per control frame at the ruins.
 RUN_SPEED = 0.277
 # The measured 6.1-unit retrace took 44 frames including the turn and
@@ -122,7 +124,9 @@ class SightMemory:
     searches: int = 0
     failed_attempts: int = 0
     failed: set = field(default_factory=set)
-    nudge: tuple | None = None
+    recovering: bool = False
+    waited: int = 0
+    next_survey: int = 0
     failure: str = ""
     failed_crossing: dict | None = None
     frames: int = 0
@@ -132,7 +136,6 @@ class SightMemory:
         self.region = None
         self.chain = ()
         self.index = self.searches = self.failed_attempts = 0
-        self.nudge = None
         self.failure = ""
         self.failed.clear()
         self.failed_crossing = None
@@ -149,8 +152,7 @@ class GuardianWatch:
         self.frame = None
         self.interrupted_at = None
         self.resuming = False
-        self.visible_since = None
-        self.edge = None
+        self.seeking = False
         self.maximum = 0
         self.cover = None
         self.trail = []
@@ -179,11 +181,22 @@ class GuardianWatch:
         for body, life in bodies.items():
             if life is not None and life <= 0:
                 self.guards.pop(body, None)
-            elif group or (body not in self.guards and _near_route(body, position, self.goal)):
+            elif group or body in self.guards or _near_route(body, position, self.goal):
                 # The cannon is about four units above its owner. Match in XZ.
                 nearby = [e for e in eyes if math.dist(body[::2], e[::2]) <= 3]
                 self.guards[body] = min(nearby, key=lambda e: math.dist(e[::2], body[::2]),
                                         default=self.guards.get(body, (body[0], body[1] + 3.9, body[2])))
+
+    @property
+    def facings(self):
+        # nearby supplies positions, not the actor's yaw. This bearing is
+        # useful in a trace, but never assume a blind side behind the head.
+        directions = []
+        for body, eye in self.guards.items():
+            dx, dz = eye[0] - body[0], eye[2] - body[2]
+            d = math.hypot(dx, dz)
+            directions.append((dx / d, dz / d) if d else None)
+        return directions
 
     def _scan(self, position, radius, *, group=False):
         actors = self.game.nearby(radius, 256)["actors"]
@@ -244,8 +257,6 @@ class GuardianWatch:
             memory.frames += elapsed
             self.maximum = max(self.maximum, memory.frames)
         if self.visible:
-            if not was_visible or resumed:
-                self.visible_since = now - elapsed
             memory.hidden = 0
             if not self.returning:
                 self.trail.append(here)
@@ -361,10 +372,6 @@ class GuardianWatch:
             self._search(position, arrival)
         if m.failure:
             return []
-        if m.nudge:
-            if math.dist(position[::2], m.nudge[::2]) > 0.85:
-                return [m.nudge]
-            m.nudge = None
         if m.index >= len(m.chain):
             # The centre of the last cell can lie exactly on the arrival
             # circle. Give the braking controller a point inside it.
@@ -401,7 +408,6 @@ class GuardianWatch:
             # cell repeatedly without advancing a frame.
             m.failure = "no safe approach from cover past the Guardian"
         m.failed.add(cell(point))
-        m.nudge = None
         m.chain = ()
         m.index = 0
 
@@ -411,10 +417,6 @@ class GuardianWatch:
         m = self.memory
         if len(path) != 1 or m.index >= len(m.chain) or path[0] != m.chain[m.index]:
             return False
-        if path[0] == m.nudge:
-            # No covered sidestep around this edge. Cross the narrow slit
-            # deliberately to the very next shadow, after a full reset.
-            return True
         # Two diagonal cells can both be hidden on opposite sides of a
         # narrow slit. Check the intervening ground before walking into it.
         p = path[0]
@@ -431,7 +433,8 @@ class GuardianWatch:
             line = self.line
             ctx.skill.trace(dict(frame=ctx.frames, active_frame=ctx.frames - ctx.interaction_frames,
                                  position=ctx.link.position, outcome=outcome, guardian_sight_frames=self.frames,
-                                 cover=self.cover, dash=line.remaining() if line else [],
+                                 guardians=list(self.guards), eyes=list(self.guards.values()),
+                                 facing_estimates=self.facings, cover=self.cover, dash=line.remaining() if line else [],
                                  along=line.along if line else 0, length=line.length if line else 0,
                                  sprint=self.sprinting, **fields))
 
@@ -453,7 +456,7 @@ class GuardianWatch:
         seen = self._check(points)
         self.exits = [lengths[i] for i in range(1, len(points)) if i - 1 in seen and i not in seen]
         if not seen:
-            self.far_side = lengths[-1] / 2
+            self.far_side = max(0, lengths[-1] - 0.6)
             return 0
         if len(points) - 1 in seen:
             return math.inf
@@ -461,7 +464,10 @@ class GuardianWatch:
         # break between two slits. Arrival itself is a live sight test.
         last_entry = max(i for i in seen if i - 1 not in seen)
         self.far_side = (lengths[last_entry] + lengths[max(seen)]) / 2
-        return self.exits[-1] - lengths[max(0, min(seen) - 1)]
+        # Charge the boundary intervals conservatively. A narrow gap
+        # between shadows doesn't make the whole approach visible.
+        return sum(b - a for j, (a, b) in enumerate(zip(lengths, lengths[1:]))
+                   if j in seen or j + 1 in seen)
 
     def _record_failure(self, reason):
         line = self.line
@@ -473,11 +479,11 @@ class GuardianWatch:
             self.memory.failed_crossing = dict(reason=reason, sight_frames=self.frames,
                                                along=round(line.along, 2), length=round(line.length, 2))
 
-    def start(self, ctx, path):
+    def start(self, ctx, path, *, surveyed=False):
         """Prefer a plain run. A sprint must fund the entire line, including both ends."""
         self.refill = False
         for i, point in enumerate(path):
-            if point[::2] in self.exposed_points:
+            if (surveyed and i < len(path) - 1) or point[::2] in self.exposed_points:
                 continue
             run = path[:i + 1]
             try:
@@ -488,10 +494,35 @@ class GuardianWatch:
                 self.memory.failure = "unable to estimate time to Guardian cover"
                 self._trace(ctx, self.memory.failure)
                 return False
+            if not math.isfinite(exposure) and not self.visible:
+                # The head turned since the map was made. Don't blacklist
+                # a route because its endpoint temporarily lost cover.
+                if not surveyed:
+                    self.regroup(ctx)
+                    return True
+                return False
             available = SIGHT_LIMIT - self.frames
             sprint = exposure > available * RUN_SPEED
+            # Budget the same speed the walking guard will actually allow.
+            # A plain run needs turning clearance. Only sprinting needs
+            # six units from a cliff. Hard water still slows both speeds.
+            if not self.visible:
+                water = ctx.walking_water()
+                radii = (1.5, 3, 4.5, OUTER_RADIUS) if sprint or water else (1.5,)
+                points = [ctx.link.position, *run]
+                samples = [(p, p[0] + dx * r, p[2] + dz * r)
+                           for r in radii for p in points for dx, dz in RING]
+                wet = {}
+                drops = dangerous_drops(ctx.game.ray_batch, samples, water=water, link=ctx.link, wet=wet)
+                if wet or any(sprint or i < len(points) * len(RING) for i in drops):
+                    if not surveyed:
+                        self.block(path[0][::2])
+                    self._trace(ctx, "unsafe run near an edge")
+                    return False
             if sprint and (line.length < 4 or exposure > available * SPRINT_SPEED or required > self.capacity
                            or ctx.link.stamina is None or (self.visible and ctx.link.stamina < required)):
+                if surveyed:
+                    return False
                 self.line = line
                 self.block(path[0][::2])
                 self._record_failure("no cover within sight limit")
@@ -502,11 +533,21 @@ class GuardianWatch:
                 self.refill = True
                 return False
             self.line = line
-            self.memory.nudge = None
             self.sprinting = sprint
             self.reserve = (ctx.link.stamina or 0) * RESERVE
             self.exit_index = self.memory.index + len(run)
+            if surveyed:
+                # An extra rest beside the route or in the middle of a
+                # segment doesn't consume the next regional waypoint.
+                chain = self.memory.chain
+                if self.exit_index > len(chain) or chain[self.exit_index - 1] != run[-1]:
+                    self.exit_index -= 1
+                self.far_side = max(self.far_side, line.length - 0.5)
             self.turning = not self.visible and ctx.link.facing_b and self._sharp_turn(ctx.link)
+            if self.turning and not surveyed and not self.sheltered(ctx.link.position):
+                self.line = None
+                self.regroup(ctx)
+                return True
             self.started = self.frame
             self.samples = [(self.frame, 0)]
             self._trace(ctx, "run to cover", exposure=exposure)
@@ -521,60 +562,151 @@ class GuardianWatch:
 
     def _retreat(self, ctx, reason, **timing):
         here = ctx.link.position[::2]
-        if self.line is None:
+        unexpected = self.line is None
+        if unexpected:
             # An unexpected glimpse between covered samples is not an
             # attempt at the planned run. Measure this incursion separately
             # from the cumulative sight clock (40 hidden frames to reset).
-            self.edge = here
             self.line = RunLine(self.cover, self.trail)
             self.line.project(here)
-        else:
+        clipped = unexpected or math.dist(self.line.points[0], here) < 1
+        if not clipped:
             self._record_failure(reason)
             self.block(here, crossing=True)
             self.memory.failed.update(cell(p) for p in self.line.remaining()[:-1])
         self._trace(ctx, "retreat from Guardian", reason=reason, **timing)
         self._turn_back(here)
+        if clipped:
+            self.regroup(ctx)
 
     def _turn_back(self, here):
         self.sprinting = self.turning = False
         self.line = RunLine(here, [*reversed(self.trail[:-1]), self.cover])
         self.returning = True
+        self.seeking = False
         self.started = self.frame
         self.samples = [(self.frame, 0)]
         self.exits = [self.line.length]
 
-    def _nudge(self, ctx):
-        """Sidestep a shadow edge on verified covered ground, keeping the chain."""
+    def sheltered(self, position):
+        return bool(shelters(self.game, self.guards, {0: position}))
+
+    def _deeper(self, ctx, direction, *, avoid=None):
+        """Keep moving until the whole margin is in shadow, including on retreats."""
+        target = shelter_near(self.game, self.guards, ctx.link.position, direction,
+                              ctx.walking_water(), visible=self.visible, avoid=avoid)
+        if target is None:
+            return False
+        self.seeking = True
+        self.sprinting = self.turning = False
+        self.line = RunLine(ctx.link.position[::2], [target[::2]])
+        self.started = self.frame
+        self.samples = [(self.frame, 0)]
+        self.exits = [self.line.length]
+        return True
+
+    def regroup(self, ctx):
+        """A clipped run needs room to turn and a new survey."""
         m = self.memory
-        x, y, z = ctx.link.position
-        self._advance(ctx.link.position, tolerance=1)
-        m.nudge = None
-        if m.index >= len(m.chain) or m.chain[m.index][::2] in m.region.seen:
-            return
-        tx, ty, tz = m.chain[m.index]
-        length = math.hypot(tx - x, tz - z)
-        if not 1 <= length <= 3.5 or abs(ty - y) > WALK_GRADE * length:
-            return
-        dx, dz = (tx - x) / length, (tz - z) / length
-        # Probe short arcs to either side of the line to the next waypoint.
-        # Don't step sideways off a causeway or through a ruin.
-        candidates = []
-        for side in (1, -1, 1.5, -1.5):
-            for j in range(1, 10):
-                t = j / 10
-                offset = side * (1 - abs(2 * t - 1))
-                candidates.append((x + t * (tx - x) - dz * offset, z + t * (tz - z) + dx * offset))
-        hits = self.game.rays([((a, y + 1, b), (a, y - 1, b)) for a, b in candidates])
-        floors = {i: (a, y + 1 - 2 * h, b) for i, ((a, b), h) in enumerate(zip(candidates, hits))
-                  if h is not None and abs(1 - 2 * h) <= 0.5}
-        seen = sight(self.game, self.guards, floors)
-        options = [floors[i + 4] for i in range(0, len(candidates), 9)
-                   if all(j in floors and j not in seen for j in range(i, i + 9))]
-        if options and self.frames < SIGHT_LIMIT // 2:
-            m.nudge = max(options, key=lambda p: math.dist(self.edge, p[::2]) - math.dist(p[::2], (tx, tz)))
-        else:
-            m.nudge = m.chain[m.index]
-        self._trace(ctx, "avoid shadow edge", edge=self.edge, waypoint=m.nudge)
+        if not m.recovering:
+            m.waited = 0
+        m.recovering, m.next_survey = True, m.waited
+        m.chain, m.index = (), 0
+        x, _, z = ctx.link.position
+        a, b = self.cover or (x, z)
+        if (x, z) == (a, b):
+            a, b = 2 * x - self.goal[0], 2 * z - self.goal[1]
+        if self._deeper(ctx, (a - x, b - z)):
+            self.returning = True
+            self._trace(ctx, "move deeper into cover", margin=MARGIN)
+
+    def _survey_leg(self, ctx):
+        """Pass shallow grid samples in one motion, including slits between cells."""
+        m = self.memory
+        path = m.chain[m.index:]
+        waypoints = {}
+        midpoints = {}
+        last, distance = ctx.link.position, 0
+        for i, point in enumerate(path):
+            step = math.dist(last[::2], point[::2])
+            if abs(point[1] - last[1]) > WALK_GRADE * step:
+                break
+            distance += step
+            if distance > 34:
+                break
+            if point[::2] not in m.region.seen and distance >= 4:
+                waypoints[i] = point
+                if distance - step / 2 >= 4:
+                    midpoints[i] = tuple((u + v) / 2 for u, v in zip(last, point))
+            last = point
+        # A launch spot can fit between two 2-unit grid samples. Check
+        # those centres too, without inventing a floor across a gap.
+        hits = self.game.rays([((x, y + 1, z), (x, y - 1, z))
+                               for x, y, z in midpoints.values()]) if midpoints else ()
+        water = ctx.walking_water()
+        candidates = {(i, 1): p for i, p in waypoints.items()}
+        for (i, (x, y, z)), hit in zip(midpoints.items(), hits):
+            if hit is not None and abs(1 - 2 * hit) <= 0.5:
+                p = x, y + 1 - 2 * hit, z
+                if not water or not water.wet(*p):
+                    candidates[i, 0] = p  # midpoint precedes its waypoint
+        deep = shelters(self.game, self.guards, candidates)
+        if deep:
+            end = min(deep)
+            return (*path[:end[0]], candidates[end])
+        # A chain can follow the edge of a long shadow. Look for a short,
+        # continuously hidden extension to the side on measured ground.
+        for i, p in waypoints.items():
+            if self._check([p]):
+                continue
+            prev = path[i - 1] if i else ctx.link.position
+            direction = p[0] - prev[0], p[2] - prev[2]
+            rest = shelter_near(self.game, self.guards, p, direction, water, visible=False)
+            if rest and math.dist(p, rest) <= 3.5 and math.dist(ctx.link.position, rest) >= 2.5:
+                return (*path[:i + 1], rest)
+        # A wall climb or the goal itself may precede the next run.
+        if not candidates and (not path or path[0][::2] not in m.region.seen):
+            return ()
+        return None
+
+    def recover(self, ctx, arrival):
+        """Wait only well inside cover. Keep the wait bound across action cuts."""
+        m = self.memory
+        position = ctx.link.position
+        if not ctx.remaining:
+            return Status(True, False, "budget")
+        if m.waited >= m.next_survey:
+            self._scan(position, GROUP_RADIUS, group=True)
+            m.next_survey = m.waited + SURVEY_INTERVAL
+            if not self.guards:
+                m.recovering = False
+                return None
+            if m.region is None:
+                m.region = Region.build(self.game, position, self.goal, self.goal_y, self.guards)
+            else:
+                m.region.refresh(self.game, self.guards)
+            self.exposed_points = m.region.seen.keys()
+            m.chain, m.index, m.failure = (), 0, ""
+            self._search(position, arrival)
+            self._trace(ctx, "Guardian resurvey", waited=m.waited, reason=m.failure,
+                        guardian_chain=m.chain, searches=m.searches)
+        if not self.sheltered(position):
+            self.regroup(ctx)
+            if self.line:
+                return None
+            return Status(True, False, "no route", dict(why="no room to wait in Guardian cover"))
+        if m.chain and m.hidden >= BREAK_FRAMES:
+            run = self._survey_leg(ctx)
+            if run is not None and (not run or self.start(ctx, run, surveyed=True)):
+                m.recovering = False
+                return None
+            m.chain, m.index = (), 0  # Try again on the next survey.
+        if m.waited >= MAX_WAIT:
+            m.failure = f"no clear Guardian crossing after {MAX_WAIT} frames in cover"
+            return Status(True, False, "no route", dict(why=self.reason()))
+        n = min(STRIDE, m.next_survey - m.waited, MAX_WAIT - m.waited, ctx.remaining)
+        m.waited += n
+        return ctx.advance(n, "stick l 0 0", "release b")
 
     def _distances(self, here):
         line = self.line
@@ -604,6 +736,8 @@ class GuardianWatch:
 
     def _escape_stride(self, ctx, here):
         """Change course before losing the escape. Check every frame on a tight approach."""
+        if self.memory.recovering and self.frames >= SIGHT_LIMIT:
+            return 0
         line = self.line
         if not self.samples or self.samples[-1][0] != self.frame:
             self.samples.append((self.frame, line.along))
@@ -625,6 +759,13 @@ class GuardianWatch:
             # If even the escape is physically blocked, report it instead
             # of spending the whole sight window pushing against a wall.
             if self.frame - self.started >= 16 and self.frame - frame >= 8 and pace <= 0:
+                if self.memory.recovering and self.frames < SIGHT_LIMIT:
+                    # At a shadow boundary a turn can carry us beyond the
+                    # short return segment. Get a new bearing from the feet.
+                    dx, dz = (b - a for a, b in zip(here, line.points[-1]))
+                    if self._deeper(ctx, (dx, dz), avoid=(dx, dz)):
+                        self._trace(ctx, "change bearing into cover")
+                    return min(STRIDE, SIGHT_LIMIT - self.frames)
                 return 0
             # The only confirmed escape is already ahead.
             return 1 if forward + STRIDE >= SIGHT_LIMIT else STRIDE
@@ -647,15 +788,14 @@ class GuardianWatch:
         if self.line is None:
             self._retreat(ctx, "entered sight between covers")
         self.line.project(here)
-        if not self.visible and ctx.link.mode == "ground" and (self.returning or self.line.along >= self.far_side):
-            self._trace(ctx, "in cover")
-            if self.edge is not None:
-                if self.frame - self.visible_since < EDGE_FRAMES:
-                    self._nudge(ctx)
-                else:
-                    self.block(self.edge)
-                self.edge = None
-            elif self.returning:
+        arrived = (not self.visible and ctx.link.mode == "ground"
+                   and (self.returning or self.seeking or self.line.along >= self.far_side))
+        # Finish the move into the surveyed pocket before waiting. Stopping
+        # on the first safe reading can lose the margin on the next head turn.
+        reached = not self.seeking or self.line.length - self.line.along <= 0.2
+        if arrived and reached and self.sheltered(ctx.link.position):
+            self._trace(ctx, "in cover", margin=MARGIN)
+            if self.returning:
                 if self.memory.failed_crossing:
                     self.memory.failed_crossing["sight_frames"] = self.frames
             elif self.memory.chain:
@@ -663,9 +803,13 @@ class GuardianWatch:
                 self.memory.failed_crossing = None
                 self.advanced = True
             self.line = None
-            self.resuming = self.returning = self.sprinting = False
+            self.seeking = self.resuming = self.returning = self.sprinting = False
             ctx.crossing_deadline = None
             return None
+
+        if arrived and reached:
+            a, b = self.line.points[-2:] if self.line.length else (here, self.goal)
+            self._deeper(ctx, (b[0] - a[0], b[1] - a[1]))
 
         try:
             if self.resuming:

@@ -11,7 +11,7 @@ from botw.fake_game import fake_config
 from botw.game import Game
 from botw.players.actions import Controls
 from botw.record import Recorder, load_run
-from botw.skills import go_to, run
+from botw.skills import go_to, interact, run
 from botw.skills.base import Context, Skill
 from botw.skills.navigation import Route
 from botw.state import StateObserver
@@ -32,8 +32,8 @@ def bank(root, edge, drop=80):
 def test_sprint_on_a_slope_beside_eight_unit_steps(tmp_path):
     # On the south side of the route the hillside drops eight units at
     # a time, starting a single unit from the walking line.
-    raster = dict(x0=-5, z0=-10, spacing=0.5,
-                  heights=[[i / 50 - 8 * ((j >= 2) + (j >= 5)) for i in range(-10, 51)]
+    raster = dict(x0=-10, z0=-10, spacing=0.5,
+                  heights=[[i / 50 - 8 * ((j >= 2) + (j >= 5)) for i in range(-20, 61)]
                            for j in range(-20, 21)])
     trace = []
     with scene(tmp_path, (0, 0, 0), [], ledge_floor=raster) as game, Recorder(tmp_path, {}) as log:
@@ -111,13 +111,28 @@ def test_raw_sprint_orders_slow_then_stop_at_cliff(tmp_path):
     rows = load_run(log.run_dir)["steps"]
     assert rows[0]["position"][0] == pytest.approx(4 * 0.404)
     assert all(r["mode"] == "ground" for r in rows)
-    near = [r for r in rows if r["position"][0] > 7]
-    assert near and all(0 <= r["velocity"][0] / 30 <= 0.0791 and not r["sprinting"] for r in near)
+    near = [r for r in rows if r["position"][0] >= 4]
+    assert near and all(not r["sprinting"] for r in near)
+    assert all(r["velocity"][0] / 30 == pytest.approx(0.277) for r in near[:-1])
     assert "release b" in rows[-1]["action"]
     assert trace[-1]["outcome"] == "braked at drop"
     assert trace[-1]["drop"] == pytest.approx(25)
-    assert trace[-1]["measured_speed"] == pytest.approx(0.079)
+    assert trace[-1]["measured_speed"] == pytest.approx(0.277)
     assert trace[-1]["slowed_frames"] == sum(t["frames"] for t in trace[:-1]) > 0
+
+
+@pytest.mark.parametrize("phase", [{}, {"timber": True}, {"ledge": True}])
+def test_non_sprint_keeps_the_measured_stick_beside_a_cliff_but_brakes_into_it(tmp_path, phase):
+    for stick, brake in [("0 0.6", False), ("-0.6 0", True)]:
+        with bank(tmp_path, 0.65, drop=25) as game:
+            game.step(0)
+            ctx = Context(game, 80, StateObserver(), None, Skill())
+            ctx.snapshot = ctx._read(game.state())
+            status = ctx.advance(2, f"stick l {stick} 2", "release b", **phase)
+            assert status.done == brake
+            assert game.pos()["x"] == pytest.approx(0)
+            assert game.pos()["z"] == pytest.approx(0 if brake else 2 * 0.110)
+            assert ctx.slowed_frames == 0
 
 
 def test_low_rock_before_drop_does_not_count_as_a_wall(tmp_path):
@@ -158,8 +173,8 @@ def test_unchecked_sprint_plan_is_braked_and_edge_marked(tmp_path, ignores_edge)
 
 def test_velocity_brake_replans_from_stopped_feet_away_from_drop(tmp_path):
     # The plan leads west, but Link is moving east at the first hold.
-    game = scene(tmp_path, (0, 0, 0), [[-80, -80, -50, 3.8, 0, 50]],
-                 shoves=[[-1, 3.75, 8, 0.36, 0]])
+    game = scene(tmp_path, (0, 0, 0), [[-80, -80, -50, 7, 0, 50]],
+                 shoves=[[-1, 6.75, 8, 0.56, 0]])
     trace = []
     with game, Recorder(tmp_path, {}) as log:
         game.data("set god_mode false")
@@ -180,6 +195,7 @@ def test_velocity_brake_replans_from_stopped_feet_away_from_drop(tmp_path):
 @pytest.mark.parametrize("bad_plans", [2, 5])
 def test_brake_replans_away_from_drop_but_limits_bad_plans_per_call(tmp_path, bad_plans):
     plans = []
+    trace = []
 
     def plan(route, position, frame, **kw):
         plans.append(position)
@@ -187,13 +203,19 @@ def test_brake_replans_away_from_drop_but_limits_bad_plans_per_call(tmp_path, ba
 
     with bank(tmp_path, 3.8, drop=25) as game, patch.object(Route, "path", plan):
         game.data("set god_mode false")
-        result = run(game, go_to(-15, 0), budget_frames=150)
+        skill = go_to(-15, 0)
+        skill.trace = trace.append
+        result = run(game, skill, budget_frames=150)
     assert result.info["brakes"] == bad_plans and result.snapshot.link.life == 12
     assert all(p == (0, 0, 0) for p in plans[:bad_plans])
     if bad_plans == 5:
         assert result.reason == "no route" and result.info["why"] == "unsafe drop ahead"
         assert result.info["distance"] == pytest.approx(15 + result.snapshot.link.position[0])
-        assert result.info["edge_distance"] == 4
+        # The approach can now advance at a plain run before the fifth
+        # bad plan. Edge distance is measured from the braking position.
+        brake = next(t for t in reversed(trace) if t.get("outcome") == "braked at drop")
+        assert 3.8 <= brake["edge"][0] < 4.31
+        assert result.info["edge_distance"] == pytest.approx(brake["edge"][0] - brake["position"][0])
     else:
         assert result.success
 
@@ -303,3 +325,50 @@ def test_cave_exit_passes_thin_object_without_sprinting_at_the_lip(tmp_path, sta
         if speed > 0.08:
             a, b = x + 3 * dx / (30 * speed), z + 3 * dz / (30 * speed)
             assert a <= -1009.8 or b >= cliff(a), (x, z, a, b)
+
+
+def test_interact_axe_sprint_turn_at_lookout_stays_on_the_upper_bank(tmp_path):
+    # Approximate the bend at the lookout. The path starts east and
+    # turns through 120 degrees towards a bank 27 units lower.
+    start = (-992, 236, 1855)
+    lip_x, lip_z = -982, 1853
+    raster = dict(x0=-1002, z0=1840, spacing=0.5, heights=[
+        [236 - (i - 20) / 16 - (27 if i >= 40 and j < 26 else 0) for i in range(80)]
+        for j in range(60)])
+    axe = ("Weapon_Lsword_032", -978, 208, 1793)
+    trace = []
+
+    def turn(route, position, frame, **kw):
+        # Even a bad plan which misses the height break must be safe.
+        return [(-976, 235, 1855), (-980, 235, 1847)] if position[0] < -977 else [(-980, 235, 1847)]
+
+    with scene(tmp_path, start, [], ledge_floor=raster, actors=[axe]) as game, Recorder(tmp_path, {}) as log, \
+            patch.object(Route, "path", turn):
+        game.data("set god_mode false")
+        skill = interact(1)
+        skill.trace = trace.append
+        result = run(game, skill, budget_frames=400, recorder=log)
+        assert result.reason == "no route" and result.info["why"] == "unsafe drop ahead", result.info
+        assert result.info["life_before"] == result.info["life_after"] == 12 and result.info["life_lost"] == 0
+    rows = load_run(log.run_dir)["steps"]
+    assert rows[0]["sprinting"] and any(t.get("outcome") == "braked at drop" for t in trace)
+    assert all(r["mode"] == "ground" and r["position"][1] >= 233 for r in rows)
+    for row in rows:
+        x, _, z = row["position"]
+        if math.hypot(max(0, lip_x - x), max(0, z - lip_z)) <= 6:
+            assert not row["sprinting"] and math.hypot(*row["velocity"][::2]) / 30 <= 0.278
+
+
+def test_interact_reports_health_loss_during_approach(tmp_path):
+    class Hit(StateObserver):
+        def read(self, game, **kwargs):
+            snapshot = super().read(game, **kwargs)
+            if snapshot.link.position[0] >= 3 and snapshot.link.life == 12:
+                game.data("life 5")
+            return snapshot
+
+    with scene(tmp_path, (0, 0, 0), [[-90, -80, -90, 90, 0, 90]],
+               actors=[("Weapon_Lsword_032", 40, 0, 0)]) as game:
+        result = run(game, interact(1), budget_frames=50, observer=Hit())
+    assert result.reason == "budget"
+    assert (result.info["life_before"], result.info["life_after"], result.info["life_lost"]) == (12, 5, 7)

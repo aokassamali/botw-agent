@@ -629,6 +629,8 @@ class FakeGame:
             elif count and now >= self._world_at and (self.held or self.play_frames):
                 right, up, _ = self.sticks.get("l", (0, 0, 0))
                 self.wall.frame(*_motion(self.yaw, right, up), right, up)
+                if self.wall.lakes:
+                    self.wall.check_water()
                 if self.wall.guardians:
                     self.wall.watch_link()
         elif now >= self._world_at and "l" in self.sticks:
@@ -836,6 +838,8 @@ class FakeGame:
         flags = bytearray(16)
         if dead:
             flags[5] = 1
+        elif self.wall and self.wall.wet_frames:
+            flags[1] = 4
         elif self.practice.scene == "pond" and self.practice.height(self.x, self.z) < 0:
             flags[1] = 4
         elif not self.in_story and not self.practice.scene and not self.wall and self.z < -20:

@@ -314,6 +314,7 @@ def select(ctx, route, path, requested):
         yield ctx.advance(12, "stick l 0 0", "release b")
         observe(ctx.game, ctx.link, ctx.snapshot.things)
     choices = []
+    water_blocked = False
     for trunk in records:
         ridge = trunk.survey(ctx.game, ctx.link.game_frame)
         if not ridge or not ridge.bridge:
@@ -328,10 +329,17 @@ def select(ctx, route, path, requested):
         crossing = Crossing(trunk, reverse)
         if not crossing.run_up(ctx.game, ctx.link.position):
             continue
+        # A narrow log doesn't provide the required shore clearance
+        # over lethal water. Check the entire span before mounting.
+        if route.water.check(crossing.start, [crossing.end]):
+            water_blocked = True
+            continue
         cost = math.dist(here, crossing.stage) + math.dist(crossing.end[::2], goal)
         choices.append((cost, crossing))
     if choices:
         return min(choices, key=lambda pair: pair[0])[1]
+    if water_blocked and (requested or partial):
+        return _refuse("water", water=route.water.memory.edge, nearest_dry=route.water.memory.nearest_dry)
     local = any(math.dist(t.position, ctx.link.position) < 24 for t in records)
     if requested or (partial and drop and distance <= 40 and local):
         return _refuse("no fallen trunk spans the gap")

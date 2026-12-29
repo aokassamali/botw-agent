@@ -11,8 +11,10 @@ unlisted_trees hides the scenery pines from nearby while retaining object collis
 objects supplies additional boxes seen only by object rays.
 run_physics defaults on for Guardian scenes. It models the measured speeds,
 steering carry, sprint fatigue and the slow recovery after exhausting the wheel.
+guardian_turn moves the cannon around the body with the given radius and period in frames.
 coast adds the measured stick response and six frames of travel after release.
 mantle_carry is a one-off horizontal coast [dx,dz] on the first top-out.
+lakes are [xmin,zmin,xmax,zmax,surface,kind] rectangles, invisible to ground and rays.
 shoves supplies external motion after input, [xmin,xmax,frames,dx,dz] in world units per frame.
 walk_inertia is the fraction of walking velocity carried into the next frame.
 ravine_return optionally supplies a rim position and event duration after a deep fall.
@@ -109,7 +111,7 @@ class Wall:
                  attach_frames=1, jump_misses=0, trunk_length=19, trunk_width=1.2, trunk_direction=(1, 0),
                  settle_frames=0, walk_inertia=0,
                  ledge_floor=None, unlisted_trees=False, run_physics=None, guardian_demo=None, ravine_return=None,
-                 objects=(), coast=False, shoves=(), mantle_carry=None):
+                 objects=(), coast=False, shoves=(), mantle_carry=None, lakes=(), guardian_turn=None):
         self.game = game
         self.floor = floor
         self.ledge_floor = ledge_floor
@@ -118,6 +120,7 @@ class Wall:
         self.shoves = shoves
         self.coast = coast or bool(mantle_carry)
         self.mantle_carry = mantle_carry
+        self.lakes = lakes
         self.boxes = [b for b in boxes if len(b) == 6]
         self.slabs = [_Slab(b) for b in boxes if len(b) != 6]
         self.lip_offset = lip_offset
@@ -126,6 +129,9 @@ class Wall:
         self.actors = []
         self.guardians = []
         self.guardian_demo = guardian_demo
+        self.guardian_turn = guardian_turn
+        self.turn_frame = 0
+        self.cannons = {}
         self.ravine_return = ravine_return
         self.demo_played = False
         self.demo_left = 0
@@ -149,6 +155,8 @@ class Wall:
                     self.actors.append((name, *parts[0], None))
                 if name == "GuardianBeamCannon":
                     self.eyes[i] = min(parts, key=lambda p: math.hypot(p[0] - x, p[2] - z))
+                    self.cannons[i] = next(j for j, actor in enumerate(self.actors)
+                                           if actor[0] == name and actor[1:4] == self.eyes[i])
         self.ids = list(range(1, len(self.actors) + 1))
         self.next_id = len(self.ids) + 1
         self.trunk_length = trunk_length
@@ -165,6 +173,7 @@ class Wall:
         self.reset(stamina)
 
     def reset(self, stamina=1000):
+        self.wet_frames = 0
         self.exposure = {i: 0 for i in self.guardians}
         self.hidden = {i: 40 for i in self.guardians}
         self.stamina = stamina
@@ -265,6 +274,17 @@ class Wall:
     def watch_link(self):
         """An optional once-only wake-up scene freezes Link and the shot clock."""
         g = self.game
+        if self.guardian_turn:
+            # The cannon and the actual origin of sight turn together, even
+            # during neutral input before a trial starts.
+            self.turn_frame += 1
+            angle = math.tau * self.turn_frame / self.guardian_turn["period"]
+            radius = self.guardian_turn["radius"]
+            for i, part in self.cannons.items():
+                _, x, _, z, _ = self.actors[i]
+                eye = x + radius * math.cos(angle), self.eyes[i][1], z + radius * math.sin(angle)
+                self.eyes[i] = eye
+                self.actors[part] = ("GuardianBeamCannon", *eye, None)
         if self.guardian_demo and not self.demo_played:
             if math.dist((g.x, g.z), self.guardian_demo["at"]) <= 0.3:
                 self.demo_played = True
@@ -535,6 +555,16 @@ class Wall:
         else:
             speed *= strength
         return x * speed, z * speed
+
+    def check_water(self):
+        g = self.game
+        for x0, z0, x1, z1, surface, kind in self.lakes:
+            if x0 <= g.x <= x1 and z0 <= g.z <= z1 and g.y < surface - 0.4:
+                self.wet_frames += 1
+                if kind in (2, 3, 4) and self.wet_frames % 8 == 0 and g.settings.get("god_mode") != "true":
+                    g.life = max(0, g.life - 2)
+                return
+        self.wet_frames = 0
 
     def frame(self, dx, dz, right, up):
         g = self.game

@@ -283,6 +283,9 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
         return True
 
     def blocked(reason):
+        if route.water.blocking:
+            memory = route.water.memory
+            return _fail("no route", why="water", water=memory.edge, nearest_dry=memory.nearest_dry)
         if blocker and reason == "no route":
             return _fail(reason, why="object blocking the path", object=blocker)
         if air.failed or (not air.can_enter and route.fine and air.blocked(route.fine)):
@@ -379,6 +382,18 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
                 if status.done:
                     return status
                 yield status
+                continue
+        if watch.memory.recovering and mode == "ground":
+            path.clear()
+            route.via = None
+            anchor, check = ctx.link.position, frame
+            status = watch.recover(ctx, arrival)
+            if status is not None:
+                if status.done:
+                    return status
+                yield status
+                continue
+            if watch.line:
                 continue
         if remember:
             progress = ctx.game.journey.progress
@@ -579,13 +594,18 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
 
         while path:
             tolerance = 0.1 if watch.target_seen and len(path) == 1 else 0.9
-            if route.near_edge(ctx.link.position, path):
-                tolerance = min(tolerance, 0.25)
+            if route.near_edge(ctx.link.position, path) or route.water.intercept:
+                tolerance = min(tolerance, 0.15 if route.water.intercept else 0.25)
             if math.hypot(path[0][0] - px, path[0][2] - pz) >= tolerance:
                 break
             path.pop(0)
         wrong_level = close and not arrived and hazards.destination == route.goal and not air.entry
-        replan = not path or frame - planned >= 30 or (route.via and frame >= route.scan_at)
+        # A moving 2.5-unit lattice can lose a one-cell causeway at
+        # the next hold. Keep a checked dry path to the goal while it
+        # remains clear. The stride guard still probes on every step.
+        dry_path = (path and route.water.intercept and not route.via and not hazards.active and not watch.guards
+                    and not hazards.nearby_enemy and math.dist(path[-1][::2], route.goal) <= arrival)
+        replan = not path or (not dry_path and frame - planned >= 30) or (route.via and frame >= route.scan_at)
         if wrong_level and not any(abs(y - h) < abs(y - py) for _, h, _ in path):
             replan = True
         if replan:
@@ -633,12 +653,18 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
                 if not ctx.remaining and not watch.visible:
                     return _fail("budget")
                 if not watch.visible and watch.memory.hidden < BREAK_FRAMES:
+                    if not watch.sheltered(ctx.link.position):
+                        watch.regroup(ctx)
+                        continue
                     n = min(8, BREAK_FRAMES - watch.memory.hidden)
                     yield ctx.advance(n, "stick l 0 0", "release b")
                     continue
                 if watch.start(ctx, path):
                     continue
                 if watch.refill:
+                    if not watch.sheltered(ctx.link.position):
+                        watch.regroup(ctx)
+                        continue
                     yield ctx.advance(8, "stick l 0 0", "release b")
                     continue
                 if path and not watch.visible and path[0][::2] in watch.memory.failed:
@@ -649,6 +675,8 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
                 return _fail("no route", why=watch.reason())
             if not path:
                 return blocked("no route")
+        if not path and route.water.blocking and mode == "ground":
+            return blocked("no route")
         approach, rise = climb_ahead(ctx.link.position, path)
         if (replan and mode == "ground" and not watch.guards and not air.entry and hazards.destination == route.goal
                 and not (wrong_level and y < py)
@@ -718,7 +746,7 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
             # Keep running through turns. Shorten only the final push.
             n = min(n, max(1, math.ceil(distance / air.speed)))
             strength = min(1.0, max(0.45, distance / (n * air.speed)))
-        narrow = route.near_edge(ctx.link.position, path)
+        narrow = route.near_edge(ctx.link.position, path) or route.water.near(ctx.link.position)
         if last_brake:
             # A turn or residual velocity can trigger a brake even when
             # the new aim leads away. Walk the first step out of danger.
@@ -748,10 +776,11 @@ def _navigate(ctx, x, z, y, arrival, *, npc=False, avoid_enemies=False, height_t
         if step.info.get("brake"):
             ex, ey, ez = step.info["edge"]
             edge = round(ex * 4) / 4, ey, round(ez * 4) / 4
-            route.walking.edges[edge] = step.info["drop"]
-            if route.trace:
-                route.trace(dict(position=origin, frame=frame, goal=route.goal, outcome="remembered edge",
-                                 aim=(ax, az), edge=edge, drop=step.info["drop"]))
+            if not step.info.get("water"):
+                route.walking.edges[edge] = step.info["drop"]
+                if route.trace:
+                    route.trace(dict(position=origin, frame=frame, goal=route.goal, outcome="remembered edge",
+                                     aim=(ax, az), edge=edge, drop=step.info["drop"]))
             # Stop early only for a repeated plan straight across the
             # drop to a goal beyond it. Other headings get fresh scans.
             if last_brake == edge and _beyond_drop(origin, route.goal, edge) and not retreat_once():
@@ -871,6 +900,17 @@ class GoTo(Scripted):
     def finish(self, ctx, status):
         _record_life(ctx)
         ctx.info["brakes"] = ctx.brakes
+        if getattr(self, "route", None):
+            memory = self.route.water.memory
+            self.route.water.observe(ctx.link)
+            if "water" in ctx.info:
+                memory.note(**ctx.info["water"])
+            if memory.edge:
+                ctx.info["water"] = memory.edge
+                if "water" in status.info:
+                    status.info["water"] = memory.edge
+            if status.info.get("why") == "water" and memory.nearest_dry:
+                status.info["nearest_dry"] = memory.nearest_dry
         if status.info.get("brake"):
             status.info["edge_distance"] = status.info.pop("distance")
         ctx.info.setdefault("cold_damage", 0)
@@ -912,7 +952,7 @@ class GoTo(Scripted):
             status.info["why"] = status.info["wall"]
         arrival = self.args["arrival"]
         if (status.reason == "no route" and "landing" not in status.info
-                and status.info.get("why") not in ("enemy nearby", "hurt", "no progress") and distance <= arrival
+                and status.info.get("why") not in ("enemy nearby", "hurt", "no progress", "water") and distance <= arrival
                 and height is not None and abs(height) > arrival):
             direction = "above" if height > 0 else "below"
             why = f"target is {round(abs(height), 1):g} {direction}, no way found from here"

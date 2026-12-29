@@ -12,7 +12,10 @@ import time
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
+
+from .watermap import WaterMap
 
 
 class GameError(Exception):
@@ -369,6 +372,10 @@ class Game:
         self.load_wait = None
         self._from_save = False
         self._started = None
+
+    @cached_property
+    def watermap(self):
+        return WaterMap(self.config.root)
 
     def alive(self):
         return self.proc is not None and self.proc.poll() is None

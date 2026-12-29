@@ -213,6 +213,7 @@ class Climber:
         top = max(old.top, fresh.top) if fresh else old.top
         normal = normal or (fresh.fx, fresh.fz)
         wall = Wall(ctx.game, position[0], position[2], *normal, top, old.reach)
+        wall.water = old.water
 
         def convert(p):
             return replace(wall.local(old.centre(p)), patch_size=p.patch_size)
@@ -302,7 +303,7 @@ class Climber:
 
     def _advance(self, ctx, frames, *commands, jump=False):
         since = ctx.link.game_frame
-        step = ctx.advance(frames, *commands, centering=self.center is not None, grip=jump, replan=True)
+        step = ctx.advance(frames, *commands, centering=self.center is not None, grip=jump, ledge=True, replan=True)
         if step.info.get("brake"):
             self.settle_since = since
             self.brake_edge = step.info["edge"]

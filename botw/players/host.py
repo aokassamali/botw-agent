@@ -25,7 +25,7 @@ from ..skills.eval import start_game
 from ..state import Progress, transition_snapshot
 from .actions import PLAYER_SKILLS, SCHEMAS, player_skills
 from .base import HISTORY_SIZE, NOTEBOOK_SIZE, remember, validate_action
-from .observation import PlayerObserver, compass, describe, nearby, owned_runes, pouch_counts
+from .observation import PlayerObserver, compass, describe, nearby, owned_runes, pouch_counts, visible_water
 
 
 def _image(path):
@@ -145,7 +145,8 @@ class Session:
             self.progress = Progress.read(self.game, self.progress, position=link.position)
         self.max_stamina = max(self.max_stamina, link.stamina or 0)
         text = describe(self.snapshot, self.pouch, self.progress, self.max_stamina, self.events, self.continued,
-                        hidden_ids=self.observer.hidden, held_by=self.observer.held_by, trunks=trunks)
+                        hidden_ids=self.observer.hidden, held_by=self.observer.held_by, trunks=trunks,
+                        water=visible_water(self.game, self.snapshot))
         # The act reply includes the next observation before the previous decision is logged.
         self._hidden.pop(self.decisions - 1, None)
         hidden = []

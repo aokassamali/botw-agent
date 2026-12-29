@@ -2,6 +2,7 @@
 
 import json
 import math
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -23,16 +24,17 @@ MOSS = "Enemy_Guardian_A_Fixed_Moss"
 GUARD = (MOSS, 0, 0, -20)
 
 
-def scene(root, *, opening=3, detour=False, start=(-15, 0, 0), actors=(GUARD,), speed=1, **options):
+def scene(root, *, opening=3, detour=False, start=(-15, 0, 0), actors=(GUARD,), speed=1, drop=14, **options):
     # The opening halfway to the path gives a six-unit patch of sight on z=0.
     # A narrow causeway rules out going around. In the detour scene a third
     # wall casts a shadow behind the opening on a much larger piece of ground.
+    # A 14-unit bank rules out a detour but still allows a sprint.
     boxes = [] if detour else [[-100, -70, -3, 100, 0, 3]]
     if opening is not None:
         boxes.extend([[-100, 0, -10, -opening / 2, 6, -9.9], [opening / 2, 0, -10, 100, 6, -9.9]])
     if detour:
         boxes.append([-5, 0, 2, 5, 6, 3])
-    wall = dict(start=start, floor=0 if detour else -70, boxes=boxes, actors=actors, **options)
+    wall = dict(start=start, floor=0 if detour else -drop, boxes=boxes, actors=actors, **options)
     return Game(fake_config(root, step=30, extra_env=dict(BOTW_FAKE_WALL=json.dumps(wall),
                                                          BOTW_FAKE_STEP_SPEED_SCALE=str(speed))))
 
@@ -157,7 +159,7 @@ def test_pursuit_keeps_going_when_link_passes_to_one_side(tmp_path):
         assert not any(r["sprinting"] for r in rows)
 
 
-def test_short_retreat_brakes_and_stops_at_first_shadow_even_across_budget(tmp_path):
+def test_short_retreat_brakes_and_reaches_deep_shadow_even_across_budget(tmp_path):
     steer = walk.steer_toward
     returning = []
 
@@ -175,6 +177,7 @@ def test_short_retreat_brakes_and_stops_at_first_shadow_even_across_budget(tmp_p
         _, retreat, back = [t for t in trace if "outcome" in t]
         assert retreat["outcome"] == "retreat from Guardian" and back["outcome"] == "in cover"
         assert retreat["frame"] < 45 < back["frame"] == result.frames
+        assert back["position"][0] < -8.4 and back["margin"] >= 1.5
         assert 1.5 < returning[0][0] < 2 and all(s < 1 for _, s in returning)
         assert not any(r["sprinting"] for r in rows)
         assert result.info["guardian_crossing"]["sight_frames"] == result.info["guardian_sight_frames"] < 32
@@ -192,9 +195,10 @@ def test_slowdown_past_halfway_takes_the_nearer_forward_shadow(tmp_path):
     with scene(tmp_path, opening=7) as game, patch.object(walk, "steer_toward", slow_finish):
         result, rows, trace = journey(tmp_path, game, budget=95)
         assert result.reason == "budget" and 75 <= result.info["guardian_sight_frames"] <= 80
-        assert result.snapshot.link.position[0] > 6.9
+        assert result.snapshot.link.position[0] > 8
         assert [t["outcome"] for t in trace if "outcome" in t] == ["run to cover", "in cover"]
-        assert all(r["frames"] == 1 and not r["sprinting"] for r in rows[-6:])
+        last_open = [r for r in rows if 5 < r["position"][0] < 6.9][-6:]
+        assert len(last_open) == 6 and all(r["frames"] == 1 and not r["sprinting"] for r in last_open)
         assert run(game, wait(110), budget_frames=110).success
 
 
@@ -338,7 +342,7 @@ def test_world_read_pause_is_bounded_and_other_read_errors_propagate(tmp_path):
             run(game, wait(1), budget_frames=5)
 
 
-def test_four_edge_pokes_leave_the_planned_crossing_and_retries_intact(tmp_path):
+def test_four_slits_are_crossed_from_margin_instead_of_four_edge_pokes(tmp_path):
     # Four slits between the regional samples, then a planned six-unit gap.
     boxes = [[-100, -70, -1.8, 100, 0, 1.8]]
     left = -100
@@ -346,19 +350,25 @@ def test_four_edge_pokes_leave_the_planned_crossing_and_retries_intact(tmp_path)
         boxes.append([left, 0, -10, x / 2 - 0.21, 6, -9.97])
         left = x / 2 + 0.21
     boxes.extend([[left, 0, -10, -1.5, 6, -9.97], [1.5, 0, -10, 100, 6, -9.97]])
-    wall = dict(start=(-20, 0, 0), floor=-70, boxes=boxes, actors=[GUARD])
+    wall = dict(start=(-20, 0, 0), floor=-14, boxes=boxes, actors=[GUARD])
     with Game(fake_config(tmp_path, step=30, extra_env=dict(BOTW_FAKE_WALL=json.dumps(wall)))) as game:
         result, _, trace = journey(tmp_path, game)
         assert result.success and result.snapshot.link.life == 12
-        pokes = [t for t in trace if t.get("outcome") == "avoid shadow edge"]
-        assert len(pokes) == 4 and all(t["guardian_sight_frames"] < 20 for t in pokes)
-        assert any(t.get("outcome") == "run to cover" and t["exposure"] > 5 for t in trace)
+        retreats = [t for t in trace if t.get("outcome") == "retreat from Guardian"]
+        assert len(retreats) == 1 and 0 < retreats[0]["length"] < 0.5
+        deeper, rest, fresh = [t for t in trace if "outcome" in t][1:4]
+        assert deeper["outcome"] == "move deeper into cover" and deeper["length"] > 1.5
+        assert rest["outcome"] == "in cover" and rest["position"][0] < -18.7
+        assert fresh["outcome"] == "Guardian resurvey" and fresh["position"] == rest["position"]
+        dash, = [t for t in trace if t.get("outcome") == "run to cover"]
+        assert dash["guardian_sight_frames"] == 0 and dash["length"] > 22
+        assert 9 < dash["exposure"] < 11  # four narrow slits and a six-unit opening
         memory = game.journey.sight
-        assert memory.searches == 1 and not memory.failed_attempts and not memory.failed
+        assert memory.searches > 1 and not memory.failed_attempts and not memory.failed
         assert "guardian_crossing" not in result.info
 
 
-def test_brief_pokes_accumulate_sight_but_each_gets_a_local_sidestep(tmp_path):
+def test_brief_pokes_get_fresh_surveys_and_a_full_sight_reset(tmp_path):
     check = GuardianWatch._check
     flashes = 0
 
@@ -372,11 +382,70 @@ def test_brief_pokes_accumulate_sight_but_each_gets_a_local_sidestep(tmp_path):
         return seen
 
     with scene(tmp_path) as game, patch.object(GuardianWatch, "_check", shadow_edge):
-        result, rows, trace = journey(tmp_path, game)
-        nudges = [t for t in trace if t.get("outcome") == "avoid shadow edge"]
-        assert result.success and len(nudges) == 6 and nudges[-1]["guardian_sight_frames"] > 20
-        assert max(abs(r["position"][2]) for r in rows) > 1
-        assert game.journey.sight.searches == 1 and not game.journey.sight.failed_attempts
+        result, _, trace = journey(tmp_path, game)
+        recoveries = [t for t in trace if t.get("outcome") == "move deeper into cover"]
+        assert result.success and flashes == len(recoveries) == 6
+        assert all(t["guardian_sight_frames"] == 0 for t in trace if t.get("outcome") == "run to cover")
+        assert game.journey.sight.searches >= 7 and not game.journey.sight.failed_attempts
+
+
+@pytest.mark.parametrize("opens_after", [90, None])
+def test_live_shadow_edge_remeasures_from_depth_across_action_cuts(tmp_path, opens_after):
+    # Link steps 0.17 into a slit that falls between the regional samples.
+    # His last invisible position is much too close to be a steering target.
+    boxes = [[-100, -70, -1.8, 100, 0, 1.8], [-100, 0, -10, -8.71, 6, -9.97],
+             [-8.29, 0, -10, -1.5, 6, -9.97], [1.5, 0, -10, 100, 6, -9.97]]
+    wall = dict(start=(-17.55, 0, 0), floor=-14, boxes=boxes, actors=[GUARD],
+                guardian_turn=dict(radius=0.15, period=95))
+    env = dict(BOTW_FAKE_WALL=json.dumps(wall), BOTW_FAKE_STEP_SPEED_SCALE="0.5")
+    search = Region.search
+    steer = walk.steer_toward
+    held = 0
+
+    def pinned_turn(game, x, z, **options):
+        nonlocal held
+        if opens_after and x < game.pos()["x"] and held < 16:
+            # The old "unable to reach cover" test fired at this point.
+            held += options["frames"]
+            options["strength"] = 0
+        steer(game, x, z, **options)
+
+    def blocked(region, *args, **kwargs):
+        # Keep the onward route closed during the first few fresh surveys.
+        m = game.journey.sight
+        if m.recovering and (opens_after is None or m.waited < opens_after):
+            return (), math.inf
+        return search(region, *args, **kwargs)
+
+    with Game(fake_config(tmp_path, step=30, extra_env=env)) as game, patch.object(Region, "search", blocked), \
+            patch.object(walk, "steer_toward", pinned_turn):
+        game.data("set god_mode false")
+        trace = []
+        maximum = 0
+        for budget in (65, 300, 500):
+            skill = go_to(15, 0, 0, arrival=1)
+            skill.trace = trace.append
+            result = run(game, skill, budget_frames=budget)
+            maximum = max(maximum, result.info["guardian_sight_frames"])
+            assert result.snapshot.link.life == 12
+            if budget == 65:
+                assert result.reason == "budget" and result.snapshot.link.position[0] < -18.8
+            if result.reason != "budget":
+                break
+        retreat, = [t for t in trace if t.get("outcome") == "retreat from Guardian"]
+        assert retreat["length"] == pytest.approx(0.17, abs=0.01)
+        surveys = [t for t in trace if t.get("outcome") == "Guardian resurvey"]
+        assert [t["waited"] for t in surveys] == list(range(0, (opens_after or 600) + 1, 30))
+        assert all(t["position"][0] < -18.8 for t in surveys)
+        assert all(a["eyes"] != b["eyes"] and a["facing_estimates"] != b["facing_estimates"]
+                   for a, b in zip(surveys, surveys[1:]))
+        assert all(t["guardian_sight_frames"] == 0 for t in surveys[1:])
+        assert not game.journey.sight.failed_attempts
+        if opens_after is None:
+            assert result.reason == "no route" and "600 frames in cover" in result.info["why"]
+        else:
+            assert held == 16 and any(t.get("outcome") == "change bearing into cover" for t in trace)
+            assert result.success and 40 < maximum <= 80
 
 
 @pytest.mark.parametrize("stamina,reason", [(1200, "no route"), (1600, "success")])
@@ -482,7 +551,7 @@ def test_slow_run_retraces_to_cover_and_blocks_failed_stretch(tmp_path, speed, r
         back = next(row for row in trace if row.get("outcome") == "in cover")
         assert retreat["ahead_frames"] > 80 > retreat["back_frames"]
         assert not any(r["sprinting"] for r in rows)
-        assert math.dist(back["position"][::2], retreat["cover"]) < 0.5
+        assert back["position"][0] < -4.45 and abs(back["position"][2]) < 0.1
         assert any(row.get("failed_runs") and row["frame"] >= back["frame"] for row in trace)
         if result.success:
             # At 28% speed only the narrower crossing next to the ruins works.
@@ -563,16 +632,69 @@ def test_guardian_is_never_the_implicit_fight_target(tmp_path):
         assert run(game, fight(), budget_frames=4).info["enemy"] == 2
 
 
-def court(root, opening=7, start=-50):
+def court(root, opening=7, start=-50, **options):
     # A narrow causeway enters the walled court. The gap half way to the
     # causeway exposes twice its width. The raised east court is in shadow.
     boxes = [[-120, -70, -1.5, 80, 0, 1.5], [-90, 0, -10, -opening / 2, 7, -9.9],
              [opening / 2, 0, -10, 90, 7, -9.9], [16, 0, -1.5, 80, 5, 1.5]]
-    wall = dict(start=(start, 0, 0), floor=-70, boxes=boxes, actors=[GUARD], inward=(1, 0))
+    wall = dict(start=(start, 0, 0), floor=-14, boxes=boxes, actors=[GUARD], inward=(1, 0), **options)
     return Game(fake_config(root, step=30, extra_env=dict(BOTW_FAKE_WALL=json.dumps(wall))))
 
 
-@pytest.mark.parametrize("budget", [180, 300, 1500])
+@pytest.mark.parametrize("delay", range(0, 41, 2))
+def test_turning_guardian_at_delayed_court_starts(tmp_path, delay):
+    with court(tmp_path, guardian_turn=dict(radius=0.85, period=91)) as game:
+        game.data("set god_mode false")
+        game.step(0)
+        if delay:
+            game.step(delay)
+        trace = []
+        skill = go_to(40, 0, 5, arrival=1)
+        skill.trace = trace.append
+        result = run(game, skill, budget_frames=1500)
+        assert result.success, (result.reason, result.info)
+        assert result.snapshot.link.life == 12 and 0 < result.info["guardian_sight_frames"] <= 80
+        runs = [r for r in trace if r.get("outcome") == "run to cover"]
+        assert runs and runs[-1]["eyes"] != trace[0]["eyes"]
+        for r in trace:
+            if r.get("outcome") == "in cover":
+                assert r["margin"] >= 1.5
+
+
+def test_fresh_run_finds_rest_beside_a_chain_on_the_shadow_boundary(tmp_path):
+    # As at the far end of the Ja Baij crossing, the first hidden cell
+    # and the next one along the wall are both too close to the edge.
+    with scene(tmp_path, opening=7, start=(-10, 0, 0)) as game:
+        game.step(0)
+        link = StateObserver(radius=100).read(game).link
+        watch = GuardianWatch(game, (8, 2), 0)
+        watch._scan(link.position, 100)
+        m = watch.memory
+        m.region = Region.build(game, link.position, watch.goal, 0, watch.guards)
+        m.chain = tuple((x, 0, 0) for x in range(-8, 10, 2)) + ((8, 0, 2),)
+        watch.exposed_points = m.region.seen.keys()
+        assert not any(watch.sheltered(p) for p in m.chain)
+        ctx = SimpleNamespace(link=link, walking_water=lambda: None, game=game, skill=SimpleNamespace(trace=None))
+        path = watch._survey_leg(ctx)
+        assert path[:-1] == m.chain[:-1] and path[-1][0] >= 8.4
+        assert watch.sheltered(path[-1])
+        assert watch.start(ctx, path, surveyed=True)
+        assert m.chain[watch.exit_index] == (8, 0, 2)
+
+
+def test_guardian_crossing_near_a_cliff_allows_a_run_but_cannot_rely_on_a_sprint(tmp_path):
+    with scene(tmp_path, drop=70) as game:
+        result, rows, trace = journey(tmp_path, game)
+        assert result.success and any(t.get("outcome") == "run to cover" for t in trace)
+        assert not any(row["sprinting"] for row in rows)
+    with scene(tmp_path, drop=70, opening=13.5, stamina=1600) as game:
+        result, rows, trace = journey(tmp_path, game)
+        assert result.reason == "no route" and result.snapshot.link.life == 12
+        assert not any(row["sprinting"] for row in rows)
+        assert any(t.get("outcome") == "unsafe run near an edge" for t in trace)
+
+
+@pytest.mark.parametrize("budget", [180, 230, 300, 1500])
 def test_committed_chain_across_fourteen_units_and_up_a_hidden_wall(tmp_path, budget):
     trace = []
     with court(tmp_path) as game, Recorder(tmp_path, {"step": 30}) as log:
@@ -585,8 +707,8 @@ def test_committed_chain_across_fourteen_units_and_up_a_hidden_wall(tmp_path, bu
                 memory = game.journey.sight
                 if i == 0:
                     chain = memory.chain
-                    if budget == 180:
-                        assert result.frames > budget and 7 < result.snapshot.link.position[0] < 8
+                    if budget == 230:
+                        assert result.frames > budget and 8.4 < result.snapshot.link.position[0] < 9
                 assert build.call_count == memory.searches == 1 and memory.chain is chain
                 assert result.snapshot.link.life == 12 and result.snapshot.link.mode == "ground"
                 if result.success:

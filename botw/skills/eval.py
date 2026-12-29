@@ -5,6 +5,7 @@ import json
 import math
 from contextlib import nullcontext
 from functools import partial
+from itertools import product
 from pathlib import Path
 
 from ..game import Compositor, Game, GameConfig, GameError
@@ -207,18 +208,23 @@ def start_game(config, entry, fake):
     return SavePool(config.root / "pool").start(entry, config)
 
 
-def _trace(file, trial, data):
-    line = json.dumps(dict(trial=trial, **data), separators=(",", ":"), allow_nan=False)
+def _trace(file, trial, data, *, delay=None):
+    record = dict(trial=trial, **data)
+    if delay is not None:
+        record["delay_frames"] = delay
+    line = json.dumps(record, separators=(",", ":"), allow_nan=False)
     print(line, file=file, flush=True)
 
 
-def evaluate(config, *, only=None, waypoints=None, waypoint_set="original", fake=False, trace=None, fight=True):
+def evaluate(config, *, only=None, waypoints=None, waypoint_set="original", fake=False, trace=None, fight=True,
+             delay_frames=0, repeat=1):
     if waypoints:
         only = "waypoints"
     groups = {"plateau-open": ["waypoints", "extras"], "fight-start": ["fights"]}
     episodes = []
     display = Compositor(config)
     meta = dict(label="skills-scripted", step=config.step, build="fake" if fake else "ours", waypoint_set=waypoint_set,
+                delay_frames=delay_frames, repeat=repeat,
                 waypoint_fights=fight, start=[entry for entry, tasks in groups.items() if not only or only in tasks])
     recorder = Recorder(config.root / "runs", meta)
     print(f"Run folder {recorder.run_dir}", flush=True)
@@ -230,13 +236,22 @@ def evaluate(config, *, only=None, waypoints=None, waypoint_set="original", fake
                 for group in groups[entry]:
                     if only and group != only:
                         continue
-                    for trial in _trials(group, waypoints, waypoint_set):
-                        write = partial(_trace, trace, trial[0]) if trace is not None else None
+                    delays = [delay_frames + 7 * i for i in range(repeat)] if group == "waypoints" else [None]
+                    trials = _trials(group, waypoints, waypoint_set)
+                    for trial, delay in product(trials, delays):
+                        label = delay if delay or repeat > 1 else None
+                        write = partial(_trace, trace, trial[0], delay=label) if trace is not None else None
                         first = game is None
                         if first:
                             game = start_game(config, entry, fake)
                         try:
                             _reset(game, first)
+                            if delay:
+                                # Hold still before taking the trial's initial state and starting its clock.
+                                game.release()
+                                game.stick("l", 0, 0)
+                                for offset in range(0, delay, 100000):
+                                    game.step(min(100000, delay - offset))
                         except GameError as exc:
                             game.stop()
                             game = None  # The next trial starts from a fresh copy of this entry.
@@ -244,6 +259,10 @@ def evaluate(config, *, only=None, waypoints=None, waypoint_set="original", fake
                                        seconds=0, limit=0, mode="unknown", life=None, detail=str(exc))
                         else:
                             row = _trial(game, recorder, group, *trial, trace=write, fight=fight)
+                        if delay is not None:
+                            row["delay_frames"] = delay
+                            if delay or repeat > 1:
+                                row["detail"] += f", delay {delay} frames"
                         episodes.append(row)
                         if write:
                             write({"end": row})
@@ -266,10 +285,14 @@ def evaluate(config, *, only=None, waypoints=None, waypoint_set="original", fake
         totals[group] = sum(row["success"] for row in rows)
         if rows:
             if group == "waypoints":
+                if repeat > 1:
+                    for name in dict.fromkeys(row["name"] for row in rows):
+                        attempts = [row for row in rows if row["name"] == name]
+                        print(f"{name}  passed {sum(row['success'] for row in attempts)}/{len(attempts)}")
                 solo = sum(row["success"] and not row["fights"] for row in rows)
                 print(f"waypoints without a fight {solo}/{len(rows)}")
             print(f"{group} {totals[group]}/{len(rows)}")
-    return None if only else passed(totals["waypoints"], totals["fights"])
+    return None if only else passed(totals["waypoints"] / repeat, totals["fights"])
 
 
 def main(argv=None):
@@ -285,7 +308,13 @@ def main(argv=None):
     parser.add_argument("--trace", type=Path, help="write route scans and trial results as JSON lines")
     parser.add_argument("--fake", action="store_true", help="exercise the evaluator on synthetic scenes")
     parser.add_argument("--no-fights", action="store_true", help="Do not fight and resume during waypoint trials")
+    parser.add_argument("--delay-frames", type=int, default=0,
+                        help="Stand still this many game frames before each waypoint, outside its time limit")
+    parser.add_argument("--repeat", type=int, default=1,
+                        help="Run each waypoint K times, adding seven frames of delay on each repeat")
     args = parser.parse_args(argv)
+    if args.delay_frames < 0 or args.repeat < 1:
+        parser.error("--delay-frames must be nonnegative and --repeat must be positive")
     if args.waypoint and args.only not in (None, "waypoints"):
         parser.error("--waypoint requires a waypoint run")
     for name in args.waypoint or ():
@@ -299,7 +328,8 @@ def main(argv=None):
     try:
         with args.trace.open("w", encoding="utf-8") if args.trace else nullcontext() as trace:
             ok = evaluate(config, only=args.only, waypoints=args.waypoint, waypoint_set=args.waypoint_set,
-                          fake=args.fake, trace=trace, fight=not args.no_fights)
+                          fake=args.fake, trace=trace, fight=not args.no_fights,
+                          delay_frames=args.delay_frames, repeat=args.repeat)
     except (GameError, OSError, ValueError) as exc:
         print(f"{type(exc).__name__} — {exc}")
         print("SKILLS PARTIAL")

@@ -4,7 +4,9 @@ import math
 from dataclasses import dataclass, field
 from functools import lru_cache
 
+from ..watermap import installed
 from .planner import pitch_reach
+from .water import WaterGrid
 
 
 OUTSIDE = -6
@@ -109,12 +111,16 @@ def find_wall(game, position, goal, reach, goal_y, *, attached=False):
     if not edges:
         return None
     _, px, pz, fx, fz, top = min(edges)
-    return Wall(game, px, pz, fx, fz, top, reach)
+    wall = Wall(game, px, pz, fx, fz, top, reach)
+    if wall.water:
+        wall.water = WaterGrid(wall.water, grid)
+    return wall
 
 
 class Wall:
     def __init__(self, game, x, z, fx, fz, top, reach):
         self.game = game
+        self.water = installed(game)
         self.x, self.z = x, z
         self.fx, self.fz = fx, fz
         self.top = top
@@ -280,6 +286,8 @@ class Wall:
             elif any(abs(PROBE_HEIGHT - hit * (PROBE_HEIGHT + 0.7) - relative) > 0.02
                      for (_, hit), relative in zip(support, heights)):
                 reason = "floor hidden from open air"
+            elif self.water and self.water.wet(*self.centre(p)):
+                reason = "under water"
             results.append((Landing(p.side, p.y, p.depth, size), reason))
         return results
 
