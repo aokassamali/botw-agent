@@ -1,6 +1,6 @@
 # BotW agent: teach a model to play, then let a language model decide
 
-Status: approved 2026-12-27. M1 to M10 done (M8: waypoints 7 of 10, fights 5 of 5; M9: first session recorded; M10: drawing switch works, gain 1.8 to 1.9 times). M11: the training loop is built around three files left for Asad (network, learner, reward); its live check waits for them. Walking is still being hardened (water sense, Guardian timing). See Milestones.
+Status: approved 2026-12-27. M1 to M10 done (M8: waypoints 7 of 10, fights 5 of 5; M9: first session recorded; M10: drawing switch works, gain 1.8 to 1.9 times, training runs with drawing off). M11: the training loop is built around three files left for Asad (network, learner, reward); its live check waits for them. Walking is still being hardened (water sense, Guardian timing). See Milestones.
 
 ## Goal
 
@@ -476,10 +476,13 @@ needed, and a screenshot with drawing off is refused.
   the trainer and the copies check refuse more copies than fit: on this box
   "only 13 fit due to RAM" undrawn, "only 8 fit due to GPU memory" drawn); with drawing off the graphics card stops
   being a limit at all, on top of the speed gain.
-- The gain is just under the 2 times the rule above asks for. By that rule
-  training runs on the drawn build; it is Asad's call whether 1.8 to 1.9
-  times with identical movement is enough to use the undrawn one. Either
-  way it is one setting.
+- The gain is just under the 2 times the rule above asks for, so by that
+  rule alone training would have stayed on the drawn build. Decided by
+  Asad on 2026-12-29: training runs with drawing off. Movement is
+  identical, each copy is 1.8 to 1.9 times faster, and more copies fit (13
+  against 8 on this box); the policy reads the game state as numbers
+  either way. The trainer now starts with drawing off unless `--draw` is
+  given. Language model sessions and recordings keep drawing on.
 
 ### M11. Training loop on a rented box
 

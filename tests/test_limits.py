@@ -79,7 +79,7 @@ def test_trainer_checks_before_init_and_allows_override(tmp_path, capsys):
         output = capsys.readouterr()
         assert output.out.count("Limits  ") == 1 and "only 13 fit due to RAM" in output.err
         with pytest.raises(SystemExit) as done:
-            train.main(args + ["--ignore-limits", "--check-limits"])
+            train.main(args + ["--draw", "--ignore-limits", "--check-limits"])
         assert done.value.code == 0 and "8 drawn copies fit" in capsys.readouterr().out
         with pytest.raises(AssertionError, match="trainer initialized"):
             train.main(args + ["--ignore-limits"])

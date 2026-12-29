@@ -330,6 +330,9 @@ def test_guided_gaps_and_cli(tmp_path):
     assert proc.returncode != 0 and "Traceback" not in proc.stderr
     assert "Asad" in proc.stderr and "botw/skills/learn.py" in proc.stderr
 
+    live = ["--root", str(tmp_path), "--copies", "1", "--starts", "a", "--hours", "0.5"]
+    assert not train.parse_args(live)[0].draw            # drawing is off unless asked for
+    assert train.parse_args(live + ["--draw"])[0].draw
     s, resume = train.parse_args(["--root", str(tmp_path), "--copies", "2", "--starts", "a,b",
                                   "--hours", "0.5", "--resume", "--no-draw", "--device", "cuda"])
     assert s.tasks.starts == ("a", "b") and s.hours == 0.5 and s.device == "cuda" and resume

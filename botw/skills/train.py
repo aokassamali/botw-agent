@@ -57,7 +57,7 @@ class Settings:
     keep_checkpoints: int = 3
     device: str = "cpu"
     dollars_per_hour: float | None = None
-    draw: bool = True
+    draw: bool = False   # training runs with drawing off (Asad, 2026-12-29); --draw turns it on
     seed: int = 0
     ignore_limits: bool = False
 
@@ -487,7 +487,9 @@ def parse_args(argv=None):
     parser.add_argument("--keep-checkpoints", type=int, default=Settings.keep_checkpoints)
     parser.add_argument("--device", choices=("cpu", "cuda"), default=Settings.device)
     parser.add_argument("--dollars-per-hour", type=float)
-    parser.add_argument("--no-draw", action="store_false", dest="draw")
+    parser.add_argument("--draw", action="store_true", dest="draw", default=Settings.draw,
+                        help="Draw the game (slower, fewer copies fit); off by default")
+    parser.add_argument("--no-draw", action="store_false", dest="draw", help="The default; kept for old commands")
     parser.add_argument("--ignore-limits", action="store_true", help="Allow more copies than fit in RAM or GPU memory")
     parser.add_argument("--check-limits", action="store_true", help="Check capacity and exit before starting the trainer")
     parser.add_argument("--seed", type=int, default=Settings.seed)
