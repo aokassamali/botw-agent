@@ -17,8 +17,20 @@ in game seconds and arrived(snapshot). Both snapshots carry the same target.
 
 from ..state import Event, Snapshot
 from .tasks import GoTo
+import math
 
 
 def reward(previous: Snapshot, current: Snapshot, events: list[Event], task: GoTo) -> float:
-    raise NotImplementedError("Asad, write the per-step reward in botw/skills/reward.py. "
-                              "See the contract in that module's docstring.")
+    distance1 = math.dist(previous.link.position, task.target)
+    distance2 = math.dist(current.link.position, task.target)
+    provisional_reward = distance1 - distance2 - 0.1
+    bonus_or_penalty = 0
+    if current.link.dead:
+        bonus_or_penalty = -50
+    elif task.arrived(current):
+        bonus_or_penalty = 12
+    else:
+        bonus_or_penalty = 0
+
+    return provisional_reward + bonus_or_penalty
+        
