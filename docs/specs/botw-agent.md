@@ -508,19 +508,85 @@ learning.
   boundary (`skills/spaces.py`: 308 numbers in, four stick axes and seven
   buttons out, a default Asad can replace) and two scripts for a box
   (`cloud/train_box.sh`, `cloud/sync.sh`).
-- Three files are Asad's to write, each a stub that says what it must do:
-  `skills/model.py` (the policy network), `skills/learn.py` (choosing
-  actions, the loss, the update) and `skills/reward.py` (the reward for one
-  step). `tests/test_asad_core.py` holds the checks they must pass (the
-  reward rises on `FakeGame`, a saved run resumes exactly) and skips them
-  until the files exist. The loop's own tests use a stand-in learner that
-  lives only in the tests.
-- Offline: `pytest tests/test_train.py tests/test_asad_core.py` gives 70
-  passed, 6 skipped (the six wait for Asad's code). The offline check's
-  "reward rises" half and the whole live check wait for his code and for a
-  bigger box, which needs his go-ahead.
+- Three files are Asad's to write: `skills/model.py` (the policy network),
+  `skills/learn.py` (choosing actions, the loss, the update) and
+  `skills/reward.py` (the reward for one step). What each must do is under
+  "Contract for the three core files" below. `tests/test_asad_core.py` holds
+  the checks they must pass (the reward rises on `FakeGame`, a saved run
+  resumes exactly) and skips a check while the part it needs is not written.
+  The loop's own tests use a stand-in learner that lives only in the tests.
+- Offline (2027-01-01): the whole suite gives 1000 passed, 3 skipped. The
+  policy, the reward and the learner's `act` are written. The three skipped
+  checks wait for the learner's `update`, `state_dict` and
+  `load_state_dict`. The offline check's "reward rises" half and the whole
+  live check wait for those and for a bigger box, which needs his go-ahead.
 - Defaults to settle when the core exists: 20 game frames a second, 4 frames
   per action, an update every 1,024 steps, a checkpoint every 5 minutes.
+
+Contract for the three core files (moved here from the file headers on
+2027-01-01, so the code carries only short explainers):
+
+- **Policy** (`skills/model.py`). `Policy(obs_dim, act_dim)`. Only the learner
+  calls it. It accepts a batch with one row per ready game and `obs_dim`
+  columns in `spaces.ObservationSpace.names` order. The batch size can change
+  every step. It must give the learner enough to choose `act_dim` numbers per
+  row (`spaces.ActionSpace`: four stick axes in [-1, 1], then one 0/1 bit per
+  button).
+- **Learner** (`skills/learn.py`). This class is the whole interface to the
+  training loop. All arrays that cross it are NumPy.
+  - `Learner(obs_dim, act_dim, *, device, seed, action_rng)` builds the policy
+    and owns the optimizer. `device` is `cpu` or `cuda`. Seed the framework
+    with `seed`. Draw action noise from the NumPy generator `action_rng`, which
+    the loop saves and restores. Any other generator must be saved in
+    `state_dict`.
+  - `act(obs [n, obs_dim], *, explore) -> (actions [n, act_dim], extras)`.
+    `n` is the number of ready copies. Actions are finite float32 in
+    `ActionSpace` order. `explore=False` must be deterministic. `extras` is a
+    dictionary of arrays with `n` rows (for example the value and the log
+    probability), with the same keys and trailing shapes every call. It can
+    be empty. The loop only stacks the rows.
+  - `update(segments) -> dict[str, float]`. Called with at least
+    `steps_per_update` usable acting steps. Returns finite numbers, logged
+    under "learner". The loss and any return or advantage computation live
+    here. Each `Segment` is one unbroken run from one (copy, episode), both
+    counted from zero. `obs` is [T+1, obs_dim] and includes the observation
+    after the last step. `actions` is [T, act_dim], `rewards` is [T], and each
+    array in `extras` is [T, ...]. `terminated` is true for success or death.
+    `truncated` is true for a time limit or the end of a collection window,
+    where `obs[-1]` is valid for bootstrapping. Never join segments across a
+    reset. Copies that are resetting contribute nothing. A segment becomes
+    eligible only when the outcome of its episode is known, so that earlier
+    windows of a discarded episode can be left out. Other copies can trigger
+    updates in the meantime.
+  - `state_dict()` and `load_state_dict(state)` save and restore all that is
+    needed to continue: network, optimizer, counters and the learner's own
+    generators, in a dictionary that pickle can save. Trainable parameters go
+    by name under "model" (the tests use this to see that an update changed
+    them). CPU tensors make a save portable. A round trip must reproduce
+    `explore=False` exactly.
+- **Reward** (`skills/reward.py`). `reward(previous, current, events, task)`
+  returns one finite float, including on death. `previous` and `current` are
+  consecutive `botw.state.Snapshot`s, four game frames (0.2 game seconds)
+  apart. `link.position` and `target` are absolute (x, y, z) in world units,
+  y up. `link.velocity` is in world units per game second. `camera` is a unit
+  direction. Ground heights are relative to Link's y, `Thing` positions are
+  displacements from Link, and readings that are not available can be `None`.
+  Life and damage to Link are in quarter hearts; stamina and enemy life are
+  in game units. Check `current.link.dead` even when life is still positive.
+  `events` is the list from `EventTracker` for this one transition. Each
+  `Event` has `kind`, `game_frame` (20 per game second), `hour` (in-game
+  clock) and `payload`, for example "damage" with an amount, "died", or
+  "progress" with a step. `task` is this copy's `GoTo`, with `target`,
+  `tolerance` in world units, a time limit in game seconds and
+  `arrived(snapshot)`. Both snapshots carry the same target.
+- **`train.jsonl`** uses cumulative wall seconds, held action frames
+  (including discarded work), episode counts and rates. Mean length is in
+  acting steps. Discarded and unfinished episodes do not enter the last 100
+  outcomes. `oom_kills` counts cgroup kills since the first launch, or is
+  null if that cannot be read. `--hours` is a total wall-time budget across
+  restarts. The game has no save states: on a live resume the loop closes
+  open windows at their last hold and starts fresh episodes. `FakeGame` can
+  also reproduce a hold by replaying its inputs.
 
 ### M12. Learned movement
 

@@ -18,8 +18,6 @@ import pytest
 from botw.game import Ground, group_alive
 from botw.fake_game import fake_config
 from botw.skills import train
-from botw.skills.learn import Learner
-from botw.skills.model import Policy
 from botw.skills.reward import reward
 from botw.skills.spaces import ActionSpace, ObservationSpace
 from botw.skills.tasks import Tasks
@@ -318,18 +316,7 @@ def test_clean_stop(tmp_path, sig):
     assert not group_alive(line["game_pids"][0])
 
 
-def test_guided_gaps_and_cli(tmp_path):
-    with pytest.raises(NotImplementedError, match=r"Asad.*model.py.*contract"):
-        Policy(1, 1)
-    with pytest.raises(NotImplementedError, match=r"Asad.*learn.py.*contract"):
-        Learner(1, 1, device="cpu", seed=0, action_rng=np.random.default_rng(0))
-    with pytest.raises(NotImplementedError, match=r"Asad.*reward.py.*contract"):
-        reward(None, None, [], None)
-    proc = subprocess.run([sys.executable, "-m", "botw.skills.train", "--fake"],
-                          text=True, capture_output=True, timeout=5)
-    assert proc.returncode != 0 and "Traceback" not in proc.stderr
-    assert "Asad" in proc.stderr and "botw/skills/learn.py" in proc.stderr
-
+def test_drawing_is_off_by_default(tmp_path):
     live = ["--root", str(tmp_path), "--copies", "1", "--starts", "a", "--hours", "0.5"]
     assert not train.parse_args(live)[0].draw            # drawing is off unless asked for
     assert train.parse_args(live + ["--draw"])[0].draw

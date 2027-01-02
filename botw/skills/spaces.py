@@ -1,5 +1,5 @@
-"""NumPy at the learner boundary. The action parameterisation is a choice
-Asad can replace. Training only needs the width and decode(row) -> Action.
+"""NumPy at the learner boundary. The action layout can be replaced. Training only
+needs the width and decode(row) -> Action.
 """
 
 from dataclasses import dataclass, field

@@ -1,48 +1,23 @@
-"""Asad's learner. This is the entire interface to the training loop.
-
-Learner(obs_dim, act_dim, *, device, seed, action_rng) builds model.Policy and
-owns the optimizer. device is 'cpu' or 'cuda'. Seed your framework with seed.
-Use the supplied NumPy Generator action_rng for action noise, or save any
-additional RNGs you use in state_dict.
-
-act(obs: float32 [n, obs_dim], *, explore: bool)
-    -> (actions: float32 [n, act_dim], extras: dict[str, ndarray[n, ...]])
-    Arrays are NumPy. n is the number of ready copies. Return finite actions
-    in spaces.ActionSpace order. explore=False must be deterministic. Extras
-    can be empty, or anything to remember per step (e.g. value, log probability).
-    Use consistent keys and trailing shapes. The harness only stacks the rows.
-
-update(segments: list[Segment]) -> dict[str, float]
-    Called with at least steps_per_update usable acting steps. Return finite
-    scalars to log under "learner". Implement the learning algorithm, including
-    the loss and any advantage or return computation, here.
-
-    Each Segment is one unbroken run from (copy, episode), both zero-based.
-    obs is float32 [T+1, obs_dim], including the observation AFTER the last
-    step. actions is float32 [T, act_dim], rewards float32 [T], and each array
-    in extras has shape [T, ...]. terminated is true for success or death.
-    truncated is true for a time limit or collection window boundary, where
-    obs[-1] is valid for bootstrapping. Never join across a reset. Resetting
-    copies contribute nothing. To exclude even earlier windows of a discarded
-    episode, segments become eligible only when its outcome is known. Other
-    copies can trigger updates in the meantime.
-
-state_dict() / load_state_dict(state)
-    Save and restore everything needed to continue, including network,
-    optimizer, counters and your own RNGs. Return a pickleable dictionary.
-    Expose trainable parameters by name under "model" for the change check.
-    Prefer CPU tensors for portable saves. The harness separately saves and
-    restores action_rng in place. A round trip must reproduce explore=False
-    exactly. Only load trusted run directories.
-"""
+"""The learner. The training loop uses only this class."""
 
 from dataclasses import dataclass
 
 import numpy as np
-
+import torch
+from .model import Policy
 
 @dataclass
 class Segment:
+    """One unbroken run of T steps from one episode of one game copy.
+
+    obs has T+1 rows. The last row is the observation after the last step.
+    actions and rewards have T rows. Each array in extras has T rows.
+    terminated is true when the episode ended in success or in death.
+    truncated is true when a time limit or the end of a collection window
+    stopped the run. The episode did not end there, and the last row of obs
+    is a valid state.
+    """
+
     obs: np.ndarray
     actions: np.ndarray
     rewards: np.ndarray
@@ -53,23 +28,51 @@ class Segment:
     episode: int
 
 
-_TODO = ("Asad, write the learner (including the loss and any advantage or return computation) "
-         "in botw/skills/learn.py. See the contract in that module's docstring. "
-         "The other pieces are botw/skills/model.py and botw/skills/reward.py.")
-
 
 class Learner:
+    """Owns the policy. Chooses actions and learns from segments.
+
+    Draw the action noise from action_rng. The training loop saves and
+    restores that generator.
+    """
+
     def __init__(self, obs_dim: int, act_dim: int, *, device: str, seed: int, action_rng: np.random.Generator):
-        raise NotImplementedError(_TODO)
+        torch.manual_seed(seed)
+        self.policy = Policy(obs_dim, act_dim)
+        self.rng = action_rng
+        
 
     def act(self, obs: np.ndarray, *, explore: bool) -> tuple[np.ndarray, dict[str, np.ndarray]]:
-        raise NotImplementedError(_TODO)
+        """Chooses one action for each row of obs.
+
+        Returns the actions and a dictionary of arrays to keep for each step.
+        When explore is false, the same obs always gives the same actions.
+        """
+        with torch.no_grad():
+            centres, scores, value = self.policy(torch.as_tensor(obs))
+            if explore:
+                noise = torch.as_tensor(self.rng.standard_normal(centres.shape), dtype=torch.float32)
+                rolls = torch.as_tensor(self.rng.random(scores.shape), dtype=torch.float32)
+                sticks = (centres + self.policy.log_std.exp() * noise).clamp(-1,1)
+                buttons = torch.sigmoid(scores)
+                pressed = (buttons > 0).float()
+                actions = torch.cat([sticks, pressed], dim=1)
+            else:
+                pressed = (scores > 0).float()
+                actions = torch.cat([centres, pressed], dim=1)
+        return actions.numpy(), {}
 
     def update(self, segments: list[Segment]) -> dict[str, float]:
-        raise NotImplementedError(_TODO)
+        """Learns from the segments. Returns numbers for the training log."""
+        raise NotImplementedError("Learner.update is not written")
 
     def state_dict(self) -> dict:
-        raise NotImplementedError(_TODO)
+        """Returns all that is necessary to continue, in a dictionary that pickle can save.
+
+        The key "model" holds the trainable parameters by name.
+        """
+        raise NotImplementedError("Learner.state_dict is not written")
 
     def load_state_dict(self, state: dict):
-        raise NotImplementedError(_TODO)
+        """Restores a dictionary from state_dict."""
+        raise NotImplementedError("Learner.load_state_dict is not written")

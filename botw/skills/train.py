@@ -1,14 +1,7 @@
-"""Train with held games. Run python -m botw.skills.train --help on the box.
+"""The training loop. It holds many game copies and calls the learner.
 
---hours is a total wall-time budget across restarts. Checkpoints are Python
-pickle files and must come from a trusted run. The game has no save states.
-On live resume we close open windows at their last hold and start fresh
-episodes. FakeGame can also reproduce a hold by replaying its inputs.
-
-train.jsonl uses cumulative wall seconds, held action frames (including
-discarded work), episode counts and rates. Mean length is in acting steps.
-Discarded and unfinished episodes do not enter the last 100 outcomes.
-oom_kills counts cgroup kills since the first launch, or null if unavailable.
+Run python -m botw.skills.train --help. Checkpoints are pickle files. Load them
+only from a run that you trust. docs/specs/botw-agent.md describes train.jsonl.
 """
 
 import argparse
@@ -57,7 +50,7 @@ class Settings:
     keep_checkpoints: int = 3
     device: str = "cpu"
     dollars_per_hour: float | None = None
-    draw: bool = False   # training runs with drawing off (Asad, 2026-12-29); --draw turns it on
+    draw: bool = False   # --draw turns the drawing on
     seed: int = 0
     ignore_limits: bool = False
 

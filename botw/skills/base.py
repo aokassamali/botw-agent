@@ -451,7 +451,6 @@ class PolicySkill(Skill):
     layout = Layout()
 
     def policy(self, vector) -> Action:
-        # M11: Asad writes this
         raise NotImplementedError
 
     def tick(self, ctx):
